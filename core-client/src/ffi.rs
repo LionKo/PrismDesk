@@ -292,6 +292,7 @@ pub struct RTP_AUDIO_STATS {
 }
 
 pub type PrismDeskLogSinkFn = Option<unsafe extern "C" fn(message: *const c_char)>;
+pub type VIDEO_FRAME_HANDLE = *mut c_void;
 
 extern "C" {
     pub fn LiGetLaunchUrlQueryParameters() -> *const c_char;
@@ -320,6 +321,17 @@ extern "C" {
         estimatedRtt: *mut u32,
         estimatedRttVariance: *mut u32,
     ) -> bool;
+
+    pub fn LiWaitForNextVideoFrame(
+        frameHandle: *mut VIDEO_FRAME_HANDLE,
+        decodeUnit: *mut *mut DECODE_UNIT,
+    ) -> bool;
+    pub fn LiPollNextVideoFrame(
+        frameHandle: *mut VIDEO_FRAME_HANDLE,
+        decodeUnit: *mut *mut DECODE_UNIT,
+    ) -> bool;
+    pub fn LiWakeWaitForVideoFrame();
+    pub fn LiCompleteVideoFrame(handle: VIDEO_FRAME_HANDLE, drStatus: c_int);
 
     pub fn LiSendMouseMoveEvent(deltaX: c_short, deltaY: c_short) -> c_int;
     pub fn LiSendMousePositionEvent(
@@ -391,4 +403,18 @@ pub fn estimated_rtt_ms() -> Option<(u32, u32)> {
     } else {
         None
     }
+}
+
+/// Safe wrapper for `LiGetPendingVideoFrames`.
+pub fn pending_video_frames() -> u32 {
+    unsafe { LiGetPendingVideoFrames().max(0) as u32 }
+}
+
+/// Safe wrapper for `LiGetRTPVideoStats`.
+pub fn rtp_video_stats() -> RTP_VIDEO_STATS {
+    let mut stats = RTP_VIDEO_STATS::default();
+    unsafe {
+        LiGetRTPVideoStats(&mut stats);
+    }
+    stats
 }

@@ -7,6 +7,7 @@ import type {
   DownloadedUpdateInfo,
   HostAudioPrivacyMode,
   HostPrivacyPolicyPatch,
+  LocalDisplayProfile,
   LogComponent,
   ManualLanPeer,
   NetworkProviderMode,
@@ -22,6 +23,7 @@ import type {
   RemotePowerResult,
   ShortcutItem,
   StreamLaunchOptions,
+  StreamTelemetrySnapshot,
   TailscaleStatus,
   UnifiedHostStatus,
   UnifiedLogEntry,
@@ -63,38 +65,15 @@ rules:
 
 const DEMO_PRESETS: QualityPreset[] = [
   {
-    id: "office_1440p60",
-    name: "办公极清 2K 60fps",
-    tagline: "默认 2K · 点对点锐利文字",
+    id: "native_ultra",
+    name: "原画 1:1 匹配本机",
+    tagline: "自动匹配本机 2560×1440 @120Hz · 全范围色彩 + 锐化 · 默认推荐",
     description:
-      "2560×1440 @ 60fps，内置 D3D11 + Media Foundation 硬解 HEVC 8-bit（BT.709），默认无边框全屏实现 2K 点对点清晰显示。",
-    width: 2560,
-    height: 1440,
-    fps: 60,
-    bitrate_kbps: 40000,
-    codec: "hevc",
-    hdr: false,
-    yuv444: false,
-    vsync: false,
-    frame_pacing: false,
-    window_mode: "borderless",
-    absolute_mouse: true,
-    capture_sys_keys: false,
-    badges: ["默认 2K", "HEVC 8-bit (SDR)", "无边框全屏"],
-    capability_note:
-      "SDR 模式诚实使用 HEVC 8-bit；被控端自动启用原生/虚拟 2K 输出，开启 HDR 后协商 HEVC Main10 (10-bit)。",
-    is_default: true,
-  },
-  {
-    id: "smooth_1440p120",
-    name: "丝滑高刷 1440p120",
-    tagline: "需双端硬件与显示器支持 120Hz",
-    description:
-      "2560×1440 @ 120fps 高刷体验，推荐仅在被控端硬编、控制端硬解、本地高刷显示器及直连链路均满足条件时开启。",
+      "自动同步本机物理分辨率与刷新率，启用 HEVC 8-bit 全范围色彩 (BT.709 Full) + 轻度 CAS 文字锐化，点对点零模糊。",
     width: 2560,
     height: 1440,
     fps: 120,
-    bitrate_kbps: 65000,
+    bitrate_kbps: 73000,
     codec: "hevc",
     hdr: false,
     yuv444: false,
@@ -103,21 +82,138 @@ const DEMO_PRESETS: QualityPreset[] = [
     window_mode: "borderless",
     absolute_mouse: true,
     capture_sys_keys: false,
-    badges: ["120 FPS", "HEVC 8-bit (SDR)", "需 Direct 直连"],
+    color_range: "full",
+    sharpness: 20,
+    low_latency_mode: true,
+    match_local_display: true,
+    show_perf_hud: false,
+    badges: ["默认原画", "2560×1440 120Hz", "Full 色彩 · 零缓冲"],
     capability_note:
-      "仅在 Direct 直连且控制端显示器 ≥120Hz 时推荐；不支持 AV1 硬编的显卡默认关闭 AV1。",
+      "自动匹配本机显示器点对点分辨率与高刷；当前宿主支持 HEVC 8-bit / H.264 硬编（YUV 4:4:4 与 AV1 宿主硬编尚未开放）。",
+    is_default: true,
+  },
+  {
+    id: "office_1440p60",
+    name: "办公极清 2K 60fps",
+    tagline: "固定 2560×1440 · 代码/文档锐利文字",
+    description:
+      "2560×1440 @ 60fps · 45 Mbps HEVC 8-bit (BT.709 Full) · CAS 锐度 25% 强化代码与小字边缘，默认无边框全屏。",
+    width: 2560,
+    height: 1440,
+    fps: 60,
+    bitrate_kbps: 45000,
+    codec: "hevc",
+    hdr: false,
+    yuv444: false,
+    vsync: false,
+    frame_pacing: false,
+    window_mode: "borderless",
+    absolute_mouse: true,
+    capture_sys_keys: false,
+    color_range: "full",
+    sharpness: 25,
+    low_latency_mode: true,
+    match_local_display: false,
+    show_perf_hud: false,
+    badges: ["2K 锐利文字", "45 Mbps HEVC", "BT.709 Full"],
+    capability_note:
+      "SDR 模式默认 HEVC 8-bit 4:2:0 + Full 色彩；开启 HDR 后协商 HEVC Main10 (10-bit)。",
+    is_default: false,
+  },
+  {
+    id: "smooth_1440p120",
+    name: "丝滑高刷 2K 120fps",
+    tagline: "120Hz 高刷桌面 / 顺滑滚动与拖拽",
+    description:
+      "2560×1440 @ 120fps · 75 Mbps HEVC 8-bit，配合直连链路与 ALLOW_TEARING 零缓冲呈现实现极低延迟。",
+    width: 2560,
+    height: 1440,
+    fps: 120,
+    bitrate_kbps: 75000,
+    codec: "hevc",
+    hdr: false,
+    yuv444: false,
+    vsync: false,
+    frame_pacing: false,
+    window_mode: "borderless",
+    absolute_mouse: true,
+    capture_sys_keys: false,
+    color_range: "full",
+    sharpness: 20,
+    low_latency_mode: true,
+    match_local_display: false,
+    show_perf_hud: false,
+    badges: ["120Hz 高刷", "75 Mbps", "极速低延迟"],
+    capability_note:
+      "仅在 Direct 直连且控制端显示器 ≥120Hz 时推荐；双端硬编硬解保持 0 队列低延迟。",
+    is_default: false,
+  },
+  {
+    id: "esports_low_latency",
+    name: "极速电竞 144fps",
+    tagline: "144Hz 极限低延迟 · 零缓冲直出",
+    description:
+      "2560×1440 @ 144fps · 90 Mbps HEVC 8-bit · 关闭 V-Sync 与帧平滑，最小化端到端操作延迟。",
+    width: 2560,
+    height: 1440,
+    fps: 144,
+    bitrate_kbps: 90000,
+    codec: "hevc",
+    hdr: false,
+    yuv444: false,
+    vsync: false,
+    frame_pacing: false,
+    window_mode: "borderless",
+    absolute_mouse: true,
+    capture_sys_keys: false,
+    color_range: "full",
+    sharpness: 15,
+    low_latency_mode: true,
+    match_local_display: false,
+    show_perf_hud: false,
+    badges: ["144Hz 极速", "90 Mbps", "零队列直出"],
+    capability_note:
+      "需 Direct 直连与 144Hz 显示器；若中转链路丢包严重，请切回「省流 1080p」。",
+    is_default: false,
+  },
+  {
+    id: "ultra_4k60",
+    name: "4K 超清原画 60fps",
+    tagline: "3840×2160 · 设计审图 / 4K 大屏原画",
+    description:
+      "3840×2160 @ 60fps · 100 Mbps HEVC 8-bit (BT.709 Full) · 高码率保留 4K 画面细节与细腻渐变。",
+    width: 3840,
+    height: 2160,
+    fps: 60,
+    bitrate_kbps: 100000,
+    codec: "hevc",
+    hdr: false,
+    yuv444: false,
+    vsync: false,
+    frame_pacing: false,
+    window_mode: "borderless",
+    absolute_mouse: true,
+    capture_sys_keys: false,
+    color_range: "full",
+    sharpness: 20,
+    low_latency_mode: true,
+    match_local_display: false,
+    show_perf_hud: false,
+    badges: ["4K 原画", "100 Mbps", "BT.709 Full"],
+    capability_note:
+      "推荐千兆局域网或高速 Direct 直连（上行带宽 ≥ 100 Mbps）；高级设置最高支持 150 Mbps。",
     is_default: false,
   },
   {
     id: "saver_1080p",
-    name: "省流 1080p",
-    tagline: "弱网 / 移动热点 / DERP 中转兜底",
+    name: "省流稳连 1080p",
+    tagline: "弱网 / 移动热点 / DERP 中继保底",
     description:
-      "1920×1080 @ 60fps 低码率起步，优先保证操作跟手与连接稳定，适合临时外网或 DERP 中转场景。",
+      "1920×1080 @ 60fps · 16 Mbps HEVC 8-bit · 在外出热点或 DERP 中继环境下优先保证低延迟与稳定不卡顿。",
     width: 1920,
     height: 1080,
     fps: 60,
-    bitrate_kbps: 15000,
+    bitrate_kbps: 16000,
     codec: "hevc",
     hdr: false,
     yuv444: false,
@@ -126,9 +222,14 @@ const DEMO_PRESETS: QualityPreset[] = [
     window_mode: "windowed",
     absolute_mouse: true,
     capture_sys_keys: false,
-    badges: ["低码率 15 Mbps", "DERP 友好", "HEVC / H.264"],
+    color_range: "limited",
+    sharpness: 15,
+    low_latency_mode: true,
+    match_local_display: false,
+    show_perf_hud: false,
+    badges: ["省流稳连", "16 Mbps", "中继友好"],
     capability_note:
-      "弱网环境下可在高级参数中进一步下调码率至 6–8 Mbps，或切换 H.264 兼容性模式。",
+      "弱网环境下可在高级参数中进一步下调码率至 6–10 Mbps，或切换 H.264 兼容性模式。",
     is_default: false,
   },
 ];
@@ -156,6 +257,12 @@ const DEMO_SHORTCUTS: ShortcutItem[] = [
     action: "远程隐私防窥开关（黑屏 / 静音 / 键鼠锁定）",
     description:
       "一键切换远端物理屏防窥黑屏、被控端静音与本地键鼠输入拦截；物理端可随时按 Ctrl+Alt+Esc 或 Ctrl+Alt+Del 紧急解锁。",
+  },
+  {
+    keys: "Ctrl + Alt + Shift + D",
+    action: "切换实时性能监控 HUD",
+    description:
+      "在顶部悬浮条实时显示 RTT / 解码耗时 / 帧率 / 码率 / 队列深度，便于验证低延迟与流畅度。",
   },
 ];
 
@@ -239,6 +346,11 @@ const DEMO_TAILSCALE_STATUS: TailscaleStatus = {
   account_email: "demo@example.com",
   control_url: null,
   host_relay_active: true,
+  tun_active: false,
+  tun_adapter_name: null,
+  tun_capable: true,
+  tun_blocked_reason: null,
+  system_tailscale_service_running: false,
 };
 
 let demoActiveSessions: ActiveSession[] = [];
@@ -291,6 +403,7 @@ let demoAppConfig: AppConfig = {
   update_channel_url: null,
   update_github_token: null,
   network_provider: "auto",
+  embedded_tun_mode: false,
   headscale_control_url: null,
   manual_lan_peers: [],
   host_listen_port: 47989,
@@ -492,6 +605,25 @@ export async function logoutNetworkAccount(): Promise<TailscaleStatus> {
   return invoke<TailscaleStatus>("logout_network_account");
 }
 
+export async function setEmbeddedTunMode(
+  enabled: boolean
+): Promise<TailscaleStatus> {
+  if (!isTauriRuntime()) {
+    await demoDelay(220);
+    demoAppConfig = {
+      ...demoAppConfig,
+      embedded_tun_mode: enabled,
+    };
+    const base = await getTailscaleStatus();
+    return {
+      ...base,
+      tun_active: enabled,
+      tun_adapter_name: enabled ? "PrismDesk" : null,
+    };
+  }
+  return invoke<TailscaleStatus>("set_embedded_tun_mode", { enabled });
+}
+
 export async function addManualLanPeer(
   hostname: string,
   ip: string,
@@ -668,6 +800,10 @@ export async function connectNativeSession(
       height: options.height,
       fps: options.fps,
       native_embedded: true,
+      bitrate_kbps: options.bitrate_kbps,
+      transport_mode: "direct",
+      color_range: options.color_range,
+      sharpness: options.sharpness,
     };
     demoActiveSessions = [
       ...demoActiveSessions.filter((s) => s.host_ip !== options.host_ip),
@@ -706,6 +842,49 @@ export async function getActiveSessions(): Promise<ActiveSession[]> {
     return [...demoActiveSessions];
   }
   return invoke<ActiveSession[]>("get_active_sessions");
+}
+
+export async function getLocalDisplayProfile(): Promise<LocalDisplayProfile> {
+  if (!isTauriRuntime()) {
+    return {
+      width: typeof window !== "undefined" ? Math.round(window.screen.width * (window.devicePixelRatio || 1)) : 2560,
+      height: typeof window !== "undefined" ? Math.round(window.screen.height * (window.devicePixelRatio || 1)) : 1440,
+      refresh_hz: 120,
+      dpi_scale_percent: typeof window !== "undefined" ? Math.round((window.devicePixelRatio || 1) * 100) : 100,
+      device_name: "Primary Display",
+    };
+  }
+  return invoke<LocalDisplayProfile>("get_local_display_profile");
+}
+
+export async function getSessionTelemetry(): Promise<StreamTelemetrySnapshot | null> {
+  if (!isTauriRuntime()) {
+    const active = demoActiveSessions[0];
+    if (!active) return null;
+    return {
+      host_ip: active.host_ip,
+      host_name: active.host_name,
+      live_fps: active.fps - 0.2,
+      rtt_ms: 4.8,
+      host_processing_ms: 2.6,
+      queue_ms: 0.4,
+      decode_ms: 1.5,
+      render_ms: 0.7,
+      pending_frames: 0,
+      received_bitrate_kbps: active.bitrate_kbps ?? 45000,
+      frames_decoded: 3600,
+      frames_rendered: 3600,
+      frames_skipped_present: 0,
+      frames_dropped: 0,
+      rtp_packets_lost: 0,
+      codec_label: active.codec === "hevc" ? "HEVC 8-bit" : "H.264",
+      color_range_full: active.color_range === "full",
+      sharpness: active.sharpness ?? 20,
+      hardware_accelerated: true,
+      transport_mode: active.transport_mode ?? "direct",
+    };
+  }
+  return invoke<StreamTelemetrySnapshot | null>("get_session_telemetry");
 }
 
 export async function startNativePairing(

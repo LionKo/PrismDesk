@@ -49,9 +49,19 @@ interface DeviceCardProps {
   onNotify: (msg: string) => void;
 }
 
-function getShortPresetLabel(preset: QualityPreset): string {
+function getShortPresetLabel(
+  preset: QualityPreset,
+  options: StreamLaunchOptions,
+  isCustomized: boolean
+): string {
+  if (isCustomized && (options.width !== preset.width || options.height !== preset.height || options.fps !== preset.fps)) {
+    return `${options.height}p${options.fps}`;
+  }
+  if (preset.id === "native_ultra") return "原画 1:1";
   if (preset.id === "office_1440p60") return "2K 60";
   if (preset.id === "smooth_1440p120") return "2K 120";
+  if (preset.id === "esports_low_latency") return "144Hz";
+  if (preset.id === "ultra_4k60") return "4K 60";
   if (preset.id === "saver_1080p") return "1080p";
   return `${preset.height}p${preset.fps}`;
 }
@@ -288,7 +298,9 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
         className="inline-flex h-9 items-center gap-1 rounded-xl border border-[#E5E9F0] bg-slate-50/90 px-2.5 text-xs font-medium text-slate-700 transition hover:border-slate-300 hover:bg-slate-100 dark:border-white/[0.08] dark:bg-[#202430] dark:text-slate-200 dark:hover:border-white/[0.16]"
       >
         <span className="tabular-metric">
-          {currentPreset ? getShortPresetLabel(currentPreset) : "2K 60"}
+          {currentPreset
+            ? getShortPresetLabel(currentPreset, options, isCustomized)
+            : "原画 1:1"}
         </span>
         {isCustomized && (
           <span
@@ -300,7 +312,7 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
       </button>
 
       {presetOpen && (
-        <div className="absolute right-0 bottom-full z-30 mb-1.5 w-48 overflow-hidden rounded-xl border border-[#E5E9F0] bg-white p-1.5 shadow-popover dark:border-white/[0.1] dark:bg-[#1E222E]">
+        <div className="absolute right-0 bottom-full z-30 mb-1.5 w-56 overflow-hidden rounded-xl border border-[#E5E9F0] bg-white p-1.5 shadow-popover dark:border-white/[0.1] dark:bg-[#1E222E]">
           <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
             画质预设
           </div>
@@ -314,16 +326,16 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
                   onSelectPreset(p.id);
                   setPresetOpen(false);
                 }}
-                className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs transition ${
+                className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
                   active
                     ? "bg-blue-50 font-semibold text-blue-700 dark:bg-blue-500/15 dark:text-blue-300"
                     : "text-slate-700 hover:bg-slate-100/80 dark:text-slate-300 dark:hover:bg-white/[0.06]"
                 }`}
               >
                 <div>
-                  <div>{p.name.split(" ")[0]}</div>
+                  <div>{p.name}</div>
                   <div className="tabular-metric text-[10px] opacity-70">
-                    {p.width}×{p.height} · {p.fps}fps
+                    {p.width}×{p.height} · {p.fps}fps · {(p.bitrate_kbps / 1000).toFixed(0)}M
                   </div>
                 </div>
                 {active && <Check className="h-3.5 w-3.5 shrink-0" />}

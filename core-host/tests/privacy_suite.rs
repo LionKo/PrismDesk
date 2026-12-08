@@ -312,6 +312,8 @@ fn make_nv_state_from_engine(engine: &HostEngine, http_port: u16, https_port: u1
         vda: engine.vda.clone(),
         privacy: engine.privacy.clone(),
         sessions: engine.sessions.clone(),
+        clipboard: engine.clipboard.clone(),
+        downloads: engine.downloads.clone(),
         logs: engine.logs.clone(),
         pair_wait_timeout_secs: 5,
         auto_pair_same_tailnet: Arc::new(AtomicBool::new(false)),

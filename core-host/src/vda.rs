@@ -911,6 +911,7 @@ mod windows_impl {
                 .as_bool()
                 && cur.dmPelsWidth == width
                 && cur.dmPelsHeight == height
+                && cur.dmDisplayFrequency == refresh_hz
             {
                 return;
             }

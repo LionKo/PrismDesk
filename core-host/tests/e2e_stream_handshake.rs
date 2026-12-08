@@ -26,6 +26,7 @@ use uuid::Uuid;
 struct CapturedDecodeUnit {
     frame_number: i32,
     frame_type: i32,
+    frame_host_processing_latency: u16,
     buffer_types: Vec<i32>,
     full_length: i32,
     payload: Vec<u8>,
@@ -98,6 +99,7 @@ unsafe extern "C" fn dr_submit_decode_unit(du: *mut ffi::DECODE_UNIT) -> c_int {
         frames.push(CapturedDecodeUnit {
             frame_number: unit.frameNumber,
             frame_type: unit.frameType,
+            frame_host_processing_latency: unit.frameHostProcessingLatency,
             buffer_types,
             full_length: unit.fullLength,
             payload,
@@ -476,6 +478,10 @@ async fn live_moonlight_common_c_full_pair_rtsp_enet_video_and_input_e2e() {
         );
         assert_eq!(frames[0].frame_number, 1);
         assert_eq!(frames[0].frame_type, ffi::FRAME_TYPE_IDR);
+        assert_eq!(
+            frames[0].frame_host_processing_latency, 10,
+            "hostProcessingLatency (0.1ms units) must roundtrip through Gen7 FRAME_HEADER into moonlight-common-c"
+        );
         if (negotiated_fmt & ffi::VIDEO_FORMAT_MASK_H265) != 0 {
             assert_eq!(
                 &frames[0].buffer_types[..4],

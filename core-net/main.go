@@ -17,9 +17,10 @@ func main() {
 	stateDir := flag.String("state-dir", "", "Persistent tsnet state root directory")
 	hostname := flag.String("hostname", "", "Embedded Tailscale hostname override")
 	controlURL := flag.String("control-url", "", "Optional Headscale ControlURL")
-	autoStart := flag.Bool("autostart", false, "Start embedded tsnet node immediately if persisted state exists")
-	hostRelay := flag.Bool("host-relay", false, "Enable host inbound relay automatically once running")
-	verbose := flag.Bool("verbose", false, "Verbose tsnet internal logging")
+	autoStart := flag.Bool("autostart", false, "Start embedded engine immediately if persisted state exists")
+	tunMode := flag.Bool("tun", false, "Run in OS-level Wintun virtual adapter mode (requires Administrator / LocalSystem and no running official Tailscale)")
+	hostRelay := flag.Bool("host-relay", false, "Enable host inbound relay automatically once running (userspace mode)")
+	verbose := flag.Bool("verbose", false, "Verbose internal logging")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -28,16 +29,19 @@ func main() {
 	daemon := NewNetDaemon(*stateDir, *hostname, *verbose, stop)
 	defer daemon.Close()
 
+	if *tunMode {
+		daemon.SetTunDesired(true)
+	}
 	if *hostRelay {
 		_ = daemon.SetHostRelay(HostRelayConfig{Enabled: true})
 	}
 
-	// Only auto-boot tsnet on startup if requested or persisted state already exists for the target mode.
+	// Only auto-boot on startup if requested and persisted state already exists (or --tun requested).
 	if *autoStart {
 		targetState := filepath.Join(daemon.stateDirForControlURL(*controlURL), "tailscaled.state")
 		if _, err := os.Stat(targetState); err == nil {
 			if err := daemon.EnsureStarted(*controlURL, "", *hostname); err != nil {
-				log.Printf("[core-net] autostart tsnet skipped: %v", err)
+				log.Printf("[core-net] autostart skipped: %v", err)
 			}
 		}
 	}

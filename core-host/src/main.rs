@@ -92,6 +92,16 @@ fn run_engine_blocking(cfg: HostConfig, external_stop: Option<watch::Receiver<bo
         let auto_start = cfg.auto_start_streaming;
         let engine = Arc::new(HostEngine::new(cfg)?);
 
+        // If Wintun OS-level TUN mode is enabled in %ProgramData%\PrismDesk\net-tun.json,
+        // boot prismdesk-net.exe --tun in the background immediately (even before desktop login).
+        {
+            let sup = engine.tun_supervisor.clone();
+            std::thread::Builder::new()
+                .name("prismdesk-tun-autostart".to_string())
+                .spawn(move || sup.boot_if_enabled())
+                .ok();
+        }
+
         if auto_start {
             if let Err(e) = engine.start_streaming_listeners().await {
                 engine
@@ -131,6 +141,7 @@ fn run_engine_blocking(cfg: HostConfig, external_stop: Option<watch::Receiver<bo
         }
 
         engine.stop_streaming_listeners();
+        engine.tun_supervisor.shutdown();
         Ok(())
     })
 }

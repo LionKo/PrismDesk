@@ -655,6 +655,11 @@ pub fn parse_tailscale_status_json(
         account_email: None,
         control_url: None,
         host_relay_active: false,
+        tun_active: false,
+        tun_adapter_name: None,
+        tun_capable: false,
+        tun_blocked_reason: None,
+        system_tailscale_service_running: false,
     })
 }
 
@@ -731,6 +736,11 @@ pub fn query_tailscale_status_sync() -> TailscaleStatus {
             account_email: None,
             control_url: None,
             host_relay_active: false,
+            tun_active: false,
+            tun_adapter_name: None,
+            tun_capable: false,
+            tun_blocked_reason: None,
+            system_tailscale_service_running: false,
         };
     };
 
@@ -763,6 +773,11 @@ pub fn query_tailscale_status_sync() -> TailscaleStatus {
                 account_email: None,
                 control_url: None,
                 host_relay_active: false,
+                tun_active: false,
+                tun_adapter_name: None,
+                tun_capable: false,
+                tun_blocked_reason: None,
+                system_tailscale_service_running: false,
             };
         }
     };
@@ -796,6 +811,11 @@ pub fn query_tailscale_status_sync() -> TailscaleStatus {
             account_email: None,
             control_url: None,
             host_relay_active: false,
+            tun_active: false,
+            tun_adapter_name: None,
+            tun_capable: false,
+            tun_blocked_reason: None,
+            system_tailscale_service_running: false,
         };
     }
 
@@ -827,6 +847,11 @@ pub fn query_tailscale_status_sync() -> TailscaleStatus {
             account_email: None,
             control_url: None,
             host_relay_active: false,
+            tun_active: false,
+            tun_adapter_name: None,
+            tun_capable: false,
+            tun_blocked_reason: None,
+            system_tailscale_service_running: false,
         };
     }
 
@@ -862,6 +887,11 @@ pub fn query_tailscale_status_sync() -> TailscaleStatus {
                 account_email: None,
                 control_url: None,
                 host_relay_active: false,
+                tun_active: false,
+                tun_adapter_name: None,
+                tun_capable: false,
+                tun_blocked_reason: None,
+                system_tailscale_service_running: false,
             }
         }
     }

@@ -105,6 +105,16 @@ pub struct TailscaleStatus {
     pub control_url: Option<String>,
     #[serde(default)]
     pub host_relay_active: bool,
+    #[serde(default)]
+    pub tun_active: bool,
+    #[serde(default)]
+    pub tun_adapter_name: Option<String>,
+    #[serde(default)]
+    pub tun_capable: bool,
+    #[serde(default)]
+    pub tun_blocked_reason: Option<String>,
+    #[serde(default)]
+    pub system_tailscale_service_running: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -175,12 +185,35 @@ pub struct PreflightReport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QualityPresetId {
+    #[serde(rename = "native_ultra")]
+    NativeUltra,
     #[serde(rename = "office_1440p60")]
     Office1440p60,
     #[serde(rename = "smooth_1440p120")]
     Smooth1440p120,
+    #[serde(rename = "esports_low_latency")]
+    EsportsLowLatency,
+    #[serde(rename = "ultra_4k60")]
+    Ultra4k60,
     #[serde(rename = "saver_1080p")]
     Saver1080p,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorRangeMode {
+    #[default]
+    Limited,
+    Full,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalDisplayProfile {
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: u32,
+    pub dpi_scale_percent: u32,
+    pub device_name: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,6 +249,16 @@ pub struct QualityPreset {
     pub window_mode: WindowMode,
     pub absolute_mouse: bool,
     pub capture_sys_keys: bool,
+    #[serde(default)]
+    pub color_range: ColorRangeMode,
+    #[serde(default)]
+    pub sharpness: u8,
+    #[serde(default = "default_true")]
+    pub low_latency_mode: bool,
+    #[serde(default)]
+    pub match_local_display: bool,
+    #[serde(default)]
+    pub show_perf_hud: bool,
     pub badges: Vec<String>,
     pub capability_note: String,
     pub is_default: bool,
@@ -239,6 +282,16 @@ pub struct StreamLaunchOptions {
     pub window_mode: WindowMode,
     pub absolute_mouse: bool,
     pub capture_sys_keys: bool,
+    #[serde(default)]
+    pub color_range: ColorRangeMode,
+    #[serde(default)]
+    pub sharpness: u8,
+    #[serde(default = "default_true")]
+    pub low_latency_mode: bool,
+    #[serde(default)]
+    pub match_local_display: bool,
+    #[serde(default)]
+    pub show_perf_hud: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -254,6 +307,52 @@ pub struct ActiveSession {
     pub height: u32,
     pub fps: u32,
     pub native_embedded: bool,
+    #[serde(default)]
+    pub bitrate_kbps: u32,
+    #[serde(default)]
+    pub transport_mode: String,
+    #[serde(default)]
+    pub color_range: ColorRangeMode,
+    #[serde(default)]
+    pub sharpness: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StreamTelemetrySnapshot {
+    pub host_ip: String,
+    pub host_name: String,
+    pub live_fps: f32,
+    pub rtt_ms: f32,
+    pub host_processing_ms: f32,
+    pub queue_ms: f32,
+    pub decode_ms: f32,
+    pub render_ms: f32,
+    pub pending_frames: u32,
+    pub received_bitrate_kbps: u32,
+    pub frames_decoded: u64,
+    pub frames_rendered: u64,
+    pub frames_skipped_present: u64,
+    pub frames_dropped: u64,
+    pub rtp_packets_lost: u64,
+    pub codec_label: String,
+    pub color_range_full: bool,
+    pub sharpness: u8,
+    pub hardware_accelerated: bool,
+    pub transport_mode: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostStreamTelemetrySnapshot {
+    pub capture_fps: f32,
+    pub encode_ms: f32,
+    pub capture_ms: f32,
+    pub bitrate_kbps: u32,
+    pub encoder_name: String,
+    pub is_hardware: bool,
+    pub color_range_full: bool,
+    pub frames_encoded: u64,
+    pub frames_dropped: u64,
+    pub idr_requests: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -319,7 +418,7 @@ pub struct HostPrivacyPolicyPatch {
     pub block_local_input: Option<bool>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UnifiedHostStatus {
     pub service_installed: bool,
     pub service_running: bool,
@@ -362,6 +461,8 @@ pub struct UnifiedHostStatus {
     pub listen_port: u16,
     pub legacy_conflict: Option<String>,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub stream_telemetry: Option<HostStreamTelemetrySnapshot>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -406,15 +507,40 @@ pub struct UnifiedLogExport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DevicePresetOverride {
     pub preset: QualityPresetId,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub fps: Option<u32>,
+    #[serde(default)]
     pub bitrate_kbps: Option<u32>,
+    #[serde(default)]
     pub codec: Option<VideoCodec>,
+    #[serde(default)]
     pub hdr: Option<bool>,
+    #[serde(default)]
     pub yuv444: Option<bool>,
+    #[serde(default)]
     pub vsync: Option<bool>,
+    #[serde(default)]
     pub frame_pacing: Option<bool>,
+    #[serde(default)]
     pub window_mode: Option<WindowMode>,
+    #[serde(default)]
     pub absolute_mouse: Option<bool>,
+    #[serde(default)]
     pub capture_sys_keys: Option<bool>,
+    #[serde(default)]
+    pub color_range: Option<ColorRangeMode>,
+    #[serde(default)]
+    pub sharpness: Option<u8>,
+    #[serde(default)]
+    pub low_latency_mode: Option<bool>,
+    #[serde(default)]
+    pub match_local_display: Option<bool>,
+    #[serde(default)]
+    pub show_perf_hud: Option<bool>,
 }
 
 fn default_true() -> bool {
@@ -468,6 +594,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub network_provider: NetworkProviderMode,
     #[serde(default)]
+    pub embedded_tun_mode: bool,
+    #[serde(default)]
     pub headscale_control_url: Option<String>,
     #[serde(default)]
     pub manual_lan_peers: Vec<ManualLanPeer>,
@@ -503,6 +631,7 @@ impl Default for AppConfig {
             update_channel_url: None,
             update_github_token: None,
             network_provider: NetworkProviderMode::Auto,
+            embedded_tun_mode: false,
             headscale_control_url: None,
             manual_lan_peers: Vec::new(),
             host_listen_port: 47989,

@@ -1,6 +1,6 @@
 [package]
 name = "prismdesk-host"
-version = "0.1.6"
+version = "0.1.7"
 description = "PrismDesk Unified Headless Host Engine (PrismDeskService) & Integrated SudoVDA Manager"
 authors = ["PrismDesk Contributors"]
 license = "GPL-3.0-only"
@@ -28,6 +28,7 @@ dirs = "5"
 uuid = { version = "1", features = ["v4"] }
 sha2 = "0.10"
 hex = "0.4"
+flate2 = "1"
 aes = "0.8"
 cbc = "0.1"
 cipher = "0.4"
@@ -55,6 +56,9 @@ windows = { version = "0.62", features = [
     "Win32_System_IO",
     "Win32_System_Ioctl",
     "Win32_System_Memory",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
     "Win32_System_StationsAndDesktops",
     "Win32_System_Threading",
     "Win32_System_JobObjects",
@@ -68,6 +72,7 @@ windows = { version = "0.62", features = [
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
     "Win32_Devices_FunctionDiscovery",
+    "Win32_UI_Shell",
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",

@@ -7,19 +7,26 @@
 
 use crate::audio::WasapiOpusAudioRenderer;
 use crate::certs::{random_bytes, ClientIdentity};
-use crate::decoder::{has_mft_decoder_for_codec, D3d11MftVideoRenderer, DecoderMetrics};
+use crate::decoder::{
+    elevate_current_thread_for_video, has_mft_decoder_for_codec, D3d11MftVideoRenderer,
+    DecoderConfig, DecoderMetrics, DeferredResizeState,
+};
 use crate::ffi;
 use crate::gamestream::{
     GameStreamClient, GameStreamError, LaunchParameters, DEFAULT_HTTPS_PORT, DEFAULT_HTTP_PORT,
 };
-use crate::window::{spawn_stream_window, StreamWindowConfig, StreamWindowHandle, StreamWindowMode};
+use crate::window::{
+    spawn_stream_window, StreamWindowCallbacks, StreamWindowConfig, StreamWindowHandle,
+    StreamWindowMode,
+};
 use chrono::Utc;
+use serde::{Deserialize, Serialize};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::thread;
-use std::time::Duration;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientCodec {
@@ -48,8 +55,97 @@ pub struct NativeConnectRequest {
     pub yuv444: bool,
     pub vsync: bool,
     pub frame_pacing: bool,
+    pub color_range_full: bool,
+    /// Text sharpening strength (`0..=100`, clamped on use).
+    pub sharpness: u8,
+    pub low_latency_mode: bool,
+    pub show_perf_hud: bool,
+    pub absolute_mouse: bool,
     pub window_mode: StreamWindowMode,
     pub capture_sys_keys: bool,
+}
+
+impl Default for NativeConnectRequest {
+    fn default() -> Self {
+        Self {
+            host_ip: String::new(),
+            logical_host_ip: None,
+            host_name: String::new(),
+            app_name: "Desktop".to_string(),
+            http_port: DEFAULT_HTTP_PORT,
+            https_port: DEFAULT_HTTPS_PORT,
+            rtsp_port_override: None,
+            pinned_server_cert_pem: None,
+            certs_dir: PathBuf::new(),
+            width: 2560,
+            height: 1440,
+            fps: 60,
+            bitrate_kbps: 40_000,
+            codec: ClientCodec::Hevc,
+            hdr: false,
+            yuv444: false,
+            vsync: false,
+            frame_pacing: false,
+            color_range_full: false,
+            sharpness: 20,
+            low_latency_mode: true,
+            show_perf_hud: false,
+            absolute_mouse: true,
+            window_mode: StreamWindowMode::Windowed,
+            capture_sys_keys: false,
+        }
+    }
+}
+
+/// Live client-side streaming telemetry snapshot exposed to Tauri UI & diagnostics.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ClientTelemetrySnapshot {
+    pub live_fps: f32,
+    pub rtt_ms: f32,
+    pub host_processing_ms: f32,
+    pub queue_ms: f32,
+    pub decode_ms: f32,
+    pub render_ms: f32,
+    pub pending_frames: u32,
+    pub received_bitrate_kbps: u32,
+    pub frames_decoded: u64,
+    pub frames_rendered: u64,
+    pub frames_skipped_present: u64,
+    pub frames_dropped: u64,
+    pub rtp_packets_lost: u64,
+    pub codec_label: String,
+    pub color_range_full: bool,
+    pub sharpness: u8,
+    pub hardware_accelerated: bool,
+}
+
+/// Builds a `ClientTelemetrySnapshot` from `DecoderMetrics`, estimated RTT, and RTP video stats.
+pub fn build_client_telemetry_snapshot(
+    metrics: &DecoderMetrics,
+    rtt_ms: Option<u32>,
+    rtp_stats: &ffi::RTP_VIDEO_STATS,
+) -> ClientTelemetrySnapshot {
+    let rtp_lost = (rtp_stats.packetCountFecFailed as u64)
+        .saturating_add(rtp_stats.packetCountInvalid as u64);
+    ClientTelemetrySnapshot {
+        live_fps: metrics.current_fps as f32,
+        rtt_ms: rtt_ms.map(|r| r as f32).unwrap_or(0.0),
+        host_processing_ms: metrics.host_processing_ms,
+        queue_ms: metrics.queue_ms,
+        decode_ms: metrics.decode_ms,
+        render_ms: metrics.render_ms,
+        pending_frames: metrics.pending_frames,
+        received_bitrate_kbps: metrics.received_bitrate_kbps,
+        frames_decoded: metrics.frames_decoded,
+        frames_rendered: metrics.frames_rendered,
+        frames_skipped_present: metrics.frames_skipped_present,
+        frames_dropped: metrics.frames_dropped,
+        rtp_packets_lost: rtp_lost,
+        codec_label: metrics.codec_label.clone(),
+        color_range_full: metrics.color_range_full,
+        sharpness: metrics.sharpness,
+        hardware_accelerated: metrics.hardware_accelerated,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -69,6 +165,11 @@ pub type LogCallback = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
 static GLOBAL_LOG_CB: OnceLock<Mutex<Option<LogCallback>>> = OnceLock::new();
 static GLOBAL_VIDEO_RENDERER: OnceLock<Mutex<Option<D3d11MftVideoRenderer>>> = OnceLock::new();
+static GLOBAL_DECODER_CONFIG: OnceLock<Mutex<DecoderConfig>> = OnceLock::new();
+static GLOBAL_DEFERRED_RESIZE: OnceLock<DeferredResizeState> = OnceLock::new();
+static GLOBAL_VIDEO_DECODE_THREAD: OnceLock<Mutex<Option<JoinHandle<()>>>> = OnceLock::new();
+static GLOBAL_LATEST_TELEMETRY: OnceLock<Mutex<Option<ClientTelemetrySnapshot>>> = OnceLock::new();
+static VIDEO_DECODE_STOP: AtomicBool = AtomicBool::new(false);
 static GLOBAL_AUDIO_RENDERER: OnceLock<Mutex<Option<WasapiOpusAudioRenderer>>> = OnceLock::new();
 static GLOBAL_ACTIVE_SESSION: OnceLock<Mutex<Option<ActiveNativeSession>>> = OnceLock::new();
 static GLOBAL_FORWARD_INPUT: OnceLock<Mutex<Option<Arc<AtomicBool>>>> = OnceLock::new();
@@ -90,6 +191,33 @@ fn log_sink_slot() -> &'static Mutex<Option<LogCallback>> {
 
 fn video_renderer_slot() -> &'static Mutex<Option<D3d11MftVideoRenderer>> {
     GLOBAL_VIDEO_RENDERER.get_or_init(|| Mutex::new(None))
+}
+
+fn decoder_config_slot() -> &'static Mutex<DecoderConfig> {
+    GLOBAL_DECODER_CONFIG.get_or_init(|| Mutex::new(DecoderConfig::default()))
+}
+
+fn deferred_resize_state() -> &'static DeferredResizeState {
+    GLOBAL_DEFERRED_RESIZE.get_or_init(DeferredResizeState::new)
+}
+
+fn video_decode_thread_slot() -> &'static Mutex<Option<JoinHandle<()>>> {
+    GLOBAL_VIDEO_DECODE_THREAD.get_or_init(|| Mutex::new(None))
+}
+
+fn latest_telemetry_slot() -> &'static Mutex<Option<ClientTelemetrySnapshot>> {
+    GLOBAL_LATEST_TELEMETRY.get_or_init(|| Mutex::new(None))
+}
+
+/// Returns a live telemetry snapshot for the currently active native streaming session, if any.
+pub fn get_active_session_telemetry() -> Option<ClientTelemetrySnapshot> {
+    if !GLOBAL_STREAM_ACTIVE.load(Ordering::Acquire) {
+        return None;
+    }
+    latest_telemetry_slot()
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
 }
 
 fn audio_renderer_slot() -> &'static Mutex<Option<WasapiOpusAudioRenderer>> {
@@ -165,7 +293,7 @@ unsafe extern "C" fn ml_log_sink_trampoline(msg: *const c_char) {
     }
 }
 
-// --- moonlight-common-c Decoder Callbacks ---
+// --- moonlight-common-c Pull-Renderer Decoder Callbacks ---
 
 unsafe extern "C" fn dr_setup(
     video_format: c_int,
@@ -176,7 +304,11 @@ unsafe extern "C" fn dr_setup(
     dr_flags: c_int,
 ) -> c_int {
     let hwnd_raw = context as isize;
-    let vsync = (dr_flags & 1) != 0;
+    let mut dec_cfg = decoder_config_slot()
+        .lock()
+        .map(|g| *g)
+        .unwrap_or_default();
+    dec_cfg.vsync = (dr_flags & 1) != 0;
     let logger: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|m| emit_log("info", m));
 
     match D3d11MftVideoRenderer::new(
@@ -185,7 +317,7 @@ unsafe extern "C" fn dr_setup(
         width.max(16) as u32,
         height.max(16) as u32,
         redraw_rate.max(1) as u32,
-        vsync,
+        dec_cfg,
         logger,
     ) {
         Ok(renderer) => {
@@ -202,10 +334,100 @@ unsafe extern "C" fn dr_setup(
 }
 
 unsafe extern "C" fn dr_start() {
-    emit_log("info", "原生视频解码管线已启动 (D3D11 + Media Foundation)");
+    VIDEO_DECODE_STOP.store(false, Ordering::Release);
+    emit_log(
+        "info",
+        "原生视频解码管线已启动 (独立 Pull 解码渲染线程 + D3D11/MFT 零积压管线)",
+    );
+
+    let handle = thread::Builder::new()
+        .name("prismdesk-video-decode".to_string())
+        .spawn(|| {
+            elevate_current_thread_for_video();
+            let mut last_hud_push = Instant::now() - Duration::from_secs(1);
+
+            while !VIDEO_DECODE_STOP.load(Ordering::Acquire) {
+                let mut frame_handle: ffi::VIDEO_FRAME_HANDLE = std::ptr::null_mut();
+                let mut du: *mut ffi::DECODE_UNIT = std::ptr::null_mut();
+                let ok = unsafe { ffi::LiWaitForNextVideoFrame(&mut frame_handle, &mut du) };
+                if !ok {
+                    break;
+                }
+                if du.is_null() {
+                    unsafe {
+                        ffi::LiCompleteVideoFrame(frame_handle, ffi::DR_OK);
+                    }
+                    continue;
+                }
+
+                let pending = ffi::pending_video_frames();
+                let resize_state = deferred_resize_state();
+                let minimized = resize_state.is_minimized();
+
+                let (status, metrics_opt): (c_int, Option<DecoderMetrics>) =
+                    if let Ok(mut slot) = video_renderer_slot().lock() {
+                        if let Some(renderer) = slot.as_mut() {
+                            renderer.apply_deferred_resize(resize_state);
+                            let st =
+                                unsafe { renderer.submit_decode_unit(&*du, pending, minimized) };
+                            (st, Some(renderer.metrics_snapshot()))
+                        } else {
+                            (ffi::DR_OK, None)
+                        }
+                    } else {
+                        (ffi::DR_OK, None)
+                    };
+
+                unsafe {
+                    ffi::LiCompleteVideoFrame(frame_handle, status);
+                }
+
+                if let Some(metrics) = metrics_opt {
+                    let rtt = ffi::estimated_rtt_ms().map(|(r, _)| r);
+                    let rtp_stats = ffi::rtp_video_stats();
+                    let snap = build_client_telemetry_snapshot(&metrics, rtt, &rtp_stats);
+                    if let Ok(mut tslot) = latest_telemetry_slot().lock() {
+                        *tslot = Some(snap);
+                    }
+
+                    // Push immediately for first 3 frames (hides GDI backdrop on frame 1),
+                    // then throttle HUD mutex updates to <=30Hz to eliminate lock traffic at 120/144fps.
+                    if metrics.frames_rendered <= 3
+                        || last_hud_push.elapsed() >= Duration::from_millis(33)
+                    {
+                        last_hud_push = Instant::now();
+                        if let Ok(active) = active_session_slot().lock() {
+                            if let Some(sess) = active.as_ref() {
+                                sess.window.update_metrics(&metrics);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+    match handle {
+        Ok(jh) => {
+            if let Ok(mut slot) = video_decode_thread_slot().lock() {
+                *slot = Some(jh);
+            }
+        }
+        Err(e) => {
+            emit_log("error", format!("启动独立视频解码线程失败: {e}"));
+        }
+    }
 }
 
 unsafe extern "C" fn dr_stop() {
+    VIDEO_DECODE_STOP.store(true, Ordering::Release);
+    ffi::LiWakeWaitForVideoFrame();
+    let taken = video_decode_thread_slot()
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take());
+    if let Some(jh) = taken {
+        let _ = jh.join();
+    }
     if let Ok(mut slot) = video_renderer_slot().lock() {
         if let Some(r) = slot.as_mut() {
             r.flush();
@@ -214,36 +436,12 @@ unsafe extern "C" fn dr_stop() {
 }
 
 unsafe extern "C" fn dr_cleanup() {
+    if let Ok(mut tslot) = latest_telemetry_slot().lock() {
+        *tslot = None;
+    }
     if let Ok(mut slot) = video_renderer_slot().lock() {
         *slot = None;
     }
-}
-
-unsafe extern "C" fn dr_submit_decode_unit(du: *mut ffi::DECODE_UNIT) -> c_int {
-    if du.is_null() {
-        return ffi::DR_OK;
-    }
-    let (status, metrics): (c_int, Option<DecoderMetrics>) =
-        if let Ok(mut slot) = video_renderer_slot().lock() {
-            if let Some(renderer) = slot.as_mut() {
-                let st = renderer.submit_decode_unit(&*du);
-                let m = renderer.metrics_snapshot();
-                (st, Some(m))
-            } else {
-                (ffi::DR_OK, None)
-            }
-        } else {
-            (ffi::DR_OK, None)
-        };
-
-    if let Some(metrics) = metrics {
-        if let Ok(active) = active_session_slot().lock() {
-            if let Some(sess) = active.as_ref() {
-                sess.window.update_metrics(&metrics);
-            }
-        }
-    }
-    status
 }
 
 // --- moonlight-common-c Audio Callbacks ---
@@ -585,6 +783,40 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
     let initial_privacy_identity = gs.identity.clone();
     let initial_privacy_pinned_cert = req.pinned_server_cert_pem.clone();
 
+    let sas_in_flight = Arc::new(AtomicBool::new(false));
+    let sas_host_ip = req.host_ip.clone();
+    let sas_host_name = req.host_name.clone();
+    let sas_https_port = gs.https_port;
+    let sas_identity = gs.identity.clone();
+    let sas_pinned_cert = req.pinned_server_cert_pem.clone();
+
+    let disp_in_flight = Arc::new(AtomicBool::new(false));
+    let disp_host_ip = req.host_ip.clone();
+    let disp_host_name = req.host_name.clone();
+    let disp_https_port = gs.https_port;
+    let disp_identity = gs.identity.clone();
+    let disp_pinned_cert = req.pinned_server_cert_pem.clone();
+
+    let upload_in_flight = Arc::new(AtomicBool::new(false));
+    let upload_host_ip = req.host_ip.clone();
+    let upload_host_name = req.host_name.clone();
+    let upload_https_port = gs.https_port;
+    let upload_identity = gs.identity.clone();
+    let upload_pinned_cert = req.pinned_server_cert_pem.clone();
+
+    let download_in_flight = Arc::new(AtomicBool::new(false));
+    let download_host_ip = req.host_ip.clone();
+    let download_host_name = req.host_name.clone();
+    let download_https_port = gs.https_port;
+    let download_identity = gs.identity.clone();
+    let download_pinned_cert = req.pinned_server_cert_pem.clone();
+
+    let bg_host_ip = req.host_ip.clone();
+    let bg_host_name = req.host_name.clone();
+    let bg_https_port = gs.https_port;
+    let bg_identity = gs.identity.clone();
+    let bg_pinned_cert = req.pinned_server_cert_pem.clone();
+
     let window = Arc::new(spawn_stream_window(
         StreamWindowConfig {
             title: format!("PrismDesk — {} ({})", req.host_name, req.app_name),
@@ -595,200 +827,458 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
             fps: req.fps,
             window_mode: req.window_mode,
             capture_sys_keys: req.capture_sys_keys,
+            show_perf_hud: req.show_perf_hud,
+            absolute_mouse: req.absolute_mouse,
         },
         forward_input.clone(),
-        Arc::new(|w, h| {
-            if let Ok(mut slot) = video_renderer_slot().lock() {
-                if let Some(r) = slot.as_mut() {
-                    r.resize(w, h);
+        StreamWindowCallbacks {
+            on_resize: Arc::new(|w, h| {
+                // Lock-free deferred resize consumed on the video decode thread (zero UI/decode contention)
+                deferred_resize_state().request_resize(w, h);
+            }),
+            on_disconnect: Arc::new(move || {
+                if !stopping_for_cb.swap(true, Ordering::AcqRel) {
+                    emit_log("info", "串流窗口关闭，执行本地安全断开 LiStopConnection（保留远端桌面）");
+                    GLOBAL_STREAM_ACTIVE.store(false, Ordering::Release);
+                    forward_for_cb.store(false, Ordering::Release);
+                    if let Ok(mut active) = active_session_slot().lock() {
+                        *active = None;
+                    }
+                    // Run LiStopConnection serialized under LIMELIGHT_LIFECYCLE_LOCK off the UI thread
+                    thread::Builder::new()
+                        .name("prismdesk-limelight-stop".to_string())
+                        .spawn(stop_limelight_serialized)
+                        .ok();
                 }
-            }
-        }),
-        Arc::new(move || {
-            if !stopping_for_cb.swap(true, Ordering::AcqRel) {
-                emit_log("info", "串流窗口关闭，执行本地安全断开 LiStopConnection（保留远端桌面）");
-                GLOBAL_STREAM_ACTIVE.store(false, Ordering::Release);
-                forward_for_cb.store(false, Ordering::Release);
-                if let Ok(mut active) = active_session_slot().lock() {
-                    *active = None;
+            }),
+            on_toggle_privacy: Arc::new(move |target_enable: bool| {
+                if privacy_in_flight.swap(true, Ordering::AcqRel) {
+                    return;
                 }
-                // Run LiStopConnection serialized under LIMELIGHT_LIFECYCLE_LOCK off the UI thread
+                let in_flight = privacy_in_flight.clone();
+                let host_ip = privacy_host_ip.clone();
+                let host_name = privacy_host_name.clone();
+                let identity = privacy_identity.clone();
+                let pinned_cert = privacy_pinned_cert.clone();
+                let https_port = privacy_https_port;
+
                 thread::Builder::new()
-                    .name("prismdesk-limelight-stop".to_string())
-                    .spawn(stop_limelight_serialized)
+                    .name("prismdesk-hud-remote-privacy".to_string())
+                    .spawn(move || {
+                        let update = crate::gamestream::RemotePrivacyUpdate::all(target_enable);
+                        let result = crate::gamestream::set_remote_privacy(
+                            &host_ip,
+                            https_port,
+                            &identity,
+                            pinned_cert.as_deref(),
+                            &update,
+                        );
+                        let (active_opt, supported) = match result {
+                            Ok(resp) => {
+                                emit_log(
+                                    "info",
+                                    format!(
+                                        "远端 {} ({}) 隐私模式已{}: blackout={}, mute_mode={}, input_blocked={} ({})",
+                                        host_name,
+                                        host_ip,
+                                        if resp.privacy_active { "开启" } else { "关闭" },
+                                        resp.blackout_active,
+                                        resp.mute_mode,
+                                        resp.input_blocked,
+                                        resp.message
+                                    ),
+                                );
+                                (Some(resp.privacy_active), true)
+                            }
+                            Err(err) if err.is_not_found() => {
+                                emit_log(
+                                    "warn",
+                                    format!(
+                                        "远端 {} ({}) 不支持 /privacy 隐私控制接口: {err}",
+                                        host_name, host_ip
+                                    ),
+                                );
+                                (None, false)
+                            }
+                            Err(err) => {
+                                emit_log(
+                                    "error",
+                                    format!(
+                                        "向 {} ({}) 切换远端隐私模式失败: {err}",
+                                        host_name, host_ip
+                                    ),
+                                );
+                                (None, true)
+                            }
+                        };
+                        if let Ok(active) = active_session_slot().lock() {
+                            if let Some(sess) = active.as_ref() {
+                                sess.window.notify_privacy_toggle_result(active_opt, supported);
+                            }
+                        }
+                        in_flight.store(false, Ordering::Release);
+                    })
                     .ok();
-            }
-        }),
-        Arc::new(move |target_enable: bool| {
-            if privacy_in_flight.swap(true, Ordering::AcqRel) {
-                return;
-            }
-            let in_flight = privacy_in_flight.clone();
-            let host_ip = privacy_host_ip.clone();
-            let host_name = privacy_host_name.clone();
-            let identity = privacy_identity.clone();
-            let pinned_cert = privacy_pinned_cert.clone();
-            let https_port = privacy_https_port;
+            }),
+            on_remote_lock: Arc::new(move || {
+                if lock_in_flight.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                let in_flight = lock_in_flight.clone();
+                let host_ip = lock_host_ip.clone();
+                let host_name = lock_host_name.clone();
+                let identity = lock_identity.clone();
+                let pinned_cert = lock_pinned_cert.clone();
+                let https_port = lock_https_port;
 
-            thread::Builder::new()
-                .name("prismdesk-hud-remote-privacy".to_string())
-                .spawn(move || {
-                    let update = crate::gamestream::RemotePrivacyUpdate::all(target_enable);
-                    let result = crate::gamestream::set_remote_privacy(
-                        &host_ip,
-                        https_port,
-                        &identity,
-                        pinned_cert.as_deref(),
-                        &update,
-                    );
-                    let (active_opt, supported) = match result {
-                        Ok(resp) => {
-                            emit_log(
-                                "info",
-                                format!(
-                                    "远端 {} ({}) 隐私模式已{}: blackout={}, mute_mode={}, input_blocked={} ({})",
-                                    host_name,
-                                    host_ip,
-                                    if resp.privacy_active { "开启" } else { "关闭" },
-                                    resp.blackout_active,
-                                    resp.mute_mode,
-                                    resp.input_blocked,
-                                    resp.message
-                                ),
-                            );
-                            (Some(resp.privacy_active), true)
+                thread::Builder::new()
+                    .name("prismdesk-hud-remote-lock".to_string())
+                    .spawn(move || {
+                        let result = crate::gamestream::send_remote_power(
+                            &host_ip,
+                            https_port,
+                            &identity,
+                            pinned_cert.as_deref(),
+                            "lock",
+                            0,
+                        );
+                        let ok = match result {
+                            Ok(resp) => {
+                                emit_log(
+                                    "info",
+                                    format!(
+                                        "已向 {} ({}) 发送远端锁屏指令: {}",
+                                        host_name, host_ip, resp.message
+                                    ),
+                                );
+                                resp.accepted
+                            }
+                            Err(err) => {
+                                emit_log(
+                                    "error",
+                                    format!("向 {} ({}) 发送远端锁屏指令失败: {err}", host_name, host_ip),
+                                );
+                                false
+                            }
+                        };
+                        if let Ok(active) = active_session_slot().lock() {
+                            if let Some(sess) = active.as_ref() {
+                                sess.window.notify_lock_result(ok);
+                            }
                         }
-                        Err(err) if err.is_not_found() => {
-                            emit_log(
-                                "warn",
-                                format!(
-                                    "远端 {} ({}) 不支持 /privacy 隐私控制接口: {err}",
-                                    host_name, host_ip
-                                ),
-                            );
-                            (None, false)
-                        }
-                        Err(err) => {
-                            emit_log(
-                                "error",
-                                format!(
-                                    "向 {} ({}) 切换远端隐私模式失败: {err}",
-                                    host_name, host_ip
-                                ),
-                            );
-                            (None, true)
-                        }
-                    };
-                    if let Ok(active) = active_session_slot().lock() {
-                        if let Some(sess) = active.as_ref() {
-                            sess.window.notify_privacy_toggle_result(active_opt, supported);
-                        }
-                    }
-                    in_flight.store(false, Ordering::Release);
-                })
-                .ok();
-        }),
-        Arc::new(move || {
-            if lock_in_flight.swap(true, Ordering::AcqRel) {
-                return;
-            }
-            let in_flight = lock_in_flight.clone();
-            let host_ip = lock_host_ip.clone();
-            let host_name = lock_host_name.clone();
-            let identity = lock_identity.clone();
-            let pinned_cert = lock_pinned_cert.clone();
-            let https_port = lock_https_port;
+                        in_flight.store(false, Ordering::Release);
+                    })
+                    .ok();
+            }),
+            on_remote_shutdown: Arc::new(move || {
+                if shutdown_in_flight.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                let in_flight = shutdown_in_flight.clone();
+                let host_ip = shutdown_host_ip.clone();
+                let host_name = shutdown_host_name.clone();
+                let identity = shutdown_identity.clone();
+                let pinned_cert = shutdown_pinned_cert.clone();
+                let https_port = shutdown_https_port;
 
-            thread::Builder::new()
-                .name("prismdesk-hud-remote-lock".to_string())
-                .spawn(move || {
-                    let result = crate::gamestream::send_remote_power(
-                        &host_ip,
-                        https_port,
-                        &identity,
-                        pinned_cert.as_deref(),
-                        "lock",
-                        0,
-                    );
-                    let ok = match result {
-                        Ok(resp) => {
-                            emit_log(
-                                "info",
-                                format!(
-                                    "已向 {} ({}) 发送远端锁屏指令: {}",
-                                    host_name, host_ip, resp.message
-                                ),
-                            );
-                            resp.accepted
+                thread::Builder::new()
+                    .name("prismdesk-hud-remote-power".to_string())
+                    .spawn(move || {
+                        let result = crate::gamestream::send_remote_power(
+                            &host_ip,
+                            https_port,
+                            &identity,
+                            pinned_cert.as_deref(),
+                            "shutdown",
+                            5,
+                        );
+                        let ok = match result {
+                            Ok(resp) => {
+                                emit_log(
+                                    "info",
+                                    format!(
+                                        "已向 {} ({}) 发送远程关机指令（{}秒后关机）: {}",
+                                        host_name, host_ip, resp.delay_secs, resp.message
+                                    ),
+                                );
+                                resp.accepted
+                            }
+                            Err(err) => {
+                                emit_log(
+                                    "error",
+                                    format!("向 {} ({}) 发送远程关机指令失败: {err}", host_name, host_ip),
+                                );
+                                false
+                            }
+                        };
+                        if let Ok(active) = active_session_slot().lock() {
+                            if let Some(sess) = active.as_ref() {
+                                sess.window.notify_shutdown_result(ok);
+                            }
                         }
-                        Err(err) => {
-                            emit_log(
-                                "error",
-                                format!("向 {} ({}) 发送远端锁屏指令失败: {err}", host_name, host_ip),
-                            );
-                            false
-                        }
-                    };
-                    if let Ok(active) = active_session_slot().lock() {
-                        if let Some(sess) = active.as_ref() {
-                            sess.window.notify_lock_result(ok);
-                        }
-                    }
-                    in_flight.store(false, Ordering::Release);
-                })
-                .ok();
-        }),
-        Arc::new(move || {
-            if shutdown_in_flight.swap(true, Ordering::AcqRel) {
-                return;
-            }
-            let in_flight = shutdown_in_flight.clone();
-            let host_ip = shutdown_host_ip.clone();
-            let host_name = shutdown_host_name.clone();
-            let identity = shutdown_identity.clone();
-            let pinned_cert = shutdown_pinned_cert.clone();
-            let https_port = shutdown_https_port;
+                        in_flight.store(false, Ordering::Release);
+                    })
+                    .ok();
+            }),
+            on_remote_sas: Arc::new(move || {
+                if sas_in_flight.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                let in_flight = sas_in_flight.clone();
+                let host_ip = sas_host_ip.clone();
+                let host_name = sas_host_name.clone();
+                let identity = sas_identity.clone();
+                let pinned_cert = sas_pinned_cert.clone();
+                let https_port = sas_https_port;
 
-            thread::Builder::new()
-                .name("prismdesk-hud-remote-power".to_string())
-                .spawn(move || {
-                    let result = crate::gamestream::send_remote_power(
-                        &host_ip,
-                        https_port,
-                        &identity,
-                        pinned_cert.as_deref(),
-                        "shutdown",
-                        5,
-                    );
-                    let ok = match result {
-                        Ok(resp) => {
-                            emit_log(
-                                "info",
-                                format!(
-                                    "已向 {} ({}) 发送远程关机指令（{}秒后关机）: {}",
-                                    host_name, host_ip, resp.delay_secs, resp.message
-                                ),
-                            );
-                            resp.accepted
+                thread::Builder::new()
+                    .name("prismdesk-hud-remote-sas".to_string())
+                    .spawn(move || {
+                        let ok = match crate::gamestream::send_remote_power(
+                            &host_ip,
+                            https_port,
+                            &identity,
+                            pinned_cert.as_deref(),
+                            "sas",
+                            0,
+                        ) {
+                            Ok(resp) => {
+                                emit_log(
+                                    "info",
+                                    format!(
+                                        "已向 {} ({}) 发送 Ctrl+Alt+Del (SAS): {}",
+                                        host_name, host_ip, resp.message
+                                    ),
+                                );
+                                resp.accepted
+                            }
+                            Err(err) => {
+                                emit_log(
+                                    "error",
+                                    format!("向 {} ({}) 发送 Ctrl+Alt+Del 失败: {err}", host_name, host_ip),
+                                );
+                                false
+                            }
+                        };
+                        if let Ok(active) = active_session_slot().lock() {
+                            if let Some(sess) = active.as_ref() {
+                                sess.window.show_action_feedback(
+                                    if ok { "已发CAD" } else { "CAD失败" },
+                                    !ok,
+                                );
+                            }
                         }
-                        Err(err) => {
-                            emit_log(
-                                "error",
-                                format!("向 {} ({}) 发送远程关机指令失败: {err}", host_name, host_ip),
-                            );
-                            false
+                        in_flight.store(false, Ordering::Release);
+                    })
+                    .ok();
+            }),
+            on_select_display: Arc::new(move |output_name: String| {
+                if disp_in_flight.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                let in_flight = disp_in_flight.clone();
+                let host_ip = disp_host_ip.clone();
+                let host_name = disp_host_name.clone();
+                let identity = disp_identity.clone();
+                let pinned_cert = disp_pinned_cert.clone();
+                let https_port = disp_https_port;
+
+                thread::Builder::new()
+                    .name("prismdesk-hud-select-display".to_string())
+                    .spawn(move || {
+                        match crate::gamestream::select_remote_display(
+                            &host_ip,
+                            https_port,
+                            &identity,
+                            pinned_cert.as_deref(),
+                            &output_name,
+                        ) {
+                            Ok(resp) => {
+                                emit_log(
+                                    "info",
+                                    format!(
+                                        "已切换远端 {} ({}) 采集显示器为 {}",
+                                        host_name, host_ip, output_name
+                                    ),
+                                );
+                                if let Ok(active) = active_session_slot().lock() {
+                                    if let Some(sess) = active.as_ref() {
+                                        sess.window
+                                            .update_remote_displays(resp.active_output, resp.displays);
+                                        sess.window.show_action_feedback("已切屏", false);
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                emit_log(
+                                    "error",
+                                    format!("切换远端显示器失败: {err}"),
+                                );
+                                if let Ok(active) = active_session_slot().lock() {
+                                    if let Some(sess) = active.as_ref() {
+                                        sess.window.show_action_feedback("切屏失败", true);
+                                    }
+                                }
+                            }
                         }
-                    };
-                    if let Ok(active) = active_session_slot().lock() {
-                        if let Some(sess) = active.as_ref() {
-                            sess.window.notify_shutdown_result(ok);
+                        in_flight.store(false, Ordering::Release);
+                    })
+                    .ok();
+            }),
+            on_upload_files: Arc::new(move |paths: Vec<PathBuf>| {
+                if paths.is_empty() || upload_in_flight.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                let in_flight = upload_in_flight.clone();
+                let host_ip = upload_host_ip.clone();
+                let host_name = upload_host_name.clone();
+                let identity = upload_identity.clone();
+                let pinned_cert = upload_pinned_cert.clone();
+                let https_port = upload_https_port;
+
+                thread::Builder::new()
+                    .name("prismdesk-file-upload".to_string())
+                    .spawn(move || {
+                        let total = paths.len();
+                        let mut ok_count = 0usize;
+                        for path in &paths {
+                            match crate::gamestream::upload_file_to_remote(
+                                &host_ip,
+                                https_port,
+                                &identity,
+                                pinned_cert.as_deref(),
+                                path,
+                            ) {
+                                Ok(res) => {
+                                    ok_count += 1;
+                                    emit_log(
+                                        "info",
+                                        format!(
+                                            "文件已发送至 {} ({}): {} ({} bytes) -> {}",
+                                            host_name, host_ip, res.saved_name, res.size, res.saved_path
+                                        ),
+                                    );
+                                }
+                                Err(err) => {
+                                    emit_log(
+                                        "error",
+                                        format!("发送文件 {} 失败: {err}", path.display()),
+                                    );
+                                }
+                            }
                         }
-                    }
-                    in_flight.store(false, Ordering::Release);
-                })
-                .ok();
-        }),
-        Arc::new(|m| emit_log("info", m)),
+                        if let Ok(active) = active_session_slot().lock() {
+                            if let Some(sess) = active.as_ref() {
+                                if ok_count == total {
+                                    sess.window
+                                        .show_action_feedback(&format!("已传{ok_count}件"), false);
+                                } else if ok_count > 0 {
+                                    sess.window.show_action_feedback(
+                                        &format!("传{ok_count}/{total}"),
+                                        true,
+                                    );
+                                } else {
+                                    sess.window.show_action_feedback("传输失败", true);
+                                }
+                            }
+                        }
+                        in_flight.store(false, Ordering::Release);
+                    })
+                    .ok();
+            }),
+            on_download_copied_files: Arc::new(move || {
+                if download_in_flight.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                let in_flight = download_in_flight.clone();
+                let host_ip = download_host_ip.clone();
+                let host_name = download_host_name.clone();
+                let identity = download_identity.clone();
+                let pinned_cert = download_pinned_cert.clone();
+                let https_port = download_https_port;
+
+                thread::Builder::new()
+                    .name("prismdesk-file-download".to_string())
+                    .spawn(move || {
+                        let dest_dir = dirs::download_dir()
+                            .or_else(dirs::desktop_dir)
+                            .unwrap_or_else(|| PathBuf::from("."))
+                            .join("PrismDesk接收");
+                        match crate::gamestream::list_remote_copied_files(
+                            &host_ip,
+                            https_port,
+                            &identity,
+                            pinned_cert.as_deref(),
+                        ) {
+                            Ok(files) if files.is_empty() => {
+                                emit_log("info", "远端剪贴板中当前没有已复制的文件（请先在远端资源管理器中 Ctrl+C 复制文件）");
+                                if let Ok(active) = active_session_slot().lock() {
+                                    if let Some(sess) = active.as_ref() {
+                                        sess.window.show_action_feedback("无文件", false);
+                                    }
+                                }
+                            }
+                            Ok(files) => {
+                                let total = files.len();
+                                let mut ok_count = 0usize;
+                                for f in &files {
+                                    match crate::gamestream::download_remote_copied_file(
+                                        &host_ip,
+                                        https_port,
+                                        &identity,
+                                        pinned_cert.as_deref(),
+                                        &f.id,
+                                        &f.name,
+                                        &dest_dir,
+                                    ) {
+                                        Ok(saved) => {
+                                            ok_count += 1;
+                                            emit_log(
+                                                "info",
+                                                format!(
+                                                    "已从 {} ({}) 接收文件: {}",
+                                                    host_name,
+                                                    host_ip,
+                                                    saved.display()
+                                                ),
+                                            );
+                                        }
+                                        Err(err) => {
+                                            emit_log(
+                                                "error",
+                                                format!("接收远端文件 {} 失败: {err}", f.name),
+                                            );
+                                        }
+                                    }
+                                }
+                                if let Ok(active) = active_session_slot().lock() {
+                                    if let Some(sess) = active.as_ref() {
+                                        if ok_count == total {
+                                            sess.window.show_action_feedback(
+                                                &format!("已收{ok_count}件"),
+                                                false,
+                                            );
+                                        } else {
+                                            sess.window.show_action_feedback("接收失败", true);
+                                        }
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                emit_log("error", format!("查询远端复制文件失败: {err}"));
+                                if let Ok(active) = active_session_slot().lock() {
+                                    if let Some(sess) = active.as_ref() {
+                                        sess.window.show_action_feedback("接收失败", true);
+                                    }
+                                }
+                            }
+                        }
+                        in_flight.store(false, Ordering::Release);
+                    })
+                    .ok();
+            }),
+            log_fn: Arc::new(|m| emit_log("info", m)),
+        },
     )?);
 
     let logical_ip = req
@@ -875,8 +1365,23 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
             } else {
                 ffi::COLORSPACE_REC_709
             };
-            stream_cfg.colorRange = ffi::COLOR_RANGE_LIMITED;
+            stream_cfg.colorRange = if req.color_range_full {
+                ffi::COLOR_RANGE_FULL
+            } else {
+                ffi::COLOR_RANGE_LIMITED
+            };
             stream_cfg.encryptionFlags = ffi::ENCFLG_ALL;
+
+            if let Ok(mut cfg_slot) = decoder_config_slot().lock() {
+                *cfg_slot = DecoderConfig {
+                    vsync: req.vsync,
+                    frame_pacing: req.frame_pacing,
+                    color_range_full: req.color_range_full,
+                    sharpness: req.sharpness.min(100),
+                    low_latency_mode: req.low_latency_mode,
+                };
+            }
+            deferred_resize_state().set_minimized(false);
 
             for i in 0..16 {
                 stream_cfg.remoteInputAesKey[i] = rikey[i] as c_char;
@@ -892,8 +1397,8 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
             dr_cbs.start = Some(dr_start);
             dr_cbs.stop = Some(dr_stop);
             dr_cbs.cleanup = Some(dr_cleanup);
-            dr_cbs.submitDecodeUnit = Some(dr_submit_decode_unit);
-            dr_cbs.capabilities = ffi::CAPABILITY_DIRECT_SUBMIT;
+            dr_cbs.submitDecodeUnit = None;
+            dr_cbs.capabilities = ffi::CAPABILITY_PULL_RENDERER;
 
             let mut ar_cbs = ffi::AUDIO_RENDERER_CALLBACKS::default();
             ffi::LiInitializeAudioCallbacks(&mut ar_cbs);
@@ -1010,6 +1515,17 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
                     }
                 })
                 .ok();
+            // Spawn background workers for displays list, live remote cursor shapes, and bidirectional clipboard sync.
+            spawn_session_sync_workers(
+                window.clone(),
+                stopping.clone(),
+                bg_host_ip,
+                bg_host_name,
+                bg_https_port,
+                bg_identity,
+                bg_pinned_cert,
+            );
+
             Ok(session_info)
         }
         Ok(Err(err)) => {
@@ -1021,6 +1537,267 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
             stop_all_local_sessions();
             Err("连接远端串流超时（>25s），请检查目标主机网络与防火墙端口（TCP 48010 / UDP 47998-48000）".to_string())
         }
+    }
+}
+
+/// Spawns lightweight background workers for:
+/// 1. Remote display list query (`/prismdesk/displays`) for HUD multi-monitor switching
+/// 2. Live remote cursor shape long-poll (`/prismdesk/cursor` over persistent keep-alive mTLS)
+/// 3. Bidirectional Win32 clipboard sync (`/prismdesk/clipboard` with SHA-256 loop prevention)
+///
+/// All workers exit gracefully on session close or HTTP 404 (legacy Apollo/Sunshine hosts).
+fn spawn_session_sync_workers(
+    window: Arc<StreamWindowHandle>,
+    stopping: Arc<AtomicBool>,
+    host_ip: String,
+    host_name: String,
+    https_port: u16,
+    identity: ClientIdentity,
+    pinned_cert: Option<String>,
+) {
+    // 1. Initial displays list query
+    {
+        let win = window.clone();
+        let stop = stopping.clone();
+        let ip = host_ip.clone();
+        let id = identity.clone();
+        let cert = pinned_cert.clone();
+        thread::Builder::new()
+            .name("prismdesk-displays-query".to_string())
+            .spawn(move || {
+                thread::sleep(Duration::from_millis(250));
+                if win.is_closed() || stop.load(Ordering::Acquire) {
+                    return;
+                }
+                if let Ok(resp) = crate::gamestream::list_remote_displays(
+                    &ip,
+                    https_port,
+                    &id,
+                    cert.as_deref(),
+                ) {
+                    win.update_remote_displays(resp.active_output, resp.displays);
+                }
+            })
+            .ok();
+    }
+
+    // 2. Real-time remote cursor shape sync worker (persistent mTLS keep-alive long-poll)
+    {
+        let win = window.clone();
+        let stop = stopping.clone();
+        let ip = host_ip.clone();
+        let hname = host_name.clone();
+        let id = identity.clone();
+        let cert = pinned_cert.clone();
+        thread::Builder::new()
+            .name("prismdesk-cursor-sync".to_string())
+            .spawn(move || {
+                let Ok(mut sess) = crate::gamestream::PersistentMtlsSession::new(
+                    &ip,
+                    https_port,
+                    id,
+                    cert.as_deref(),
+                ) else {
+                    return;
+                };
+                let mut since_seq: u64 = 0;
+                while !win.is_closed() && !stop.load(Ordering::Acquire) {
+                    let path = format!("/prismdesk/cursor?since={since_seq}&timeout_ms=8000");
+                    match sess.request_binary("GET", &path, &[], &[], Duration::from_secs(12)) {
+                        Ok(resp) if resp.status == 200 => {
+                            if let Ok(snap) =
+                                crate::cursor::RemoteCursorSnapshot::decode_wire(&resp.body)
+                            {
+                                since_seq = snap.seq;
+                                win.update_remote_cursor(snap);
+                            }
+                        }
+                        Ok(resp) if resp.status == 204 => {
+                            // Long-poll timeout, no cursor change
+                        }
+                        Ok(resp) if resp.status == 404 => {
+                            emit_log(
+                                "debug",
+                                format!("远端 {hname} 不支持 /prismdesk/cursor 光标同步（旧版主机）"),
+                            );
+                            break;
+                        }
+                        Ok(_) => {
+                            thread::sleep(Duration::from_millis(500));
+                        }
+                        Err(_) => {
+                            if win.is_closed() || stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(400));
+                        }
+                    }
+                }
+            })
+            .ok();
+    }
+
+    // 3. Bidirectional clipboard sync workers (Host -> Client pull + Client -> Host push)
+    let last_synced_hash: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let clipboard_enabled = window.clipboard_sync_flag();
+    let clipboard_supported = Arc::new(AtomicBool::new(true));
+
+    // 3a. Host -> Client clipboard long-poll
+    {
+        let win = window.clone();
+        let stop = stopping.clone();
+        let ip = host_ip.clone();
+        let id = identity.clone();
+        let cert = pinned_cert.clone();
+        let hash_slot = last_synced_hash.clone();
+        let enabled = clipboard_enabled.clone();
+        let supported = clipboard_supported.clone();
+        thread::Builder::new()
+            .name("prismdesk-clipboard-pull".to_string())
+            .spawn(move || {
+                let Ok(mut sess) = crate::gamestream::PersistentMtlsSession::new(
+                    &ip,
+                    https_port,
+                    id,
+                    cert.as_deref(),
+                ) else {
+                    return;
+                };
+                while !win.is_closed()
+                    && !stop.load(Ordering::Acquire)
+                    && supported.load(Ordering::Acquire)
+                {
+                    if !enabled.load(Ordering::Acquire) {
+                        thread::sleep(Duration::from_millis(300));
+                        continue;
+                    }
+                    let since = hash_slot.lock().ok().and_then(|g| g.clone());
+                    let path = match since {
+                        Some(ref h) => format!(
+                            "/prismdesk/clipboard?since_hash={}&timeout_ms=6000",
+                            crate::gamestream::url_encode(h)
+                        ),
+                        None => "/prismdesk/clipboard?timeout_ms=6000".to_string(),
+                    };
+                    match sess.request_binary("GET", &path, &[], &[], Duration::from_secs(12)) {
+                        Ok(resp) if resp.status == 200 => {
+                            let kind = resp
+                                .headers
+                                .get("x-clipboard-kind")
+                                .map(|s| s.as_str())
+                                .unwrap_or("text");
+                            let remote_hash = resp
+                                .headers
+                                .get("x-clipboard-hash")
+                                .cloned()
+                                .unwrap_or_default();
+                            let already_same = hash_slot
+                                .lock()
+                                .ok()
+                                .and_then(|g| g.as_ref().map(|h| *h == remote_hash))
+                                .unwrap_or(false);
+                            if !already_same && !resp.body.is_empty() {
+                                if let Ok(mut g) = hash_slot.lock() {
+                                    if !remote_hash.is_empty() {
+                                        *g = Some(remote_hash.clone());
+                                    }
+                                }
+                                if let Ok(applied_hash) =
+                                    crate::clipboard::write_local_clipboard(kind, &resp.body)
+                                {
+                                    if let Ok(mut g) = hash_slot.lock() {
+                                        *g = Some(applied_hash);
+                                    }
+                                }
+                            }
+                        }
+                        Ok(resp) if resp.status == 204 => {}
+                        Ok(resp) if resp.status == 404 => {
+                            supported.store(false, Ordering::Release);
+                            break;
+                        }
+                        Ok(_) | Err(_) => {
+                            if win.is_closed() || stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(500));
+                        }
+                    }
+                }
+            })
+            .ok();
+    }
+
+    // 3b. Client -> Host clipboard push watcher
+    {
+        let win = window;
+        let stop = stopping;
+        let ip = host_ip;
+        let id = identity;
+        let cert = pinned_cert;
+        let hash_slot = last_synced_hash;
+        let enabled = clipboard_enabled;
+        let supported = clipboard_supported;
+        thread::Builder::new()
+            .name("prismdesk-clipboard-push".to_string())
+            .spawn(move || {
+                let Ok(mut sess) = crate::gamestream::PersistentMtlsSession::new(
+                    &ip,
+                    https_port,
+                    id,
+                    cert.as_deref(),
+                ) else {
+                    return;
+                };
+                // Snapshot initial sequence so we only push new local copies made during the session
+                let mut last_seq = crate::clipboard::local_clipboard_sequence_number();
+                while !win.is_closed()
+                    && !stop.load(Ordering::Acquire)
+                    && supported.load(Ordering::Acquire)
+                {
+                    thread::sleep(Duration::from_millis(220));
+                    if win.is_closed() || stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let cur_seq = crate::clipboard::local_clipboard_sequence_number();
+                    if cur_seq == last_seq {
+                        continue;
+                    }
+                    last_seq = cur_seq;
+                    if !enabled.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let Some(item) = crate::clipboard::read_local_clipboard() else {
+                        continue;
+                    };
+                    let already_synced = hash_slot
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|h| *h == item.hash))
+                        .unwrap_or(false);
+                    if already_synced {
+                        continue;
+                    }
+                    if let Ok(mut g) = hash_slot.lock() {
+                        *g = Some(item.hash.clone());
+                    }
+                    let path = format!("/prismdesk/clipboard?kind={}", item.kind);
+                    match sess.request_binary(
+                        "POST",
+                        &path,
+                        &[("Content-Type", "application/octet-stream")],
+                        &item.wire_data,
+                        Duration::from_secs(12),
+                    ) {
+                        Ok(resp) if resp.status == 404 => {
+                            supported.store(false, Ordering::Release);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .ok();
     }
 }
 
@@ -1122,7 +1899,12 @@ pub fn rewrite_rtsp_url_port(url: &str, new_host: &str, new_port: u16) -> String
 
 #[cfg(test)]
 mod rtsp_rewrite_tests {
-    use super::rewrite_rtsp_url_port;
+    use super::{
+        build_client_telemetry_snapshot, get_active_session_telemetry, rewrite_rtsp_url_port,
+        NativeConnectRequest,
+    };
+    use crate::decoder::DecoderMetrics;
+    use crate::ffi::RTP_VIDEO_STATS;
 
     #[test]
     fn rewrites_rtsp_and_rtspenc_urls_cleanly() {
@@ -1138,5 +1920,65 @@ mod rtsp_rewrite_tests {
             rewrite_rtsp_url_port("rtsp://[fd7a:115c:a1e0::1]:48010", "127.0.0.1", 6000),
             "rtsp://127.0.0.1:6000"
         );
+    }
+
+    #[test]
+    fn native_connect_request_defaults_and_telemetry_snapshot_aggregation() {
+        let req = NativeConnectRequest::default();
+        assert!(!req.color_range_full);
+        assert!(req.low_latency_mode);
+        assert!(!req.show_perf_hud);
+        assert!(req.absolute_mouse);
+        assert!(req.sharpness <= 100);
+
+        // No active session -> telemetry returns None cleanly
+        assert!(get_active_session_telemetry().is_none());
+
+        let metrics = DecoderMetrics {
+            frames_submitted: 120,
+            frames_decoded: 118,
+            frames_rendered: 115,
+            frames_skipped_present: 3,
+            frames_dropped: 2,
+            current_fps: 119.5,
+            host_processing_ms: 2.4,
+            queue_ms: 1.1,
+            decode_ms: 1.3,
+            render_ms: 0.7,
+            pending_frames: 1,
+            received_bitrate_kbps: 42_500,
+            codec_label: "HEVC 8-bit".to_string(),
+            color_range_full: true,
+            sharpness: 30,
+            hardware_accelerated: true,
+            decoded_width: 2560,
+            decoded_height: 1440,
+            target_width: 2560,
+            target_height: 1440,
+            last_diagnostic: None,
+        };
+        let rtp = RTP_VIDEO_STATS {
+            packetCountFecFailed: 4,
+            packetCountInvalid: 1,
+            ..Default::default()
+        };
+        let snap = build_client_telemetry_snapshot(&metrics, Some(7), &rtp);
+        assert!((snap.live_fps - 119.5).abs() < 1e-3);
+        assert!((snap.rtt_ms - 7.0).abs() < 1e-3);
+        assert!((snap.host_processing_ms - 2.4).abs() < 1e-3);
+        assert!((snap.queue_ms - 1.1).abs() < 1e-3);
+        assert!((snap.decode_ms - 1.3).abs() < 1e-3);
+        assert!((snap.render_ms - 0.7).abs() < 1e-3);
+        assert_eq!(snap.pending_frames, 1);
+        assert_eq!(snap.received_bitrate_kbps, 42_500);
+        assert_eq!(snap.frames_decoded, 118);
+        assert_eq!(snap.frames_rendered, 115);
+        assert_eq!(snap.frames_skipped_present, 3);
+        assert_eq!(snap.frames_dropped, 2);
+        assert_eq!(snap.rtp_packets_lost, 5);
+        assert_eq!(snap.codec_label, "HEVC 8-bit");
+        assert!(snap.color_range_full);
+        assert_eq!(snap.sharpness, 30);
+        assert!(snap.hardware_accelerated);
     }
 }

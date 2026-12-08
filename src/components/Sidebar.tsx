@@ -68,9 +68,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const activeProvider = tailscaleStatus?.active_provider ?? "embedded_tsnet";
   const providerTitle =
     activeProvider === "embedded_tsnet"
-      ? "Tailscale 内置"
+      ? tailscaleStatus?.tun_active
+        ? "Tailscale 整机直连"
+        : "Tailscale 内置"
       : activeProvider === "headscale"
-        ? "Headscale 内置"
+        ? tailscaleStatus?.tun_active
+          ? "Headscale 整机直连"
+          : "Headscale 内置"
         : activeProvider === "direct_lan"
           ? "局域网直连"
           : "系统 Tailscale";

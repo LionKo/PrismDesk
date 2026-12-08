@@ -117,6 +117,19 @@ pub fn apply_announce_sdp(body: &str, cfg: &mut StreamSessionConfig) {
             "x-nv-video[0].dynamicRangeMode" => {
                 cfg.hdr = v == "1";
             }
+            "x-nv-video[0].encoderCscMode" => {
+                // Moonlight SdpGenerator.c: (colorSpace << 1) | colorRange
+                // bit 0: 0 = Limited (16..235), 1 = Full (0..255). e.g. 2 = BT.709 Limited, 3 = BT.709 Full.
+                if let Ok(csc_mode) = v.parse::<u32>() {
+                    cfg.color_range_full = (csc_mode & 0x01) != 0;
+                }
+            }
+            "x-nv-video[0].maxNumReferenceFrames" => {
+                if let Ok(refs) = v.parse::<u32>() {
+                    // 0 in Moonlight SDP means "host chooses"; keep 1 for minimum DPB decode delay.
+                    cfg.max_ref_frames = if refs == 0 { 1 } else { refs.clamp(1, 4) };
+                }
+            }
             "x-ss-general.encryptionEnabled" => {
                 if let Ok(flags) = v.parse::<u32>() {
                     cfg.control_encryption_v2 = (flags & 0x01) != 0;
@@ -256,7 +269,7 @@ async fn dispatch_rtsp_request(
             ctx.logs.info(
                 "rtsp",
                 format!(
-                    "RTSP ANNOUNCE from {}: {}x{}@{} {:?} {}kbps pkt={} enc_v2={} enc_aud={}",
+                    "RTSP ANNOUNCE from {}: {}x{}@{} {:?} {}kbps pkt={} full_range={} max_refs={} enc_v2={} enc_aud={}",
                     peer.ip(),
                     updated.width,
                     updated.height,
@@ -264,6 +277,8 @@ async fn dispatch_rtsp_request(
                     updated.codec,
                     updated.bitrate_kbps,
                     updated.packet_size,
+                    updated.color_range_full,
+                    updated.max_ref_frames,
                     updated.control_encryption_v2,
                     updated.audio_encryption_enabled,
                 ),
@@ -579,6 +594,23 @@ mod tests {
         assert!(cfg.hdr);
         assert!(cfg.control_encryption_v2);
         assert!(cfg.audio_encryption_enabled);
+        assert!(!cfg.color_range_full);
+        assert_eq!(cfg.max_ref_frames, 1);
+
+        // Verify BT.709 Full Range (encoderCscMode=3) & Limited Range (encoderCscMode=2) + maxNumReferenceFrames
+        apply_announce_sdp(
+            "a=x-nv-video[0].encoderCscMode:3\r\na=x-nv-video[0].maxNumReferenceFrames:2\r\n",
+            &mut cfg,
+        );
+        assert!(cfg.color_range_full);
+        assert_eq!(cfg.max_ref_frames, 2);
+
+        apply_announce_sdp(
+            "a=x-nv-video[0].encoderCscMode:2\r\na=x-nv-video[0].maxNumReferenceFrames:0\r\n",
+            &mut cfg,
+        );
+        assert!(!cfg.color_range_full);
+        assert_eq!(cfg.max_ref_frames, 1);
     }
 
     #[tokio::test]

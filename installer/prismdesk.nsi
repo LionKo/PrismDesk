@@ -35,7 +35,7 @@ RequestExecutionLevel admin
   !define PRODUCT_NAME "PrismDesk"
 !endif
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "0.1.6"
+  !define PRODUCT_VERSION "0.1.7"
 !endif
 !ifndef PRODUCT_PUBLISHER
   !define PRODUCT_PUBLISHER "PrismDesk Open Source Contributors"
@@ -331,6 +331,9 @@ Section "PrismDesk Unified Core" SEC_CORE
   !if /FileExists "${STAGING_DIR}\prismdesk-net.exe"
     File "${STAGING_DIR}\prismdesk-net.exe"
   !endif
+  !if /FileExists "${STAGING_DIR}\wintun.dll"
+    File "${STAGING_DIR}\wintun.dll"
+  !endif
   !if /FileExists "${STAGING_DIR}\WebView2Loader.dll"
     File "${STAGING_DIR}\WebView2Loader.dll"
   !endif
@@ -555,8 +558,13 @@ Section "Uninstall"
   Delete "$DESKTOP\${PRODUCT_NAME}.lnk"
   RMDir /r "$SMPROGRAMS\${PRODUCT_NAME}"
 
+  ; Stop any running prismdesk-net.exe gracefully before removing binaries so Wintun adapter & routes clean up
+  nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Stop-Process -Name prismdesk-net -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 500"'
+  Pop $1
+
   Delete "$INSTDIR\PrismDesk.exe"
   Delete "$INSTDIR\prismdesk-net.exe"
+  Delete "$INSTDIR\wintun.dll"
   Delete "$INSTDIR\WebView2Loader.dll"
   Delete "$INSTDIR\PrismDeskService.exe"
   Delete "$INSTDIR\LICENSE"

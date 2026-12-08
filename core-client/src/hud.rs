@@ -63,6 +63,7 @@ pub struct HudState {
     pub expanded: bool,
     pub hovered: bool,
     pub menu_open: bool,
+    pub show_perf_hud: bool,
     pub hovered_button: Option<HudButton>,
     pub host_name: String,
     pub codec_label: String,
@@ -71,6 +72,13 @@ pub struct HudState {
     pub target_fps: u32,
     pub live_fps: f64,
     pub rtt_ms: Option<u32>,
+    pub host_processing_ms: f32,
+    pub queue_ms: f32,
+    pub decode_ms: f32,
+    pub render_ms: f32,
+    pub pending_frames: u32,
+    pub received_bitrate_kbps: u32,
+    pub frames_dropped: u64,
     pub is_fullscreen: bool,
     pub capture_sys_keys: bool,
     pub status_text: String,
@@ -99,6 +107,7 @@ impl HudState {
             expanded: true,
             hovered: false,
             menu_open: false,
+            show_perf_hud: false,
             hovered_button: None,
             host_name,
             codec_label,
@@ -107,6 +116,13 @@ impl HudState {
             target_fps,
             live_fps: 0.0,
             rtt_ms: None,
+            host_processing_ms: 0.0,
+            queue_ms: 0.0,
+            decode_ms: 0.0,
+            render_ms: 0.0,
+            pending_frames: 0,
+            received_bitrate_kbps: 0,
+            frames_dropped: 0,
             is_fullscreen,
             capture_sys_keys,
             status_text: "连接中...".to_string(),
@@ -120,6 +136,9 @@ impl HudState {
 
     /// Returns the effective visual state of the HUD child window right now.
     pub fn visual_state(&self) -> HudVisualState {
+        if self.show_perf_hud {
+            return HudVisualState::Expanded;
+        }
         match self.mode {
             HudVisibilityMode::Pinned => HudVisualState::Expanded,
             HudVisibilityMode::AutoHide => {
@@ -129,6 +148,38 @@ impl HudState {
                     HudVisualState::CollapsedTab
                 }
             }
+        }
+    }
+
+    /// Toggles the compact live performance telemetry HUD strip.
+    pub fn toggle_perf_hud(&mut self, now_ms: u64) -> bool {
+        self.show_perf_hud = !self.show_perf_hud;
+        if self.show_perf_hud {
+            self.expanded = true;
+            self.collapse_deadline_ms = None;
+        } else if self.mode == HudVisibilityMode::AutoHide && !self.hovered && !self.menu_open {
+            self.collapse_deadline_ms = Some(now_ms.saturating_add(HUD_LEAVE_COLLAPSE_MS));
+        }
+        self.show_perf_hud
+    }
+
+    /// Compact telemetry readout when `show_perf_hud` is enabled, e.g.:
+    /// `6ms · 120fps · Dec 1.2ms · 38.4M · Q:0`
+    pub fn format_perf_metric(&self) -> String {
+        let rtt = match self.rtt_ms {
+            Some(ms) => format!("{ms}ms"),
+            None => "--ms".to_string(),
+        };
+        let fps = self.live_fps.round() as u32;
+        let mbps = (self.received_bitrate_kbps as f32) / 1000.0;
+        let dec = self.decode_ms + self.render_ms;
+        if self.host_processing_ms >= 0.1 {
+            format!(
+                "{rtt} {fps}fps H:{:.1} D:{dec:.1} {mbps:.1}M Q:{}",
+                self.host_processing_ms, self.pending_frames
+            )
+        } else {
+            format!("{rtt} {fps}fps D:{dec:.1}ms {mbps:.1}M Q:{}", self.pending_frames)
         }
     }
 
@@ -151,10 +202,12 @@ impl HudState {
     }
 
     /// Active text for the left metric slot: shows transient action feedback when present,
-    /// otherwise the compact latency readout.
+    /// otherwise the expanded perf telemetry readout (if enabled) or compact latency readout.
     pub fn metric_slot_label(&self) -> String {
         if let Some((ref label, _, _)) = self.action_feedback {
             label.clone()
+        } else if self.show_perf_hud {
+            self.format_perf_metric()
         } else {
             self.format_compact_metric()
         }
@@ -396,6 +449,7 @@ fn scale_px(logical: i32, scale: f32) -> i32 {
 
 impl HudLayout {
     pub const PILL_WIDTH: i32 = 248;
+    pub const PERF_PILL_WIDTH: i32 = 468;
     pub const PILL_HEIGHT: i32 = 28;
     pub const TOP_MARGIN: i32 = 6;
 
@@ -410,8 +464,17 @@ impl HudLayout {
     }
 
     pub fn compute_scaled(client_width: i32, scale: f32) -> Self {
+        Self::compute_scaled_with_perf(client_width, scale, false)
+    }
+
+    pub fn compute_scaled_with_perf(client_width: i32, scale: f32, show_perf_hud: bool) -> Self {
         let s = scale.clamp(1.0, 2.5);
-        let desired_w = scale_px(Self::PILL_WIDTH, s);
+        let base_w = if show_perf_hud {
+            Self::PERF_PILL_WIDTH
+        } else {
+            Self::PILL_WIDTH
+        };
+        let desired_w = scale_px(base_w, s);
         let min_w = scale_px(224, s);
         let margin_x = scale_px(24, s);
         let width = desired_w.min((client_width - margin_x).max(min_w));
@@ -518,17 +581,37 @@ fn point_in_rect(x: i32, y: i32, r: (i32, i32, i32, i32)) -> bool {
     x >= r.0 && x <= r.2 && y >= r.1 && y <= r.3
 }
 
-/// Queries the current DPI scale factor (e.g. `1.0`, `1.25`, `1.5`, `2.0`) for `hwnd` using GDI.
+/// Converts a Windows DPI value (96 = 100%, 144 = 150%, 192 = 200%) into a clamped UI scale.
+pub fn dpi_to_scale(dpi: u32) -> f32 {
+    if dpi >= 48 {
+        (dpi as f32 / 96.0).clamp(1.0, 4.0)
+    } else {
+        1.0
+    }
+}
+
+/// Queries the per-monitor DPI scale factor (e.g. `1.0`, `1.25`, `1.5`, `2.0`) for `hwnd`
+/// using `GetDpiForWindow` (Windows 10 1607+), falling back to GDI `LOGPIXELSX`.
 #[cfg(windows)]
 pub unsafe fn get_window_dpi_scale(hwnd: HWND) -> f32 {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetDpiForWindow(hwnd: *mut std::ffi::c_void) -> u32;
+    }
+    if !hwnd.0.is_null() {
+        let win_dpi = GetDpiForWindow(hwnd.0);
+        if win_dpi >= 48 {
+            return dpi_to_scale(win_dpi);
+        }
+    }
     let hdc = GetDC(hwnd);
     if hdc.is_invalid() {
         return 1.0;
     }
     let dpi = GetDeviceCaps(hdc, LOGPIXELSX);
     let _ = ReleaseDC(hwnd, hdc);
-    if dpi >= 96 {
-        (dpi as f32 / 96.0).clamp(1.0, 2.5)
+    if dpi >= 48 {
+        dpi_to_scale(dpi as u32)
     } else {
         1.0
     }
@@ -1118,5 +1201,35 @@ mod tests {
         let (vis_changed, _) = state.tick(20_000 + HUD_FEEDBACK_MS, false);
         assert!(vis_changed);
         assert_eq!(state.visual_state(), HudVisualState::CollapsedTab);
+    }
+
+    #[test]
+    fn perf_hud_toggle_formatting_and_dpi_scale_math() {
+        let mut state = sample_state();
+        state.rtt_ms = Some(6);
+        state.live_fps = 119.6;
+        state.host_processing_ms = 2.1;
+        state.decode_ms = 1.1;
+        state.render_ms = 0.6;
+        state.received_bitrate_kbps = 45_200;
+        state.pending_frames = 0;
+
+        assert!(state.toggle_perf_hud(1_000));
+        assert_eq!(state.visual_state(), HudVisualState::Expanded);
+        let label = state.metric_slot_label();
+        assert!(label.contains("6ms"), "expected rtt in perf label: {label}");
+        assert!(label.contains("120fps"), "expected fps in perf label: {label}");
+        assert!(label.contains("Q:0"), "expected queue depth in perf label: {label}");
+
+        let perf_layout = HudLayout::compute_scaled_with_perf(2560, 1.0, true);
+        assert_eq!(
+            perf_layout.pill_right - perf_layout.pill_left,
+            HudLayout::PERF_PILL_WIDTH
+        );
+
+        assert!((dpi_to_scale(96) - 1.0).abs() < 1e-5);
+        assert!((dpi_to_scale(144) - 1.5).abs() < 1e-5);
+        assert!((dpi_to_scale(192) - 2.0).abs() < 1e-5);
+        assert!((dpi_to_scale(0) - 1.0).abs() < 1e-5);
     }
 }

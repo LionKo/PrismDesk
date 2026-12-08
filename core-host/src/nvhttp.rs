@@ -1,5 +1,11 @@
+use crate::capture::enumerate_dxgi_outputs;
 use crate::cert::{der_to_pem_certificate, sha256_fingerprint_hex, HostIdentity, PairingManager};
+use crate::clipboard::{ClipboardKind, HostClipboardManager, MAX_CLIPBOARD_WIRE_BYTES};
 use crate::encoder::{HostEncoderCapabilities, HostVideoCodec};
+use crate::files::{
+    allocate_unique_target_path, resolve_active_user_transfer_dir, sanitize_upload_filename,
+    FileUploadResult, SharedDownloadRegistry, MAX_TRANSFER_FILE_BYTES,
+};
 use crate::log_ring::HostLogRing;
 use crate::power::{default_power_executor, PowerAction, PowerExecutor};
 use crate::privacy::{HostPrivacyCoordinator, RemotePrivacyParams};
@@ -51,6 +57,8 @@ pub struct NvHttpState {
     pub vda: Arc<VirtualDisplayManager>,
     pub privacy: Arc<HostPrivacyCoordinator>,
     pub sessions: StreamingSessionManager,
+    pub clipboard: HostClipboardManager,
+    pub downloads: SharedDownloadRegistry,
     pub logs: HostLogRing,
     pub pair_wait_timeout_secs: u64,
     pub auto_pair_same_tailnet: Arc<AtomicBool>,
@@ -316,6 +324,176 @@ where
     Some(String::from_utf8_lossy(&raw).into_owned())
 }
 
+struct ParsedHttpHead {
+    method: String,
+    path: String,
+    query: HashMap<String, String>,
+    headers: HashMap<String, String>,
+    content_length: u64,
+    keep_alive: bool,
+    leftover: Vec<u8>,
+}
+
+async fn read_http_head<S>(
+    stream: &mut S,
+    carry: &mut Vec<u8>,
+    timeout_secs: u64,
+) -> Option<ParsedHttpHead>
+where
+    S: AsyncRead + Unpin,
+{
+    const MAX_HEADER_BYTES: usize = 64 * 1024;
+    let mut chunk = [0u8; 4096];
+
+    let header_end = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), async {
+        loop {
+            if let Some(pos) = carry.windows(4).position(|w| w == b"\r\n\r\n") {
+                return Some(pos + 4);
+            }
+            if let Some(pos) = carry.windows(2).position(|w| w == b"\n\n") {
+                return Some(pos + 2);
+            }
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            carry.extend_from_slice(&chunk[..n]);
+            if carry.len() > MAX_HEADER_BYTES {
+                return None;
+            }
+        }
+    })
+    .await
+    .ok()??;
+
+    let head_bytes = carry[..header_end].to_vec();
+    let leftover = carry.split_off(header_end);
+    carry.clear();
+
+    let head_str = String::from_utf8_lossy(&head_bytes);
+    let mut lines = head_str.lines();
+    let first_line = lines.next()?;
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET").to_ascii_uppercase();
+    let raw_target = parts.next().unwrap_or("/");
+    let (path, query_str) = raw_target.split_once('?').unwrap_or((raw_target, ""));
+    let query = parse_query(query_str);
+
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    let content_length = headers
+        .get("content-length")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let keep_alive = headers
+        .get("connection")
+        .map(|v| v.eq_ignore_ascii_case("keep-alive"))
+        .unwrap_or(false);
+
+    Some(ParsedHttpHead {
+        method,
+        path: path.to_string(),
+        query,
+        headers,
+        content_length,
+        keep_alive,
+        leftover,
+    })
+}
+
+async fn read_exact_body<S>(
+    stream: &mut S,
+    leftover: &mut Vec<u8>,
+    content_length: usize,
+    timeout_secs: u64,
+) -> Option<Vec<u8>>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut body = Vec::with_capacity(content_length.min(1024 * 1024));
+    let take_from_leftover = leftover.len().min(content_length);
+    if take_from_leftover > 0 {
+        body.extend_from_slice(&leftover[..take_from_leftover]);
+        leftover.drain(..take_from_leftover);
+    }
+    if body.len() >= content_length {
+        return Some(body);
+    }
+    let mut buf = vec![0u8; 16 * 1024];
+    let res = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), async {
+        while body.len() < content_length {
+            let need = (content_length - body.len()).min(buf.len());
+            match stream.read(&mut buf[..need]).await {
+                Ok(0) | Err(_) => return false,
+                Ok(n) => body.extend_from_slice(&buf[..n]),
+            }
+        }
+        true
+    })
+    .await;
+    match res {
+        Ok(true) => Some(body),
+        _ => None,
+    }
+}
+
+fn http_status_text(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        204 => "No Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        413 => "Payload Too Large",
+        _ => "Internal Server Error",
+    }
+}
+
+async fn write_http_response<S>(
+    stream: &mut S,
+    status: u16,
+    content_type: &str,
+    extra_headers: &[(&str, String)],
+    body: &[u8],
+    keep_alive: bool,
+) -> bool
+where
+    S: AsyncWrite + Unpin,
+{
+    let status_text = http_status_text(status);
+    let conn = if keep_alive { "keep-alive" } else { "close" };
+    let mut head = format!(
+        "HTTP/1.1 {status} {status_text}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: {conn}\r\n",
+        body.len()
+    );
+    for (k, v) in extra_headers {
+        head.push_str(k);
+        head.push_str(": ");
+        head.push_str(v);
+        head.push_str("\r\n");
+    }
+    head.push_str("\r\n");
+    if stream.write_all(head.as_bytes()).await.is_err() {
+        return false;
+    }
+    if !body.is_empty() && stream.write_all(body).await.is_err() {
+        return false;
+    }
+    stream.flush().await.is_ok()
+}
+
+fn json_error_bytes(msg: &str) -> Vec<u8> {
+    serde_json::json!({ "ok": false, "error": msg })
+        .to_string()
+        .into_bytes()
+}
+
 async fn handle_http_connection<S>(
     mut stream: S,
     peer: SocketAddr,
@@ -328,49 +506,643 @@ async fn handle_http_connection<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let Some(req_text) = read_full_http_request(&mut stream).await else {
-        return;
-    };
-    let Some(first_line) = req_text.lines().next() else {
-        return;
-    };
-    let mut parts = first_line.split_whitespace();
-    let _method = parts.next().unwrap_or("GET");
-    let raw_target = parts.next().unwrap_or("/");
-    let (path, query_str) = raw_target.split_once('?').unwrap_or((raw_target, ""));
-    let query = parse_query(query_str);
+    let client_paired = is_https
+        && client_cert_fp
+            .as_deref()
+            .is_some_and(|fp| state.pairing.is_fingerprint_paired(fp));
 
-    // Note: ALL HTTP proxy headers (X-Forwarded-For, etc.) are intentionally ignored;
-    // authorization uses strictly the OS socket `peer.ip()`.
-    let (status_code, xml_body) = dispatch_gamestream_request_with_power_executor(
-        path,
-        &query,
-        peer,
-        local_ip,
-        is_https,
-        client_cert_fp.as_deref(),
-        client_cert_der.as_deref(),
-        &state,
-        &power_executor,
+    let mut carry: Vec<u8> = Vec::new();
+    let mut requests_served: u32 = 0;
+
+    loop {
+        let read_timeout = if requests_served == 0 {
+            HTTP_READ_TIMEOUT_SECS
+        } else {
+            35
+        };
+        let Some(mut head) = read_http_head(&mut stream, &mut carry, read_timeout).await else {
+            break;
+        };
+        requests_served = requests_served.saturating_add(1);
+
+        // Handle PrismDesk native extension endpoints (strict mTLS paired auth)
+        if head.path.starts_with("/prismdesk/") && head.path != "/prismdesk/autopair" {
+            if !is_https || !client_paired {
+                let _ = write_http_response(
+                    &mut stream,
+                    403,
+                    "application/json; charset=utf-8",
+                    &[],
+                    &json_error_bytes("Client certificate not paired"),
+                    false,
+                )
+                .await;
+                break;
+            }
+
+            let allow_keep_alive = head.keep_alive
+                && matches!(head.path.as_str(), "/prismdesk/cursor" | "/prismdesk/clipboard");
+
+            let should_continue = match head.path.as_str() {
+                "/prismdesk/cursor" => {
+                    let since = head
+                        .query
+                        .get("since")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    let timeout_ms = head
+                        .query
+                        .get("timeout_ms")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(15_000)
+                        .clamp(50, 25_000);
+                    let hub = state.sessions.cursor_hub();
+                    match hub
+                        .wait_since(since, std::time::Duration::from_millis(timeout_ms))
+                        .await
+                    {
+                        Some(snap) => {
+                            let wire = snap.encode_wire();
+                            write_http_response(
+                                &mut stream,
+                                200,
+                                "application/octet-stream",
+                                &[("X-Cursor-Seq", snap.seq.to_string())],
+                                &wire,
+                                allow_keep_alive,
+                            )
+                            .await
+                                && allow_keep_alive
+                        }
+                        None => {
+                            write_http_response(
+                                &mut stream,
+                                204,
+                                "application/octet-stream",
+                                &[],
+                                &[],
+                                allow_keep_alive,
+                            )
+                            .await
+                                && allow_keep_alive
+                        }
+                    }
+                }
+                "/prismdesk/clipboard" if head.method == "GET" => {
+                    let since_hash = head.query.get("since_hash").cloned();
+                    let timeout_ms = head
+                        .query
+                        .get("timeout_ms")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(5_000)
+                        .clamp(0, 15_000);
+                    let deadline = tokio::time::Instant::now()
+                        + std::time::Duration::from_millis(timeout_ms);
+                    let mut found = None;
+                    loop {
+                        let cb = state.clipboard.clone();
+                        let since_clone = since_hash.clone();
+                        if let Ok(Some(payload)) =
+                            tokio::task::spawn_blocking(move || {
+                                cb.read_if_different(since_clone.as_deref())
+                            })
+                            .await
+                        {
+                            found = Some(payload);
+                            break;
+                        }
+                        if tokio::time::Instant::now() >= deadline {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+                    }
+                    match found {
+                        Some(payload) => {
+                            write_http_response(
+                                &mut stream,
+                                200,
+                                "application/octet-stream",
+                                &[
+                                    ("X-Clipboard-Kind", payload.kind.as_str().to_string()),
+                                    ("X-Clipboard-Hash", payload.hash),
+                                ],
+                                &payload.data,
+                                allow_keep_alive,
+                            )
+                            .await
+                                && allow_keep_alive
+                        }
+                        None => {
+                            write_http_response(
+                                &mut stream,
+                                204,
+                                "application/octet-stream",
+                                &[],
+                                &[],
+                                allow_keep_alive,
+                            )
+                            .await
+                                && allow_keep_alive
+                        }
+                    }
+                }
+                "/prismdesk/clipboard" if head.method == "POST" => {
+                    let kind_raw = head
+                        .query
+                        .get("kind")
+                        .map(|s| s.as_str())
+                        .or_else(|| head.headers.get("x-clipboard-kind").map(|s| s.as_str()))
+                        .unwrap_or("text");
+                    let Some(kind) = ClipboardKind::parse(kind_raw) else {
+                        let _ = write_http_response(
+                            &mut stream,
+                            400,
+                            "application/json; charset=utf-8",
+                            &[],
+                            &json_error_bytes("Unsupported clipboard kind"),
+                            false,
+                        )
+                        .await;
+                        break;
+                    };
+                    if head.content_length as usize > MAX_CLIPBOARD_WIRE_BYTES {
+                        let _ = write_http_response(
+                            &mut stream,
+                            413,
+                            "application/json; charset=utf-8",
+                            &[],
+                            &json_error_bytes("Clipboard payload exceeds 20MB limit"),
+                            false,
+                        )
+                        .await;
+                        break;
+                    }
+                    let Some(body) = read_exact_body(
+                        &mut stream,
+                        &mut head.leftover,
+                        head.content_length as usize,
+                        20,
+                    )
+                    .await
+                    else {
+                        break;
+                    };
+                    let cb = state.clipboard.clone();
+                    let res = tokio::task::spawn_blocking(move || cb.apply_from_client(kind, &body))
+                        .await
+                        .unwrap_or_else(|e| Err(format!("clipboard worker failed: {e}")));
+                    match res {
+                        Ok(hash) => {
+                            let resp = serde_json::json!({ "ok": true, "hash": hash })
+                                .to_string()
+                                .into_bytes();
+                            write_http_response(
+                                &mut stream,
+                                200,
+                                "application/json; charset=utf-8",
+                                &[],
+                                &resp,
+                                allow_keep_alive,
+                            )
+                            .await
+                                && allow_keep_alive
+                        }
+                        Err(err) => {
+                            let _ = write_http_response(
+                                &mut stream,
+                                400,
+                                "application/json; charset=utf-8",
+                                &[],
+                                &json_error_bytes(&err),
+                                false,
+                            )
+                            .await;
+                            false
+                        }
+                    }
+                }
+                "/prismdesk/displays" => {
+                    let select_name = head
+                        .query
+                        .get("output")
+                        .or_else(|| head.query.get("select"))
+                        .cloned();
+                    let outputs = tokio::task::spawn_blocking(enumerate_dxgi_outputs)
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                        .unwrap_or_default();
+                    let attached: Vec<_> = outputs
+                        .into_iter()
+                        .filter(|o| o.attached_to_desktop)
+                        .collect();
+
+                    let mut active_output = state.sessions.active_output_name();
+                    if let Some(target_name) = select_name.filter(|s| !s.trim().is_empty()) {
+                        if let Some(found) = attached
+                            .iter()
+                            .find(|o| o.output_name.eq_ignore_ascii_case(&target_name))
+                        {
+                            state.sessions.update_capture_target(
+                                found.is_virtual_display,
+                                Some(found.output_name.clone()),
+                            );
+                            active_output = Some(found.output_name.clone());
+                            state.logs.info(
+                                "capture",
+                                format!(
+                                    "Remote client ({}) switched active display to {} ({}x{})",
+                                    peer.ip(),
+                                    found.output_name,
+                                    found.width,
+                                    found.height
+                                ),
+                            );
+                        } else {
+                            let _ = write_http_response(
+                                &mut stream,
+                                404,
+                                "application/json; charset=utf-8",
+                                &[],
+                                &json_error_bytes("Requested display output not found"),
+                                false,
+                            )
+                            .await;
+                            break;
+                        }
+                    }
+
+                    let displays_json: Vec<_> = attached
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, o)| {
+                            serde_json::json!({
+                                "index": idx + 1,
+                                "output_name": o.output_name,
+                                "adapter_name": o.adapter_name,
+                                "width": o.width,
+                                "height": o.height,
+                                "left": o.left,
+                                "top": o.top,
+                                "is_virtual_display": o.is_virtual_display,
+                                "is_primary": o.left == 0 && o.top == 0,
+                            })
+                        })
+                        .collect();
+                    let body = serde_json::json!({
+                        "ok": true,
+                        "active_output": active_output,
+                        "displays": displays_json,
+                    })
+                    .to_string()
+                    .into_bytes();
+                    let _ = write_http_response(
+                        &mut stream,
+                        200,
+                        "application/json; charset=utf-8",
+                        &[],
+                        &body,
+                        false,
+                    )
+                    .await;
+                    false
+                }
+                "/prismdesk/files/upload" if head.method == "POST" => {
+                    handle_file_upload_stream(
+                        &mut stream,
+                        &mut head,
+                        peer,
+                        &state,
+                    )
+                    .await;
+                    false
+                }
+                "/prismdesk/files/copied" => {
+                    let cb = state.clipboard.clone();
+                    let paths = tokio::task::spawn_blocking(move || cb.read_copied_files())
+                        .await
+                        .unwrap_or_default();
+                    let entries = state.downloads.register_files(paths);
+                    let body = serde_json::json!({
+                        "ok": true,
+                        "files": entries,
+                    })
+                    .to_string()
+                    .into_bytes();
+                    let _ = write_http_response(
+                        &mut stream,
+                        200,
+                        "application/json; charset=utf-8",
+                        &[],
+                        &body,
+                        false,
+                    )
+                    .await;
+                    false
+                }
+                "/prismdesk/files/download" => {
+                    let token = head.query.get("id").cloned().unwrap_or_default();
+                    handle_file_download_stream(&mut stream, &token, peer, &state).await;
+                    false
+                }
+                _ => {
+                    let _ = write_http_response(
+                        &mut stream,
+                        404,
+                        "application/json; charset=utf-8",
+                        &[],
+                        &json_error_bytes("Not Found"),
+                        false,
+                    )
+                    .await;
+                    false
+                }
+            };
+
+            carry = head.leftover;
+            if !should_continue {
+                break;
+            }
+            continue;
+        }
+
+        // Standard GameStream XML endpoints (single request, Connection: close)
+        let (status_code, xml_body) = dispatch_gamestream_request_with_power_executor(
+            &head.path,
+            &head.query,
+            peer,
+            local_ip,
+            is_https,
+            client_cert_fp.as_deref(),
+            client_cert_der.as_deref(),
+            &state,
+            &power_executor,
+        )
+        .await;
+
+        let _ = write_http_response(
+            &mut stream,
+            status_code,
+            "application/xml; charset=utf-8",
+            &[],
+            xml_body.as_bytes(),
+            false,
+        )
+        .await;
+        break;
+    }
+
+    let _ = stream.shutdown().await;
+}
+
+async fn handle_file_upload_stream<S>(
+    stream: &mut S,
+    head: &mut ParsedHttpHead,
+    peer: SocketAddr,
+    state: &NvHttpState,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let raw_name = head
+        .query
+        .get("name")
+        .map(|s| s.as_str())
+        .or_else(|| head.headers.get("x-filename").map(|s| s.as_str()))
+        .unwrap_or("");
+    let safe_name = match sanitize_upload_filename(raw_name) {
+        Ok(n) => n,
+        Err(err) => {
+            let _ = write_http_response(
+                stream,
+                400,
+                "application/json; charset=utf-8",
+                &[],
+                &json_error_bytes(&err),
+                false,
+            )
+            .await;
+            return;
+        }
+    };
+    if head.content_length > MAX_TRANSFER_FILE_BYTES {
+        let _ = write_http_response(
+            stream,
+            413,
+            "application/json; charset=utf-8",
+            &[],
+            &json_error_bytes("File exceeds 2GB transfer limit"),
+            false,
+        )
+        .await;
+        return;
+    }
+
+    let target_dir = tokio::task::spawn_blocking(resolve_active_user_transfer_dir)
+        .await
+        .unwrap_or_else(|_| resolve_active_user_transfer_dir());
+    if let Err(err) = tokio::fs::create_dir_all(&target_dir).await {
+        let _ = write_http_response(
+            stream,
+            500,
+            "application/json; charset=utf-8",
+            &[],
+            &json_error_bytes(&format!("create transfer dir failed: {err}")),
+            false,
+        )
+        .await;
+        return;
+    }
+
+    let target_path = allocate_unique_target_path(&target_dir, &safe_name);
+    let saved_name = target_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&safe_name)
+        .to_string();
+
+    let mut file = match tokio::fs::File::create(&target_path).await {
+        Ok(f) => f,
+        Err(err) => {
+            let _ = write_http_response(
+                stream,
+                500,
+                "application/json; charset=utf-8",
+                &[],
+                &json_error_bytes(&format!("create target file failed: {err}")),
+                false,
+            )
+            .await;
+            return;
+        }
+    };
+
+    let mut remaining = head.content_length;
+    if !head.leftover.is_empty() && remaining > 0 {
+        let n = (head.leftover.len() as u64).min(remaining) as usize;
+        if let Err(err) = file.write_all(&head.leftover[..n]).await {
+            let _ = tokio::fs::remove_file(&target_path).await;
+            let _ = write_http_response(
+                stream,
+                500,
+                "application/json; charset=utf-8",
+                &[],
+                &json_error_bytes(&format!("file write failed: {err}")),
+                false,
+            )
+            .await;
+            return;
+        }
+        head.leftover.drain(..n);
+        remaining -= n as u64;
+    }
+
+    let mut buf = vec![0u8; 64 * 1024];
+    while remaining > 0 {
+        let to_read = (remaining as usize).min(buf.len());
+        let read_res = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            stream.read(&mut buf[..to_read]),
+        )
+        .await;
+        match read_res {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(&target_path).await;
+                let _ = write_http_response(
+                    stream,
+                    400,
+                    "application/json; charset=utf-8",
+                    &[],
+                    &json_error_bytes("upload stream interrupted before completion"),
+                    false,
+                )
+                .await;
+                return;
+            }
+            Ok(Ok(n)) => {
+                if let Err(err) = file.write_all(&buf[..n]).await {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&target_path).await;
+                    let _ = write_http_response(
+                        stream,
+                        500,
+                        "application/json; charset=utf-8",
+                        &[],
+                        &json_error_bytes(&format!("file write failed: {err}")),
+                        false,
+                    )
+                    .await;
+                    return;
+                }
+                remaining -= n as u64;
+            }
+        }
+    }
+
+    let _ = file.flush().await;
+    state.logs.info(
+        "files",
+        format!(
+            "Received file '{}' ({} bytes) from {} -> {}",
+            saved_name,
+            head.content_length,
+            peer.ip(),
+            target_path.display()
+        ),
+    );
+    let result = FileUploadResult {
+        saved_name,
+        saved_path: target_path.display().to_string(),
+        size: head.content_length,
+    };
+    let body = serde_json::to_vec(&result).unwrap_or_default();
+    let _ = write_http_response(
+        stream,
+        200,
+        "application/json; charset=utf-8",
+        &[],
+        &body,
+        false,
     )
     .await;
+}
 
-    let status_text = match status_code {
-        200 => "OK",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        _ => "Internal Server Error",
+async fn handle_file_download_stream<S>(
+    stream: &mut S,
+    token: &str,
+    peer: SocketAddr,
+    state: &NvHttpState,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let Some((path, name, size)) = state.downloads.lookup(token) else {
+        let _ = write_http_response(
+            stream,
+            404,
+            "application/json; charset=utf-8",
+            &[],
+            &json_error_bytes("Download token not found or expired"),
+            false,
+        )
+        .await;
+        return;
     };
 
-    let response = format!(
-        "HTTP/1.1 {status_code} {status_text}\r\nContent-Type: application/xml; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        xml_body.len(),
-        xml_body
+    let mut file = match tokio::fs::File::open(&path).await {
+        Ok(f) => f,
+        Err(err) => {
+            let _ = write_http_response(
+                stream,
+                404,
+                "application/json; charset=utf-8",
+                &[],
+                &json_error_bytes(&format!("failed to open file: {err}")),
+                false,
+            )
+            .await;
+            return;
+        }
+    };
+
+    let encoded_name = percent_encode_ascii(&name);
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {size}\r\nX-Filename: {encoded_name}\r\nConnection: close\r\n\r\n"
     );
-    let _ = stream.write_all(response.as_bytes()).await;
-    let _ = stream.shutdown().await;
+    if stream.write_all(header.as_bytes()).await.is_err() {
+        return;
+    }
+
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut sent: u64 = 0;
+    loop {
+        match file.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                if stream.write_all(&buf[..n]).await.is_err() {
+                    return;
+                }
+                sent += n as u64;
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = stream.flush().await;
+    state.logs.info(
+        "files",
+        format!("Sent copied file '{name}' ({sent} bytes) to {}", peer.ip()),
+    );
+}
+
+fn percent_encode_ascii(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 pub async fn dispatch_gamestream_request(
@@ -509,6 +1281,37 @@ pub fn build_serverinfo_xml(state: &NvHttpState, paired: bool) -> String {
     let pair_status = if paired { 1 } else { 0 };
     let host_escaped = xml_escape(&state.hostname);
 
+    let mut modes: Vec<(u32, u32, u32)> = Vec::new();
+    if let Ok(outputs) = enumerate_dxgi_outputs() {
+        for o in outputs.into_iter().filter(|o| o.attached_to_desktop && o.width >= 640 && o.height >= 360) {
+            for hz in [60u32, 120, 144] {
+                if !modes.contains(&(o.width, o.height, hz)) {
+                    modes.push((o.width, o.height, hz));
+                }
+            }
+        }
+    }
+    for standard in [
+        (3840u32, 2160u32, 60u32),
+        (3840, 2160, 120),
+        (2560, 1440, 60),
+        (2560, 1440, 120),
+        (2560, 1440, 144),
+        (1920, 1080, 60),
+        (1920, 1080, 120),
+        (1920, 1080, 144),
+    ] {
+        if !modes.contains(&standard) {
+            modes.push(standard);
+        }
+    }
+    let mut modes_xml = String::with_capacity(modes.len() * 88);
+    for (w, h, hz) in modes {
+        modes_xml.push_str(&format!(
+            "    <DisplayMode><Width>{w}</Width><Height>{h}</Height><RefreshRate>{hz}</RefreshRate></DisplayMode>\n"
+        ));
+    }
+
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <root status_code="200">
@@ -524,10 +1327,7 @@ pub fn build_serverinfo_xml(state: &NvHttpState, paired: bool) -> String {
   <currentgame>{current_game}</currentgame>
   <state>{server_state}</state>
   <SupportedDisplayMode>
-    <DisplayMode><Width>2560</Width><Height>1440</Height><RefreshRate>60</RefreshRate></DisplayMode>
-    <DisplayMode><Width>2560</Width><Height>1440</Height><RefreshRate>120</RefreshRate></DisplayMode>
-    <DisplayMode><Width>1920</Width><Height>1080</Height><RefreshRate>60</RefreshRate></DisplayMode>
-  </SupportedDisplayMode>
+{modes_xml}  </SupportedDisplayMode>
 </root>"#,
         xml_escape(&state.identity.unique_id),
         state.https_port,
@@ -1425,6 +2225,8 @@ mod tests {
             vda,
             privacy,
             sessions,
+            clipboard: HostClipboardManager::new(),
+            downloads: SharedDownloadRegistry::new(),
             logs,
             pair_wait_timeout_secs: 5,
             auto_pair_same_tailnet: Arc::new(AtomicBool::new(true)),
@@ -1533,6 +2335,8 @@ mod tests {
             vda,
             privacy,
             sessions,
+            clipboard: HostClipboardManager::new(),
+            downloads: SharedDownloadRegistry::new(),
             logs: logs.clone(),
             pair_wait_timeout_secs: 5,
             auto_pair_same_tailnet: Arc::new(AtomicBool::new(false)),
@@ -1705,6 +2509,227 @@ mod tests {
         let _ = tx.send(true);
         let _ = http_srv.await;
         let _ = https_srv.await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn prismdesk_cursor_displays_sas_and_files_mtls_roundtrip() {
+        use crate::cursor::POINTER_SHAPE_COLOR;
+        use crate::power::PowerExecutionOutcome;
+        use prismdesk_client::certs::ClientIdentity;
+        use prismdesk_client::cursor::RemoteCursorSnapshot;
+        use prismdesk_client::gamestream::{
+            download_remote_copied_file, list_remote_displays, send_remote_power,
+            PersistentMtlsSession,
+        };
+        use std::sync::Mutex as StdMutex;
+        use std::time::Duration;
+
+        let tmp = std::env::temp_dir().join(format!("prismdesk-ext-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let identity = HostIdentity::load_or_generate(&tmp.join("host_certs")).unwrap();
+        let pairing = PairingManager::load_or_create(&tmp.join("host_store")).unwrap();
+        let logs = HostLogRing::new(128, None);
+        let sessions = StreamingSessionManager::new(logs.clone());
+        let vda = Arc::new(VirtualDisplayManager::new(Arc::new(WindowsDisplayBackend)));
+        let privacy = HostPrivacyCoordinator::new_noop_for_tests(tmp.clone(), vda.clone(), logs.clone());
+        let downloads = SharedDownloadRegistry::new();
+
+        let paired_client = ClientIdentity::generate_in(&tmp.join("client_paired")).unwrap();
+        let unpaired_client = ClientIdentity::generate_in(&tmp.join("client_unpaired")).unwrap();
+        pairing
+            .auto_pair_client_cert(
+                &paired_client.unique_id,
+                "Paired-Client",
+                &paired_client.cert_pem,
+                &paired_client.fingerprint_sha256,
+                "127.0.0.1",
+            )
+            .unwrap();
+
+        let https_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let https_port = https_listener.local_addr().unwrap().port();
+
+        let state = NvHttpState {
+            hostname: "PrismDesk-ExtTest".into(),
+            http_port: 47989,
+            https_port,
+            rtsp_port: 48010,
+            video_port: 0,
+            control_port: 0,
+            audio_port: 0,
+            identity: identity.clone(),
+            pairing,
+            encoder_caps: evaluate_gpu_encoder_truth("Mock GPU", vec![]),
+            vda,
+            privacy,
+            sessions: sessions.clone(),
+            clipboard: HostClipboardManager::new(),
+            downloads: downloads.clone(),
+            logs,
+            pair_wait_timeout_secs: 5,
+            auto_pair_same_tailnet: Arc::new(AtomicBool::new(false)),
+            tailscale_verifier: default_tailscale_verifier(),
+        };
+
+        let recorded_sas: Arc<StdMutex<Vec<PowerAction>>> = Arc::new(StdMutex::new(Vec::new()));
+        let rec_clone = recorded_sas.clone();
+        let mock_power: PowerExecutor = Arc::new(move |action, delay| {
+            rec_clone.lock().unwrap().push(action);
+            PowerExecutionOutcome {
+                accepted: true,
+                delay_secs: delay,
+                message: format!("ok {}", action.as_str()),
+            }
+        });
+
+        let acceptor = build_tls_acceptor(&identity).unwrap();
+        let (tx, rx) = watch::channel(false);
+        let srv = tokio::spawn(serve_https_with_power_executor(
+            https_listener,
+            acceptor,
+            state,
+            rx,
+            mock_power,
+        ));
+
+        // 1. Unpaired client must receive 403 on /prismdesk/cursor
+        let unpaired_cert = identity.cert_pem.clone();
+        let unpaired_id = unpaired_client.clone();
+        let status_unpaired = tokio::task::spawn_blocking(move || {
+            let mut s = PersistentMtlsSession::new(
+                "127.0.0.1",
+                https_port,
+                unpaired_id,
+                Some(&unpaired_cert),
+            )
+            .unwrap();
+            s.request_binary(
+                "GET",
+                "/prismdesk/cursor?since=0&timeout_ms=100",
+                &[],
+                &[],
+                Duration::from_secs(5),
+            )
+            .unwrap()
+            .status
+        })
+        .await
+        .unwrap();
+        assert_eq!(status_unpaired, 403);
+
+        // 2. Paired client receives live cursor shape pushed via CursorSyncHub over keep-alive mTLS
+        let hub = sessions.cursor_hub();
+        let sample_pixels = vec![0x7Fu8; 16 * 16 * 4];
+        let expected_pixels = sample_pixels.clone();
+        let host_cert = identity.cert_pem.clone();
+        let paired_id = paired_client.clone();
+
+        let cursor_task = tokio::task::spawn_blocking(move || {
+            let mut s = PersistentMtlsSession::new(
+                "127.0.0.1",
+                https_port,
+                paired_id,
+                Some(&host_cert),
+            )
+            .unwrap();
+            let r1 = s
+                .request_binary(
+                    "GET",
+                    "/prismdesk/cursor?since=0&timeout_ms=3000",
+                    &[],
+                    &[],
+                    Duration::from_secs(6),
+                )
+                .unwrap();
+            // Second request on same keep-alive connection with current seq times out with 204
+            let snap = RemoteCursorSnapshot::decode_wire(&r1.body).unwrap();
+            let r2 = s
+                .request_binary(
+                    "GET",
+                    &format!("/prismdesk/cursor?since={}&timeout_ms=80", snap.seq),
+                    &[],
+                    &[],
+                    Duration::from_secs(6),
+                )
+                .unwrap();
+            (r1.status, snap, r2.status)
+        });
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        hub.update_shape(
+            POINTER_SHAPE_COLOR,
+            16,
+            16,
+            64,
+            4,
+            5,
+            sample_pixels,
+            Some(true),
+        );
+
+        let (st1, snap, st2) = cursor_task.await.unwrap();
+        assert_eq!(st1, 200);
+        assert_eq!(st2, 204);
+        assert!(snap.visible);
+        let shape = snap.shape.expect("cursor shape present");
+        assert_eq!(shape.width, 16);
+        assert_eq!(shape.height, 16);
+        assert_eq!(shape.hotspot_x, 4);
+        assert_eq!(shape.hotspot_y, 5);
+        assert_eq!(shape.data, expected_pixels);
+
+        // 3. /prismdesk/displays returns valid JSON
+        let host_cert2 = identity.cert_pem.clone();
+        let paired_id2 = paired_client.clone();
+        let disp_resp = tokio::task::spawn_blocking(move || {
+            list_remote_displays("127.0.0.1", https_port, &paired_id2, Some(&host_cert2)).unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(disp_resp.displays.len() <= 32);
+
+        // 4. /power?action=sas invokes PowerAction::SendSas
+        let host_cert3 = identity.cert_pem.clone();
+        let paired_id3 = paired_client.clone();
+        let sas_resp = tokio::task::spawn_blocking(move || {
+            send_remote_power("127.0.0.1", https_port, &paired_id3, Some(&host_cert3), "sas", 0)
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(sas_resp.accepted);
+        assert_eq!(*recorded_sas.lock().unwrap(), vec![PowerAction::SendSas]);
+
+        // 5. /prismdesk/files/download streams registered file byte-for-byte
+        let src_file = tmp.join("sample_table.csv");
+        let file_payload = b"col1,col2\n100,hello_prismdesk\n".repeat(128);
+        std::fs::write(&src_file, &file_payload).unwrap();
+        let reg_entries = downloads.register_files(vec![src_file]);
+        assert_eq!(reg_entries.len(), 1);
+        let dl_token = reg_entries[0].id.clone();
+        let dl_name = reg_entries[0].name.clone();
+        let dl_dir = tmp.join("downloads");
+        let host_cert4 = identity.cert_pem.clone();
+        let paired_id4 = paired_client.clone();
+        let saved_path = tokio::task::spawn_blocking(move || {
+            download_remote_copied_file(
+                "127.0.0.1",
+                https_port,
+                &paired_id4,
+                Some(&host_cert4),
+                &dl_token,
+                &dl_name,
+                &dl_dir,
+            )
+            .unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&saved_path).unwrap(), file_payload);
+
+        let _ = tx.send(true);
+        let _ = srv.await;
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -17,6 +17,7 @@ pub enum PowerAction {
     Reboot,
     Lock,
     CancelShutdown,
+    SendSas,
 }
 
 impl PowerAction {
@@ -26,8 +27,9 @@ impl PowerAction {
             "reboot" => Ok(Self::Reboot),
             "lock" => Ok(Self::Lock),
             "cancel_shutdown" => Ok(Self::CancelShutdown),
+            "sas" | "cad" | "ctrl_alt_del" => Ok(Self::SendSas),
             other => Err(format!(
-                "Unsupported power action '{other}' (expected shutdown, reboot, lock, or cancel_shutdown)"
+                "Unsupported power action '{other}' (expected shutdown, reboot, lock, cancel_shutdown, or sas)"
             )),
         }
     }
@@ -38,6 +40,7 @@ impl PowerAction {
             Self::Reboot => "reboot",
             Self::Lock => "lock",
             Self::CancelShutdown => "cancel_shutdown",
+            Self::SendSas => "sas",
         }
     }
 
@@ -50,7 +53,7 @@ impl PowerAction {
                 None | Some(0) => DEFAULT_POWER_DELAY_SECS,
                 Some(d) => d.clamp(1, MAX_POWER_DELAY_SECS),
             },
-            Self::Lock | Self::CancelShutdown => 0,
+            Self::Lock | Self::CancelShutdown | Self::SendSas => 0,
         }
     }
 }
@@ -93,7 +96,7 @@ pub fn build_shutdown_exe_args(action: PowerAction, delay_secs: u32) -> Option<V
             "PrismDesk 远程重启".to_string(),
         ]),
         PowerAction::CancelShutdown => Some(vec!["/a".to_string()]),
-        PowerAction::Lock => None,
+        PowerAction::Lock | PowerAction::SendSas => None,
     }
 }
 
@@ -263,6 +266,9 @@ mod windows_impl {
         if action == PowerAction::Lock {
             return lock_active_console_session();
         }
+        if action == PowerAction::SendSas {
+            return send_ctrl_alt_del_sas();
+        }
 
         // Best-effort enable SeShutdownPrivilege on current token before spawning shutdown.exe.
         enable_current_process_privilege(SE_SHUTDOWN_NAME);
@@ -290,6 +296,79 @@ mod windows_impl {
                 delay_secs: delay,
                 message: format!("无法启动系统关机程序 ({}): {err}", exe.display()),
             },
+        }
+    }
+
+    fn send_ctrl_alt_del_sas() -> PowerExecutionOutcome {
+        use windows::core::PCSTR;
+        use windows::Win32::Foundation::FreeLibrary;
+        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        use windows::Win32::System::Registry::{
+            RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_SET_VALUE,
+            REG_DWORD, REG_OPTION_NON_VOLATILE,
+        };
+
+        enable_current_process_privilege(SE_TCB_NAME);
+
+        // Best-effort enable SoftwareSASGeneration = 3 (services + apps) when running elevated/SYSTEM.
+        unsafe {
+            let subkey = to_wide_null(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System");
+            let val_name = to_wide_null("SoftwareSASGeneration");
+            let mut hkey = HKEY::default();
+            if RegCreateKeyExW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR(subkey.as_ptr()),
+                Some(0),
+                None,
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut hkey,
+                None,
+            )
+            .is_ok()
+            {
+                let v: u32 = 3;
+                let _ = RegSetValueExW(
+                    hkey,
+                    PCWSTR(val_name.as_ptr()),
+                    Some(0),
+                    REG_DWORD,
+                    Some(&v.to_le_bytes()),
+                );
+                let _ = RegCloseKey(hkey);
+            }
+        }
+
+        let dll_path = system32_exe("sas.dll");
+        let dll_wide = to_wide_null(&dll_path.to_string_lossy());
+        unsafe {
+            let Ok(hmod) = LoadLibraryW(PCWSTR(dll_wide.as_ptr())) else {
+                return PowerExecutionOutcome {
+                    accepted: false,
+                    delay_secs: 0,
+                    message: "未能加载系统 sas.dll，无法注入 Ctrl+Alt+Del".to_string(),
+                };
+            };
+            let proc = GetProcAddress(hmod, PCSTR(b"SendSAS\0".as_ptr()));
+            let Some(func) = proc else {
+                let _ = FreeLibrary(hmod);
+                return PowerExecutionOutcome {
+                    accepted: false,
+                    delay_secs: 0,
+                    message: "sas.dll 中未找到 SendSAS 入口".to_string(),
+                };
+            };
+            let send_sas: extern "system" fn(i32) = std::mem::transmute(func);
+            // AsUser = FALSE (0) allows LocalSystem service/worker to inject Secure Attention Sequence
+            send_sas(0);
+            let _ = FreeLibrary(hmod);
+        }
+
+        PowerExecutionOutcome {
+            accepted: true,
+            delay_secs: 0,
+            message: "已向远端主机发送 Ctrl+Alt+Del (SAS)".to_string(),
         }
     }
 
@@ -426,6 +505,11 @@ mod tests {
         assert_eq!(
             PowerAction::parse("cancel_shutdown").unwrap(),
             PowerAction::CancelShutdown
+        );
+        assert_eq!(PowerAction::parse("sas").unwrap(), PowerAction::SendSas);
+        assert_eq!(
+            PowerAction::parse("ctrl_alt_del").unwrap(),
+            PowerAction::SendSas
         );
         assert!(PowerAction::parse("").is_err());
         assert!(PowerAction::parse("sleep").is_err());

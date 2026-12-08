@@ -17,6 +17,7 @@ pub enum LocalShortcutAction {
     ToggleFullscreen,
     ToggleCaptureSysKeys,
     TogglePrivacy,
+    TogglePerfHud,
 }
 
 #[derive(Debug, Clone)]
@@ -29,6 +30,9 @@ pub struct InputState {
     pub right_alt_down: bool,
     pub right_shift_down: bool,
     pub meta_down: bool,
+    /// Currently pressed resolved Windows VK codes forwarded to the remote host,
+    /// tracked so focus loss (`WM_KILLFOCUS`) can cleanly release every held key.
+    pressed_vks: Vec<u16>,
 }
 
 impl InputState {
@@ -42,6 +46,7 @@ impl InputState {
             right_alt_down: false,
             right_shift_down: false,
             meta_down: false,
+            pressed_vks: Vec::new(),
         }
     }
 
@@ -166,6 +171,11 @@ impl InputState {
             }
         }
 
+        // Never forward Win32 VK_PROCESSKEY (0xE5) IME sentinel events to the remote host
+        if vk == 0xE5 {
+            return None;
+        }
+
         if forward_to_stream {
             let action = if is_down {
                 ffi::KEY_ACTION_DOWN
@@ -173,6 +183,13 @@ impl InputState {
                 ffi::KEY_ACTION_UP
             };
             let resolved_vk = resolve_specific_vk(vk, scancode, is_extended);
+            if is_down {
+                if !self.pressed_vks.contains(&resolved_vk) {
+                    self.pressed_vks.push(resolved_vk);
+                }
+            } else {
+                self.pressed_vks.retain(|&k| k != resolved_vk);
+            }
             let mods = self.current_modifiers(is_extended);
             // Moonlight expects Windows VK codes with 0x8000 flag; resolved L/R modifier
             // VKs ensure Right Ctrl/Alt/Shift preserve extended-key semantics on host SendInput.
@@ -183,6 +200,51 @@ impl InputState {
         }
 
         None
+    }
+
+    /// Sends UTF-8 text (e.g. committed local IME composition) in <=32-byte UTF-8 chunks
+    /// via Moonlight's `LiSendUtf8TextEvent`.
+    pub fn send_utf8_text(&self, text: &str, forward_to_stream: bool) {
+        if !forward_to_stream || text.is_empty() {
+            return;
+        }
+        for chunk in chunk_utf8_text(text, 32) {
+            unsafe {
+                ffi::LiSendUtf8TextEvent(chunk.as_ptr() as *const std::ffi::c_char, chunk.len() as u32);
+            }
+        }
+    }
+
+    /// Releases every currently pressed key & modifier on the remote host (preventing stuck
+    /// keys/modifiers when the user Alt-Tabs away or clicks another local window).
+    pub fn release_all_pressed_keys(&mut self, forward_to_stream: bool) -> Vec<u16> {
+        let mut to_release = std::mem::take(&mut self.pressed_vks);
+        let mod_vks: &[(bool, u16)] = &[
+            (self.left_shift_down, 0xA0),
+            (self.right_shift_down, 0xA1),
+            (self.left_ctrl_down, 0xA2),
+            (self.right_ctrl_down, 0xA3),
+            (self.left_alt_down, 0xA4),
+            (self.right_alt_down, 0xA5),
+            (self.meta_down, 0x5B),
+        ];
+        for &(down, vk) in mod_vks {
+            if down && !to_release.contains(&vk) {
+                to_release.push(vk);
+            }
+        }
+
+        self.reset_modifiers();
+
+        if forward_to_stream {
+            for &vk in &to_release {
+                let key_code = (vk as i16) | (0x8000u16 as i16);
+                unsafe {
+                    ffi::LiSendKeyboardEvent(key_code, ffi::KEY_ACTION_UP, 0);
+                }
+            }
+        }
+        to_release
     }
 
     /// Handles 1:1 absolute mouse movement inside the streaming viewport (`client_w x client_h`).
@@ -208,6 +270,18 @@ impl InputState {
                     client_h as i16,
                 );
             }
+        }
+    }
+
+    /// Handles relative mouse delta movement when `absolute_mouse == false`.
+    pub fn handle_mouse_move_relative(&mut self, dx: i32, dy: i32, forward_to_stream: bool) {
+        if !forward_to_stream || (dx == 0 && dy == 0) {
+            return;
+        }
+        let clamped_dx = dx.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        let clamped_dy = dy.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        unsafe {
+            ffi::LiSendMouseMoveEvent(clamped_dx, clamped_dy);
         }
     }
 
@@ -246,7 +320,33 @@ impl InputState {
         self.right_alt_down = false;
         self.right_shift_down = false;
         self.meta_down = false;
+        self.pressed_vks.clear();
     }
+}
+
+/// Splits a UTF-8 string into valid UTF-8 slices each at most `max_bytes` bytes long
+/// (matching Moonlight's 32-byte `UTF8_TEXT_EVENT_MAGIC` packet limit).
+pub fn chunk_utf8_text(text: &str, max_bytes: usize) -> Vec<&str> {
+    let limit = max_bytes.max(4);
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    while start < text.len() {
+        let mut end = (start + limit).min(text.len());
+        while end > start && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == start {
+            // Advance at least one Unicode scalar value
+            if let Some(ch) = text[start..].chars().next() {
+                end = start + ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        chunks.push(&text[start..end]);
+        start = end;
+    }
+    chunks
 }
 
 /// Resolves generic Win32 modifier VKs (`VK_SHIFT`, `VK_CONTROL`, `VK_MENU`) into
@@ -294,6 +394,7 @@ pub fn match_left_chord_shortcut(vk: u16) -> Option<LocalShortcutAction> {
         0x58 => Some(LocalShortcutAction::ToggleFullscreen),     // 'X'
         0x4B => Some(LocalShortcutAction::ToggleCaptureSysKeys), // 'K'
         0x50 => Some(LocalShortcutAction::TogglePrivacy),        // 'P'
+        0x44 => Some(LocalShortcutAction::TogglePerfHud),        // 'D'
         _ => None,
     }
 }
@@ -324,6 +425,10 @@ mod tests {
         assert_eq!(
             input.handle_key_event(0x4B, 0, true, false),
             Some(LocalShortcutAction::ToggleCaptureSysKeys)
+        );
+        assert_eq!(
+            input.handle_key_event(0x44, 0, true, false),
+            Some(LocalShortcutAction::TogglePerfHud)
         );
         let repeat_lparam = 1isize << 30;
         assert_eq!(input.handle_key_event(0x58, repeat_lparam, true, false), None);
@@ -365,5 +470,32 @@ mod tests {
         input.reset_modifiers();
         input.sync_modifiers(true, false, true, false, false, false);
         assert_eq!(input.handle_key_event(0x50, 0, true, false), None);
+    }
+
+    #[test]
+    fn filters_vk_processkey_releases_held_keys_on_blur_and_chunks_utf8() {
+        let mut input = InputState::new(false);
+        // VK_PROCESSKEY (0xE5) is ignored cleanly
+        assert_eq!(input.handle_key_event(0xE5, 0, true, false), None);
+
+        // Hold modifiers -> release_all_pressed_keys reports every active modifier and resets them
+        input.sync_modifiers(true, false, true, false, false, true);
+        let released = input.release_all_pressed_keys(false);
+        assert!(released.contains(&0xA2)); // LCtrl
+        assert!(released.contains(&0xA4)); // LAlt
+        assert!(released.contains(&0xA1)); // RShift
+        assert!(!input.left_ctrl_down);
+        assert!(!input.left_alt_down);
+        assert!(!input.right_shift_down);
+
+        // Multi-byte UTF-8 Chinese text chunked strictly within 32-byte Moonlight limit
+        let text = "你好世界，这是一段用于测试中文输入法分段发送的超长字符串！";
+        let chunks = chunk_utf8_text(text, 32);
+        assert!(chunks.len() >= 3);
+        for c in &chunks {
+            assert!(c.len() <= 32);
+            assert!(!c.is_empty());
+        }
+        assert_eq!(chunks.concat(), text);
     }
 }

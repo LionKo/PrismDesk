@@ -28,7 +28,21 @@ fn default_audio_privacy_mode() -> String {
     "off".to_string()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostStreamTelemetry {
+    pub capture_fps: f32,
+    pub encode_ms: f32,
+    pub capture_ms: f32,
+    pub bitrate_kbps: u32,
+    pub encoder_name: String,
+    pub is_hardware: bool,
+    pub color_range_full: bool,
+    pub frames_encoded: u64,
+    pub frames_dropped: u64,
+    pub idr_requests: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HostStatusSnapshot {
     pub service_running: bool,
     pub streaming_host_active: bool,
@@ -70,6 +84,8 @@ pub struct HostStatusSnapshot {
     pub encoder_caps: HostEncoderCapabilities,
     pub paired_clients: Vec<PairedClientRecord>,
     pub pending_pair_requests: Vec<PendingPairRequestInfo>,
+    #[serde(default)]
+    pub stream_telemetry: Option<HostStreamTelemetry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,6 +133,13 @@ pub enum IpcRequest {
     },
     SetAutoPairSameTailnet {
         enabled: bool,
+    },
+    SetEmbeddedTunMode {
+        enabled: bool,
+        #[serde(default)]
+        control_url: Option<String>,
+        #[serde(default)]
+        seed_state_dir: Option<String>,
     },
     GetRecentLogs {
         limit: usize,
@@ -442,6 +465,23 @@ pub async fn dispatch_ipc_request(
         IpcRequest::SetAutoPairSameTailnet { enabled } => {
             engine.set_auto_pair_same_tailnet(enabled);
             IpcEnvelopeResponse::ok(id, IpcResponseData::HostStatus(engine.status_snapshot()))
+        }
+        IpcRequest::SetEmbeddedTunMode {
+            enabled,
+            control_url,
+            seed_state_dir,
+        } => {
+            let sup = engine.tun_supervisor.clone();
+            let seed = seed_state_dir.map(std::path::PathBuf::from);
+            match tokio::task::spawn_blocking(move || sup.set_tun_mode(enabled, control_url, seed))
+                .await
+            {
+                Ok(Ok(active)) => IpcEnvelopeResponse::ok(id, IpcResponseData::Bool(active)),
+                Ok(Err(err)) => IpcEnvelopeResponse::err(id, err),
+                Err(e) => {
+                    IpcEnvelopeResponse::err(id, format!("SetEmbeddedTunMode task error: {e}"))
+                }
+            }
         }
         IpcRequest::GetRecentLogs { limit } => {
             IpcEnvelopeResponse::ok(id, IpcResponseData::Logs(engine.logs.recent(limit)))

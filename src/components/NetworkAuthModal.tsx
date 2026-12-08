@@ -30,6 +30,7 @@ import {
   getTailscaleStatus,
   logoutNetworkAccount,
   removeManualLanPeer,
+  setEmbeddedTunMode,
   setNetworkProvider,
   startNetworkLogin,
 } from "../lib/tauri";
@@ -130,7 +131,35 @@ export const NetworkAuthModal: React.FC<NetworkAuthModalProps> = ({
     (activeProvider === "embedded_tsnet" || activeProvider === "headscale") &&
     Boolean(tailscaleStatus?.logged_in);
   const embeddedAvailable = tailscaleStatus?.embedded_available !== false;
+  const tunActive = Boolean(tailscaleStatus?.tun_active);
+  const tunCapable = Boolean(tailscaleStatus?.tun_capable);
+  const tunBlockedReason = tailscaleStatus?.tun_blocked_reason ?? null;
+  const sysTsServiceRunning = Boolean(tailscaleStatus?.system_tailscale_service_running);
   const lanPeers = appConfig?.manual_lan_peers ?? [];
+
+  const handleToggleTunMode = async (nextEnabled: boolean) => {
+    setBusy(true);
+    try {
+      const next = await setEmbeddedTunMode(nextEnabled);
+      onStatusUpdated(next);
+      onRefreshAll();
+      onNotify(
+        nextEnabled
+          ? "已启用 Wintun 整机虚拟网卡模式：可直接通过资源管理器 SMB (\\\\100.x.y.z)、浏览器与 SSH 访问 NAS！"
+          : "已关闭整机虚拟网卡模式，已恢复应用隔离模式",
+        "success"
+      );
+    } catch (err) {
+      onNotify(
+        `${nextEnabled ? "启用" : "关闭"}整机虚拟网卡模式失败：${
+          err instanceof Error ? err.message : String(err)
+        }`,
+        "error"
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const handleEmbeddedLogin = async (provider: "embedded_tsnet" | "headscale") => {
     if (provider === "headscale" && !headscaleUrl.trim()) {
@@ -414,6 +443,67 @@ export const NetworkAuthModal: React.FC<NetworkAuthModalProps> = ({
                 <div className="rounded-xl border border-amber-200 bg-amber-50/80 p-3.5 text-xs text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
                   未检测到内置引擎 <code className="font-mono">prismdesk-net.exe</code>。开发环境请先运行{" "}
                   <code className="font-mono">core-net/build.ps1</code>，或先切换至「系统 Tailscale / 局域网直连」。
+                </div>
+              )}
+
+              {/* Wintun System-Wide Virtual Adapter Toggle (Full NAS / SMB / Browser / SSH Replacement) */}
+              {embeddedAvailable && (
+                <div
+                  className={`rounded-xl border p-3.5 transition ${
+                    tunActive
+                      ? "border-emerald-200 bg-emerald-50/50 dark:border-emerald-500/30 dark:bg-emerald-500/[0.08]"
+                      : "border-[#E5E9F0] bg-slate-50/70 dark:border-white/[0.08] dark:bg-[#12151D]"
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="space-y-1 text-xs">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-semibold text-slate-900 dark:text-slate-100">
+                          整机虚拟网卡模式（直接访问 NAS / SMB / 全系统直连）
+                        </span>
+                        {tunActive && (
+                          <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300">
+                            Wintun 已激活 ({tailscaleStatus?.tun_adapter_name || "PrismDesk"})
+                          </span>
+                        )}
+                      </div>
+                      <p className="leading-relaxed text-slate-500 dark:text-slate-400">
+                        开启后将创建 Wintun 系统虚拟网卡并接管 <code className="font-mono text-[11px]">100.64.0.0/10</code> 与 MagicDNS。
+                        即使彻底卸载官方 Tailscale，资源管理器（<code className="font-mono text-[11px]">\\100.x.y.z</code>）、浏览器、SSH 均可原生直连 NAS，且电脑重启锁屏前即保持在线。
+                      </p>
+                      {!tunActive && (sysTsServiceRunning || tunBlockedReason) && (
+                        <p className="mt-1 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                          ⚠ {tunBlockedReason ?? "检测到官方 Tailscale 正在运行，请先退出/停止（或卸载）后再开启整机模式。"}
+                        </p>
+                      )}
+                    </div>
+
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={tunActive}
+                      disabled={busy || (!tunActive && !tunCapable)}
+                      onClick={() => handleToggleTunMode(!tunActive)}
+                      className={`relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                        tunActive
+                          ? "bg-emerald-600 dark:bg-emerald-500"
+                          : "bg-slate-300 dark:bg-slate-700"
+                      }`}
+                      title={
+                        tunActive
+                          ? "点击关闭整机虚拟网卡模式"
+                          : tunCapable
+                            ? "点击开启 Wintun 整机虚拟网卡模式"
+                            : tunBlockedReason ?? "暂不可用"
+                      }
+                    >
+                      <span
+                        className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-sm transition-transform ${
+                          tunActive ? "translate-x-[18px]" : "translate-x-[3px]"
+                        }`}
+                      />
+                    </button>
+                  </div>
                 </div>
               )}
 

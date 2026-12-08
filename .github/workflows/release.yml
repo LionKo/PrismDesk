@@ -156,4 +156,5 @@ jobs:
             target/x86_64-pc-windows-gnullvm/release/prismdesk.exe
             target/x86_64-pc-windows-gnullvm/release/prismdesk-service.exe
             core-net/prismdesk-net.exe
+            core-net/wintun.dll
             installer/BOM.md

@@ -1,6 +1,6 @@
 [package]
 name = "prismdesk-client"
-version = "0.1.6"
+version = "0.1.7"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "PrismDesk native embedded Moonlight/GameStream streaming client (moonlight-common-c + D3D11/MFT + WASAPI)"
@@ -20,6 +20,8 @@ rand = "0.8"
 rsa = { version = "0.9", features = ["pem", "sha2"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+flate2 = "1"
 sha2 = "0.10"
 thiserror = "1"
 x509-cert = { version = "0.2", features = ["builder", "pem", "std"] }
@@ -38,8 +40,12 @@ windows = { version = "0.58", features = [
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
     "Win32_System_Threading",
+    "Win32_System_Variant",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

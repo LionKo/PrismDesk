@@ -9,6 +9,8 @@
 
 pub mod audio;
 pub mod certs;
+pub mod clipboard;
+pub mod cursor;
 pub mod decoder;
 pub mod ffi;
 pub mod gamestream;
@@ -20,6 +22,10 @@ pub mod window;
 pub use gamestream::{
     query_remote_privacy, set_remote_privacy, AutoPairResult, RemotePrivacyResponse,
     RemotePrivacyUpdate,
+};
+pub use session::{
+    get_active_session_telemetry, ClientCodec, ClientTelemetrySnapshot, NativeConnectRequest,
+    NativeSessionInfo,
 };
 
 #[cfg(test)]

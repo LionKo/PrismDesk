@@ -1,8 +1,11 @@
 use crate::audio::WasapiLoopbackCapturer;
-use crate::capture::{CaptureError, DxgiDesktopCapturer};
+use crate::capture::{CaptureStatus, DxgiDesktopCapturer};
+use crate::cursor::CursorSyncHub;
 use crate::encoder::{EncoderConfig, HostVideoCodec, MftHardwareEncoder, Nv12ScalerScratch};
 use crate::enet_server::{EnetEvent, EnetServer};
+use crate::fec::{clamp_fec_percentage_for_block, encode_gamestream_rs_parity};
 use crate::input::{InputEvent, MonitorBounds, MouseButton, Win32InputInjector};
+use crate::ipc::HostStreamTelemetry;
 use crate::log_ring::HostLogRing;
 use crate::stream_crypto::{
     aes128_gcm_decrypt, aes128_gcm_encrypt, control_legacy_gfe_iv, control_v2_iv,
@@ -32,6 +35,14 @@ pub const NV_VIDEO_PACKET_HEADER_SIZE: usize = 16;
 pub const VIDEO_FRAME_HEADER_SIZE: usize = 8;
 pub const DEFAULT_VIDEO_PACKET_SIZE: usize = 1024;
 pub const MAX_SHARDS_PER_FEC_BLOCK: usize = 255;
+/// Default Reed-Solomon FEC parity percentage for multi-packet frames & IDRs (matches Moonlight).
+pub const DEFAULT_FEC_PERCENTAGE: u8 = 15;
+/// Elevated FEC percentage automatically engaged when client reports packet loss.
+pub const LOSS_ADAPTIVE_FEC_PERCENTAGE: u8 = 20;
+/// Bounded UDP socket `SO_SNDBUF` (512 KB) — absorbs single IDR bursts without multi-second kernel bufferbloat.
+pub const VIDEO_UDP_SNDBUF_BYTES: i32 = 512 * 1024;
+/// Minimum cooldown between client-requested forced IDRs to prevent self-sustaining IDR storms.
+pub const IDR_DEBOUNCE_MS: u64 = 250;
 
 /// `NV_VIDEO_PACKET.flags` bitmask from `moonlight-common-c/src/Video.h`.
 pub const FLAG_CONTAINS_PIC_DATA: u8 = 0x01;
@@ -90,6 +101,10 @@ pub fn generate_control_connect_data() -> u32 {
     }
 }
 
+fn default_max_ref_frames() -> u32 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamSessionConfig {
     pub app_id: u32,
@@ -101,6 +116,10 @@ pub struct StreamSessionConfig {
     pub packet_size: usize,
     pub codec: HostVideoCodec,
     pub hdr: bool,
+    #[serde(default)]
+    pub color_range_full: bool,
+    #[serde(default = "default_max_ref_frames")]
+    pub max_ref_frames: u32,
     pub use_virtual_display: bool,
     /// Optional explicit GDI output name (e.g. `\\.\DISPLAY28`) created by SudoVDA so DXGI
     /// captures the exact newly-mounted 2K virtual monitor even when rendered on the physical GPU.
@@ -134,6 +153,8 @@ impl Default for StreamSessionConfig {
             packet_size: DEFAULT_VIDEO_PACKET_SIZE,
             codec: HostVideoCodec::Hevc,
             hdr: false,
+            color_range_full: false,
+            max_ref_frames: 1,
             use_virtual_display: false,
             target_output_name: None,
             rikey: [0u8; 16],
@@ -164,6 +185,275 @@ pub struct SessionTelemetry {
     pub video_peer_discovered: AtomicBool,
     pub audio_peer_discovered: AtomicBool,
     pub video_frames_sent: AtomicU64,
+    pub frames_encoded: AtomicU64,
+    pub frames_dropped: AtomicU64,
+    pub capture_us_ema: AtomicU64,
+    pub encode_us_ema: AtomicU64,
+    pub capture_fps_x10: AtomicU64,
+    pub effective_bitrate_kbps: AtomicU64,
+    pub fec_percentage: AtomicU64,
+    pub is_hardware_encoder: AtomicBool,
+    pub d3d11_zero_copy: AtomicBool,
+    pub color_range_full: AtomicBool,
+    pub loss_events_pending: AtomicU64,
+    pub encoder_name: Mutex<String>,
+}
+
+impl SessionTelemetry {
+    pub fn record_capture_us(&self, us: u64) {
+        let prev = self.capture_us_ema.load(Ordering::Relaxed);
+        let next = if prev == 0 { us } else { (prev * 7 + us) / 8 };
+        self.capture_us_ema.store(next, Ordering::Relaxed);
+    }
+
+    pub fn record_encode_us(&self, us: u64) {
+        let prev = self.encode_us_ema.load(Ordering::Relaxed);
+        let next = if prev == 0 { us } else { (prev * 7 + us) / 8 };
+        self.encode_us_ema.store(next, Ordering::Relaxed);
+    }
+
+    pub fn to_host_stream_telemetry(&self) -> HostStreamTelemetry {
+        let encoder_name = self
+            .encoder_name
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        HostStreamTelemetry {
+            capture_fps: (self.capture_fps_x10.load(Ordering::Relaxed) as f32) / 10.0,
+            encode_ms: (self.encode_us_ema.load(Ordering::Relaxed) as f32) / 1000.0,
+            capture_ms: (self.capture_us_ema.load(Ordering::Relaxed) as f32) / 1000.0,
+            bitrate_kbps: self.effective_bitrate_kbps.load(Ordering::Relaxed) as u32,
+            encoder_name,
+            is_hardware: self.is_hardware_encoder.load(Ordering::Relaxed),
+            color_range_full: self.color_range_full.load(Ordering::Relaxed),
+            frames_encoded: self.frames_encoded.load(Ordering::Relaxed),
+            frames_dropped: self.frames_dropped.load(Ordering::Relaxed),
+            idr_requests: self.idr_request_count.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Debounces client-triggered IDR requests so single packet drops cannot create an IDR storm,
+/// while still permitting immediate IDRs on new peers, desktop switches, or initial frame.
+#[derive(Debug, Clone)]
+pub struct IdrDebounceGate {
+    min_interval: Duration,
+    last_idr_at: Option<Instant>,
+}
+
+impl IdrDebounceGate {
+    pub fn new(min_interval: Duration) -> Self {
+        Self {
+            min_interval,
+            last_idr_at: None,
+        }
+    }
+
+    pub fn should_emit_idr(&mut self, now: Instant, force_immediate: bool) -> bool {
+        if force_immediate {
+            self.last_idr_at = Some(now);
+            return true;
+        }
+        let allowed = self
+            .last_idr_at
+            .map(|t| now.saturating_duration_since(t) >= self.min_interval)
+            .unwrap_or(true);
+        if allowed {
+            self.last_idr_at = Some(now);
+        }
+        allowed
+    }
+}
+
+/// Dynamic bitrate & FEC controller driven by client `CTL_PTYPE_LOSS_STATS` / `CTL_PTYPE_FRAME_FEC_STATUS`.
+#[derive(Debug, Clone)]
+pub struct AdaptiveBitrateController {
+    configured_kbps: u32,
+    current_kbps: u32,
+    fec_percentage: u8,
+    last_loss_at: Option<Instant>,
+    last_step_at: Instant,
+}
+
+impl AdaptiveBitrateController {
+    pub fn new(configured_kbps: u32, now: Instant) -> Self {
+        let clamped = configured_kbps.clamp(1_000, 150_000);
+        Self {
+            configured_kbps: clamped,
+            current_kbps: clamped,
+            fec_percentage: DEFAULT_FEC_PERCENTAGE,
+            last_loss_at: None,
+            last_step_at: now,
+        }
+    }
+
+    pub fn current_kbps(&self) -> u32 {
+        self.current_kbps
+    }
+
+    pub fn fec_percentage(&self) -> u8 {
+        self.fec_percentage
+    }
+
+    /// Reacts to a client packet-loss or FEC-recovery signal: bumps FEC immediately and steps
+    /// bitrate down by 20% (at most once per 500ms) down to 25% of configured bitrate.
+    pub fn on_loss(&mut self, now: Instant) -> Option<u32> {
+        self.last_loss_at = Some(now);
+        self.fec_percentage = LOSS_ADAPTIVE_FEC_PERCENTAGE;
+        if now.saturating_duration_since(self.last_step_at) < Duration::from_millis(500) {
+            return None;
+        }
+        let floor_kbps = (self.configured_kbps / 4).max(2_000).min(self.configured_kbps);
+        let next = ((self.current_kbps as u64 * 80) / 100) as u32;
+        let next_clamped = next.max(floor_kbps);
+        self.last_step_at = now;
+        if next_clamped != self.current_kbps {
+            self.current_kbps = next_clamped;
+            Some(self.current_kbps)
+        } else {
+            None
+        }
+    }
+
+    /// Smoothly ramps bitrate back up (+10% every 2s of clean transmission) and restores default FEC.
+    pub fn tick_clean(&mut self, now: Instant) -> Option<u32> {
+        let since_loss = self
+            .last_loss_at
+            .map(|t| now.saturating_duration_since(t))
+            .unwrap_or(Duration::from_secs(60));
+        if since_loss < Duration::from_secs(2) {
+            return None;
+        }
+        if now.saturating_duration_since(self.last_step_at) < Duration::from_secs(2) {
+            return None;
+        }
+        self.last_step_at = now;
+        if since_loss >= Duration::from_secs(6) {
+            self.fec_percentage = DEFAULT_FEC_PERCENTAGE;
+        }
+        if self.current_kbps < self.configured_kbps {
+            let next = ((self.current_kbps as u64 * 110) / 100)
+                .max(self.current_kbps as u64 + 500) as u32;
+            self.current_kbps = next.min(self.configured_kbps);
+            return Some(self.current_kbps);
+        }
+        None
+    }
+}
+
+/// Pacing & static-to-active transition state machine for the host capture/encode loop.
+///
+/// Prevents:
+/// - 120/144/240Hz DWM bursts from exceeding `target_fps` (coalescing excess frames cleanly).
+/// - Final post-minimize frame from getting stuck in an async MFT when desktop turns static
+///   (triggers 2 fast settle drains before idling to 200ms keepalives).
+/// - Unbounded PTS/timestamp drift or keepalive bursts.
+#[derive(Debug, Clone)]
+pub struct CapturePacer {
+    frame_interval: Duration,
+    keepalive_interval: Duration,
+    last_encoded_at: Option<Instant>,
+    settle_drains_remaining: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StaticStepAction {
+    Idle,
+    DrainMftOnly,
+    EncodeKeepalive,
+}
+
+impl CapturePacer {
+    pub fn new(target_fps: u32) -> Self {
+        let fps = target_fps.clamp(15, 240);
+        Self {
+            frame_interval: Duration::from_micros(1_000_000 / (fps as u64)),
+            keepalive_interval: Duration::from_millis(200),
+            last_encoded_at: None,
+            settle_drains_remaining: 0,
+        }
+    }
+
+    pub fn acquire_timeout_ms(&self) -> u32 {
+        (self.frame_interval.as_millis() as u32).clamp(4, 16)
+    }
+
+    /// Returns `Some(wait_duration)` if the capture loop is ahead of `target_fps` pacing and
+    /// should wait/coalesce before encoding the next live frame.
+    pub fn pace_delay(&self, now: Instant) -> Option<Duration> {
+        let last = self.last_encoded_at?;
+        let elapsed = now.saturating_duration_since(last);
+        // Allow small 10% jitter tolerance so 60Hz VSync frames aligned to ~16.6ms never skip.
+        let min_gap = self.frame_interval.mul_f32(0.85);
+        if elapsed < min_gap {
+            Some(min_gap - elapsed)
+        } else {
+            None
+        }
+    }
+
+    /// Marks that a real captured desktop frame was submitted to the encoder.
+    pub fn mark_active_frame_encoded(&mut self, now: Instant) {
+        self.last_encoded_at = Some(now);
+        // Schedule up to 2 immediate settle checks if the screen turns static right after this frame
+        // (e.g. immediately after minimizing an app back to desktop).
+        self.settle_drains_remaining = 2;
+    }
+
+    /// Marks that a static keepalive frame was emitted.
+    pub fn mark_keepalive_encoded(&mut self, now: Instant) {
+        self.last_encoded_at = Some(now);
+        self.settle_drains_remaining = 0;
+    }
+
+    /// Decides what to do when DXGI returns `Timeout` or `PureCursor` (static desktop).
+    pub fn on_static_tick(
+        &mut self,
+        now: Instant,
+        stream_start: Instant,
+        idr_pending: bool,
+        mft_in_flight: usize,
+    ) -> StaticStepAction {
+        if idr_pending {
+            self.settle_drains_remaining = 0;
+            return StaticStepAction::EncodeKeepalive;
+        }
+        if self.settle_drains_remaining > 0 && mft_in_flight > 0 {
+            self.settle_drains_remaining -= 1;
+            return StaticStepAction::DrainMftOnly;
+        }
+        let keepalive_due = self
+            .last_encoded_at
+            .map(|t| now.saturating_duration_since(t) >= self.keepalive_interval)
+            .unwrap_or_else(|| now.saturating_duration_since(stream_start) >= Duration::from_millis(120));
+        if keepalive_due {
+            StaticStepAction::EncodeKeepalive
+        } else {
+            StaticStepAction::Idle
+        }
+    }
+}
+
+/// Parses Moonlight `CTL_PTYPE_LOSS_STATS` (0x0201) or `CTL_PTYPE_FRAME_FEC_STATUS` (0x5502)
+/// payload and returns `true` when packet loss or FEC recovery was reported by the client.
+pub fn control_packet_indicates_loss(packet_type: u16, payload: &[u8]) -> bool {
+    match packet_type {
+        // NV_LOSS_STATS: u32 LE count of lost packets in the last window (bytes 0..4)
+        CTL_PTYPE_LOSS_STATS if payload.len() >= 4 => {
+            let lost = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+            lost > 0
+        }
+        // SS_FRAME_FEC_STATUS (Video.h:58-70, big-endian):
+        // bytes 8..10: missingPacketsBeforeHighestReceived
+        // bytes 10..12: totalDataPackets, 14..16: receivedDataPackets
+        CTL_PTYPE_FRAME_FEC_STATUS if payload.len() >= 18 => {
+            let missing = u16::from_be_bytes([payload[8], payload[9]]);
+            let total_data = u16::from_be_bytes([payload[10], payload[11]]);
+            let recv_data = u16::from_be_bytes([payload[14], payload[15]]);
+            missing > 0 || recv_data < total_data
+        }
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -317,8 +607,39 @@ pub fn packetize_video_frame(
     packet_size: usize,
     annex_b: &[u8],
 ) -> Vec<Vec<u8>> {
+    packetize_video_frame_ex(
+        frame_index,
+        is_idr,
+        start_seq,
+        stream_packet_index,
+        timestamp_90khz,
+        packet_size,
+        annex_b,
+        0,
+        0,
+    )
+}
+
+/// Extended Gen7 Moonlight video packetizer supporting:
+/// - `host_processing_latency_100us`: real host capture-to-encode latency in 0.1ms units (clamped to `0xFFFE`)
+///   embedded into 8-byte `FRAME_HEADER[1..3]` and parsed by `moonlight-common-c` `VideoDepacketizer.c:994`.
+/// - `fec_percentage`: Moonlight GF(2^8) Reed-Solomon parity percentage (`0..=50`); automatically clamped
+///   per block so `data_shards + parity_shards <= 255` (`RtpVideoQueue.c` limit).
+#[allow(clippy::too_many_arguments)]
+pub fn packetize_video_frame_ex(
+    frame_index: u32,
+    is_idr: bool,
+    start_seq: &mut u16,
+    stream_packet_index: &mut u32,
+    timestamp_90khz: u32,
+    packet_size: usize,
+    annex_b: &[u8],
+    host_processing_latency_100us: u16,
+    fec_percentage: u8,
+) -> Vec<Vec<u8>> {
     // packet_size is the payload size after the 16-byte extended RTP header (i.e. NV_VIDEO_PACKET + data)
     let aligned_pkt_size = (packet_size.max(64) / 16) * 16;
+    let receive_size = EXTENDED_RTP_HEADER_SIZE + aligned_pkt_size;
     let max_data_per_pkt = aligned_pkt_size - NV_VIDEO_PACKET_HEADER_SIZE;
 
     let total_payload_len = VIDEO_FRAME_HEADER_SIZE + annex_b.len();
@@ -331,13 +652,14 @@ pub fn packetize_video_frame(
 
     // Build 8-byte Gen7 [7.1.415, 7.1.446) FRAME_HEADER + Annex-B bitstream
     // Byte 0: 0x01 (8-byte header marker)
-    // Bytes 1..3: hostProcessingLatency (LE u16)
+    // Bytes 1..3: hostProcessingLatency (LE u16, 0.1ms units, clamped <= 0xFFFE)
     // Byte 3: frameType (2 = IDR, 1 = normal P-frame)
     // Bytes 4..6: lastPacketPayloadLength (LE u16)
     // Bytes 6..8: reserved (0x00, 0x00)
+    let clamped_host_lat = host_processing_latency_100us.min(0xFFFE);
     let mut frame_buf = Vec::with_capacity(total_payload_len);
     frame_buf.push(0x01);
-    frame_buf.extend_from_slice(&0u16.to_le_bytes());
+    frame_buf.extend_from_slice(&clamped_host_lat.to_le_bytes());
     frame_buf.push(if is_idr { 2 } else { 1 });
     frame_buf.extend_from_slice(&(last_pkt_payload_len as u16).to_le_bytes());
     frame_buf.extend_from_slice(&[0u8, 0u8]);
@@ -347,17 +669,29 @@ pub fn packetize_video_frame(
     if all_chunks.is_empty() {
         return Vec::new();
     }
-    let total_blocks = all_chunks.len().div_ceil(MAX_SHARDS_PER_FEC_BLOCK).clamp(1, 4);
+
+    // Keep each FEC block <= 200 data shards when FEC is enabled so data + parity <= 255.
+    let target_block_max = if fec_percentage > 0 { 200 } else { MAX_SHARDS_PER_FEC_BLOCK };
+    let total_blocks = all_chunks.len().div_ceil(target_block_max).clamp(1, 4);
     let last_block_idx = (total_blocks.saturating_sub(1)) as u8;
     let shards_per_block = all_chunks.len().div_ceil(total_blocks).min(1023);
 
-    let mut packets = Vec::with_capacity(all_chunks.len());
+    let mut packets = Vec::with_capacity(all_chunks.len() + all_chunks.len() / 4 + 4);
 
     for (block_idx, block_chunks) in all_chunks.chunks(shards_per_block).take(4).enumerate() {
         let nr_data_shards = block_chunks.len().min(1023);
         let cur_block_idx = (block_idx as u8).min(last_block_idx);
         let multi_fec_blocks = ((last_block_idx << 2) | cur_block_idx) << 4;
 
+        // Enable RS FEC parity on IDRs and all multi-packet frames (>= 2 shards) when requested.
+        let (eff_fec_pct, nr_parity_shards) =
+            if fec_percentage > 0 && (is_idr || nr_data_shards >= 2) {
+                clamp_fec_percentage_for_block(nr_data_shards, fec_percentage)
+            } else {
+                (0, 0)
+            };
+
+        let block_start_pkt_idx = packets.len();
         for (shard_idx, chunk) in block_chunks.iter().enumerate() {
             let mut flags = FLAG_CONTAINS_PIC_DATA;
             if shard_idx == 0 {
@@ -373,12 +707,13 @@ pub fn packetize_video_frame(
             let spi = *stream_packet_index & 0x00FF_FFFF;
             *stream_packet_index = stream_packet_index.wrapping_add(1) & 0x00FF_FFFF;
 
-            // fecInfo layout (RtpVideoQueue.c):
+            // fecInfo layout (RtpVideoQueue.c:709-711):
             // bits 22..31: bufferDataPackets (10 bits)
             // bits 12..21: fecIndex / shard index within block (10 bits)
-            // bits  4..11: fecPercentage (8 bits; 0 => 0 parity shards)
-            let fec_info: u32 =
-                ((nr_data_shards as u32 & 0x3FF) << 22) | ((shard_idx as u32 & 0x3FF) << 12);
+            // bits  4..11: fecPercentage (8 bits)
+            let fec_info: u32 = ((nr_data_shards as u32 & 0x3FF) << 22)
+                | ((shard_idx as u32 & 0x3FF) << 12)
+                | ((eff_fec_pct as u32 & 0xFF) << 4);
 
             let mut pkt =
                 Vec::with_capacity(EXTENDED_RTP_HEADER_SIZE + NV_VIDEO_PACKET_HEADER_SIZE + chunk.len());
@@ -401,6 +736,40 @@ pub fn packetize_video_frame(
             pkt.extend_from_slice(chunk);
 
             packets.push(pkt);
+        }
+
+        if nr_parity_shards > 0 {
+            let data_refs: Vec<&[u8]> = packets[block_start_pkt_idx..]
+                .iter()
+                .map(|p| p.as_slice())
+                .collect();
+            if let Some(parity_shards) =
+                encode_gamestream_rs_parity(&data_refs, nr_parity_shards, receive_size)
+            {
+                for (j, mut parity) in parity_shards.into_iter().enumerate() {
+                    let parity_seq = *start_seq;
+                    *start_seq = start_seq.wrapping_add(1);
+                    let parity_shard_idx = nr_data_shards + j;
+                    let parity_fec_info: u32 = ((nr_data_shards as u32 & 0x3FF) << 22)
+                        | ((parity_shard_idx as u32 & 0x3FF) << 12)
+                        | ((eff_fec_pct as u32 & 0xFF) << 4);
+
+                    // Write parity RTP header (bytes 0..16) and routing-only NV_VIDEO_PACKET fields
+                    // (frameIndex, multiFecBlocks, fecInfo), preserving RS parity bytes in
+                    // streamPacketIndex (16..20), flags/extraFlags/multiFecFlags (24..27), and
+                    // payload (32..receive_size) so RtpVideoQueue.c recovers dropped packets verbatim!
+                    parity[0] = 0x80 | RTP_FLAG_EXTENSION;
+                    parity[1] = VIDEO_RTP_PAYLOAD_TYPE;
+                    parity[2..4].copy_from_slice(&parity_seq.to_be_bytes());
+                    parity[4..8].copy_from_slice(&timestamp_90khz.to_be_bytes());
+                    parity[8..12].copy_from_slice(&0x5052_534Du32.to_be_bytes());
+                    parity[12..16].copy_from_slice(&[0u8; 4]);
+                    parity[20..24].copy_from_slice(&frame_index.to_le_bytes());
+                    parity[27] = multi_fec_blocks;
+                    parity[28..32].copy_from_slice(&parity_fec_info.to_le_bytes());
+                    packets.push(parity);
+                }
+            }
         }
     }
 
@@ -559,8 +928,46 @@ pub fn compute_video_burst_pacing(packet_count: usize) -> Option<VideoBurstPacin
     })
 }
 
-/// RAII guard raising Windows process timer resolution to 1ms and opting out of Windows 11
-/// background timer-resolution throttling for the lifetime of an active streaming session.
+/// Computes adaptive smooth burst pacing for the dedicated OS UDP sender thread.
+///
+/// Spreads oversized bursts (> 32 packets) gently across up to `min(35% of frame interval, 3.5ms)`
+/// so Tailscale/Wi-Fi queues absorb large scene-change IDRs without packet loss or stalling.
+pub fn compute_adaptive_frame_pacing(packet_count: usize, fps: u32) -> Option<VideoBurstPacing> {
+    if packet_count <= 32 {
+        return None;
+    }
+    let frame_us = 1_000_000u64 / (fps.clamp(15, 240) as u64);
+    let max_budget_us = ((frame_us * 35) / 100).clamp(800, 3_500);
+    let batch_packets = 8usize;
+    let batches = (packet_count / batch_packets).max(1) as u64;
+    let batch_interval_us = (max_budget_us / batches).clamp(25, 120);
+    Some(VideoBurstPacing {
+        batch_packets,
+        batch_interval_us,
+        max_frame_budget_us: max_budget_us,
+    })
+}
+
+/// Elevates the current OS thread priority (`THREAD_PRIORITY_ABOVE_NORMAL`) so Windows 11
+/// background scheduling cannot starve capture, encode, UDP pacing, or ENet input threads
+/// when GPU-heavy foreground apps (e.g. Electron/Chromium) open or minimize.
+pub fn elevate_realtime_thread_priority() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentThread() -> *mut std::ffi::c_void;
+            fn SetThreadPriority(h_thread: *mut std::ffi::c_void, n_priority: i32) -> i32;
+        }
+        const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        }
+    }
+}
+
+/// RAII guard raising Windows process timer resolution to 1ms and opting out of BOTH Windows 11
+/// background timer-resolution throttling AND EcoQoS execution-speed throttling for the session.
 pub struct HighResTimerGuard {
     #[cfg(windows)]
     active: bool,
@@ -578,6 +985,7 @@ impl HighResTimerGuard {
             }
             const PROCESS_POWER_THROTTLING: u32 = 4;
             const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+            const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
             const PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION: u32 = 0x4;
 
             #[link(name = "kernel32")]
@@ -596,11 +1004,12 @@ impl HighResTimerGuard {
             }
 
             unsafe {
-                // Opt out of Windows 11 background process timer-resolution throttling so Session 1
-                // SYSTEM worker threads respect 1ms timers even without a foreground window.
+                // Opt out of BOTH EcoQoS E-core execution throttling AND timer-resolution throttling
+                // so headless Session 1 SYSTEM worker threads maintain sub-ms responsiveness.
                 let state = ProcessPowerThrottlingState {
                     version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-                    control_mask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+                    control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+                        | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
                     state_mask: 0,
                 };
                 let _ = SetProcessInformation(
@@ -741,9 +1150,9 @@ impl Drop for HighResWaitableTimer {
     }
 }
 
-/// Best-effort increase of UDP socket `SO_SNDBUF` to absorb large IDR bursts over Tailscale.
+/// Best-effort tuning of raw UDP socket `SO_SNDBUF` (bounded to avoid kernel bufferbloat).
 #[cfg(windows)]
-fn tune_udp_send_buffer(sock: &UdpSocket, buf_bytes: i32) {
+fn tune_std_udp_send_buffer(sock: &std::net::UdpSocket, buf_bytes: i32) {
     use std::os::windows::io::AsRawSocket;
     extern "system" {
         fn setsockopt(
@@ -769,7 +1178,7 @@ fn tune_udp_send_buffer(sock: &UdpSocket, buf_bytes: i32) {
 }
 
 #[cfg(not(windows))]
-fn tune_udp_send_buffer(_sock: &UdpSocket, _buf_bytes: i32) {}
+fn tune_std_udp_send_buffer(_sock: &std::net::UdpSocket, _buf_bytes: i32) {}
 
 /// Builds an RTP audio packet (optionally AES-128-CBC encrypted using Moonlight's `rikey` + derived IV).
 pub fn packetize_audio(
@@ -1013,6 +1422,12 @@ fn parse_mouse_button(code: u8, pressed: bool) -> Option<InputEvent> {
 pub struct VideoFrameUnit {
     pub annex_b: Vec<u8>,
     pub is_idr: bool,
+    /// Host capture-to-encode-done processing latency in 0.1ms units (clamped <= 0xFFFE).
+    pub host_processing_latency_100us: u16,
+    /// Monotonic 90 kHz RTP presentation timestamp derived from wall-clock elapsed time.
+    pub rtp_timestamp_90khz: u32,
+    /// Reed-Solomon FEC parity percentage to apply to this frame's blocks.
+    pub fec_percentage: u8,
 }
 
 /// Reason a streaming session ended — used to safely filter disconnect auto-lock.
@@ -1055,7 +1470,9 @@ struct ActiveStreamState {
     desktop_switched: Arc<AtomicBool>,
     capture_reopen_requested: Arc<AtomicBool>,
     capture_target: Arc<Mutex<(bool, Option<String>)>>,
+    active_output_name: Arc<Mutex<Option<String>>>,
     active_monitor_bounds: Arc<Mutex<Option<MonitorBounds>>>,
+    cursor_hub: CursorSyncHub,
     video_tx: Option<tokio::sync::mpsc::Sender<VideoFrameUnit>>,
     audio_tx: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
     control_thread: Option<std::thread::JoinHandle<()>>,
@@ -1085,7 +1502,9 @@ impl StreamingSessionManager {
                 desktop_switched: Arc::new(AtomicBool::new(false)),
                 capture_reopen_requested: Arc::new(AtomicBool::new(false)),
                 capture_target: Arc::new(Mutex::new((false, None))),
+                active_output_name: Arc::new(Mutex::new(None)),
                 active_monitor_bounds: Arc::new(Mutex::new(None)),
+                cursor_hub: CursorSyncHub::new(),
                 video_tx: None,
                 audio_tx: None,
                 control_thread: None,
@@ -1106,6 +1525,23 @@ impl StreamingSessionManager {
     pub fn set_cleanup_hook(&self, hook: Arc<dyn Fn(SessionCleanupReason) + Send + Sync>) {
         let mut guard = self.inner.lock().expect("stream mutex poisoned");
         guard.on_session_cleanup = Some(hook);
+    }
+
+    /// Returns the shared live cursor synchronization hub updated by DXGI capture.
+    pub fn cursor_hub(&self) -> CursorSyncHub {
+        self.inner
+            .lock()
+            .expect("stream mutex poisoned")
+            .cursor_hub
+            .clone()
+    }
+
+    /// Returns the GDI output device name (e.g. `\\.\DISPLAY1`) currently being captured.
+    pub fn active_output_name(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.active_output_name.lock().ok().and_then(|o| o.clone()))
     }
 
     /// Returns the active session's `(width, height, fps)` if a session is currently active.
@@ -1166,6 +1602,15 @@ impl StreamingSessionManager {
             .clone()
     }
 
+    /// Returns live host capture/encode telemetry when a streaming session is active.
+    pub fn stream_telemetry_snapshot(&self) -> Option<HostStreamTelemetry> {
+        let guard = self.inner.lock().ok()?;
+        if !guard.running.load(Ordering::Relaxed) && guard.active_config.is_none() {
+            return None;
+        }
+        Some(guard.telemetry.to_host_stream_telemetry())
+    }
+
     fn take_teardown_handles(
         &self,
         clear_config: bool,
@@ -1188,6 +1633,7 @@ impl StreamingSessionManager {
         guard.desktop_switched = Arc::new(AtomicBool::new(false));
         guard.capture_reopen_requested = Arc::new(AtomicBool::new(false));
         guard.capture_target = Arc::new(Mutex::new((false, None)));
+        guard.active_output_name = Arc::new(Mutex::new(None));
         guard.active_monitor_bounds = Arc::new(Mutex::new(None));
         guard.bound_ports = None;
         guard.media_started = false;
@@ -1316,6 +1762,18 @@ impl StreamingSessionManager {
 
     /// Injects an encoded Annex-B video frame into the active UDP video pipeline (useful for live E2E tests).
     pub fn push_video_frame(&self, annex_b: Vec<u8>, is_idr: bool) -> bool {
+        self.push_video_frame_with_meta(annex_b, is_idr, 10, DEFAULT_FEC_PERCENTAGE)
+    }
+
+    /// Injects an encoded Annex-B video frame with explicit `host_processing_latency_100us` and
+    /// `fec_percentage` into the active UDP video pipeline (useful for live E2E & FEC tests).
+    pub fn push_video_frame_with_meta(
+        &self,
+        annex_b: Vec<u8>,
+        is_idr: bool,
+        host_processing_latency_100us: u16,
+        fec_percentage: u8,
+    ) -> bool {
         let tx = self
             .inner
             .lock()
@@ -1323,7 +1781,14 @@ impl StreamingSessionManager {
             .video_tx
             .clone();
         if let Some(tx) = tx {
-            tx.try_send(VideoFrameUnit { annex_b, is_idr }).is_ok()
+            tx.try_send(VideoFrameUnit {
+                annex_b,
+                is_idr,
+                host_processing_latency_100us,
+                rtp_timestamp_90khz: 0,
+                fec_percentage,
+            })
+            .is_ok()
         } else {
             false
         }
@@ -1350,6 +1815,10 @@ impl StreamingSessionManager {
                 let _ = prev.send(true);
             }
             guard.running.store(false, Ordering::SeqCst);
+            guard.bound_ports = None;
+            guard.media_started = false;
+            guard.video_tx = None;
+            guard.audio_tx = None;
             let mut threads = std::mem::take(&mut guard.media_threads);
             if let Some(ctrl) = guard.control_thread.take() {
                 threads.push(ctrl);
@@ -1404,6 +1873,7 @@ impl StreamingSessionManager {
                 cfg.use_virtual_display,
                 cfg.target_output_name.clone(),
             )));
+            guard.active_output_name = Arc::new(Mutex::new(None));
             guard.active_monitor_bounds = Arc::new(Mutex::new(None));
             (
                 guard.session_gen,
@@ -1421,8 +1891,11 @@ impl StreamingSessionManager {
             )
         };
 
-        let video_sock = UdpSocket::bind(("0.0.0.0", cfg.video_port)).await?;
-        tune_udp_send_buffer(&video_sock, 2 * 1024 * 1024);
+        let std_video_sock = std::net::UdpSocket::bind(("0.0.0.0", cfg.video_port))?;
+        tune_std_udp_send_buffer(&std_video_sock, VIDEO_UDP_SNDBUF_BYTES);
+        let std_video_tx_sock = std_video_sock.try_clone()?;
+        std_video_sock.set_nonblocking(true)?;
+        let video_sock = UdpSocket::from_std(std_video_sock)?;
         let audio_sock = UdpSocket::bind(("0.0.0.0", cfg.audio_port)).await?;
         let mut enet_control = EnetServer::bind(cfg.control_port, 4, CTRL_CHANNEL_COUNT)?;
 
@@ -1461,6 +1934,7 @@ impl StreamingSessionManager {
         let ctrl_handle = std::thread::Builder::new()
             .name("prismdesk-enet-control".to_string())
             .spawn(move || {
+                elevate_realtime_thread_priority();
                 let mut injector = Win32InputInjector::new();
                 // Proactively attach control thread to the active input desktop on startup.
                 injector.sync_input_desktop(true);
@@ -1621,10 +2095,21 @@ impl StreamingSessionManager {
                                         .start_b_received
                                         .store(true, Ordering::Release);
                                 }
-                                CTL_PTYPE_PERIODIC_PING | CTL_PTYPE_LOSS_STATS => {
+                                CTL_PTYPE_PERIODIC_PING => {
                                     ctrl_telemetry
                                         .periodic_ping_count
                                         .fetch_add(1, Ordering::Relaxed);
+                                }
+                                CTL_PTYPE_LOSS_STATS => {
+                                    ctrl_telemetry
+                                        .periodic_ping_count
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    if control_packet_indicates_loss(msg.packet_type, &msg.payload)
+                                    {
+                                        ctrl_telemetry
+                                            .loss_events_pending
+                                            .fetch_add(1, Ordering::Relaxed);
+                                    }
                                 }
                                 CTL_PTYPE_INVALIDATE_REF_FRAMES => {
                                     ctrl_idr_requested.store(true, Ordering::Release);
@@ -1712,7 +2197,15 @@ impl StreamingSessionManager {
                                         }
                                     }
                                 }
-                                CTL_PTYPE_FRAME_FEC_STATUS | CTL_PTYPE_LTR_FRAME_ACK => {}
+                                CTL_PTYPE_FRAME_FEC_STATUS => {
+                                    if control_packet_indicates_loss(msg.packet_type, &msg.payload)
+                                    {
+                                        ctrl_telemetry
+                                            .loss_events_pending
+                                            .fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                                CTL_PTYPE_LTR_FRAME_ACK => {}
                                 other => {
                                     ctrl_logs.debug(
                                         "control",
@@ -1726,19 +2219,16 @@ impl StreamingSessionManager {
             })
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
 
-        // 2. Spawn async UDP video sender + strict ping peer discovery task
+        // 2a. Async UDP video ping peer discovery task (never blocks Tokio workers with spin pacing)
+        let shared_video_peer: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(video_target));
         let mut vid_stop = stop_rx.clone();
         let vid_state_arc = self.inner.clone();
         let vid_telemetry = telemetry.clone();
         let vid_peer_idr = idr_requested_flag;
         let vid_peer_logs = self.logs.clone();
-        let vid_task = tokio::spawn(async move {
-            let _high_res_timer = HighResTimerGuard::acquire();
-            let mut peer = video_target;
+        let vid_peer_slot_rx = shared_video_peer.clone();
+        let vid_ping_task = tokio::spawn(async move {
             let mut ping_buf = [0u8; 64];
-            let mut seq: u16 = 1;
-            let mut spi: u32 = 0;
-            let mut frame_idx: u32 = 0;
             let mut last_bad_ping_log: Option<Instant> = None;
 
             loop {
@@ -1753,8 +2243,14 @@ impl StreamingSessionManager {
                             .and_then(|g| g.active_config.as_ref().map(|c| c.video_ping_payload))
                             .unwrap_or([0u8; 16]);
                         if is_valid_udp_ping(&ping_buf[..n], &expected_ping) {
-                            let is_new_peer = peer != Some(from);
-                            peer = Some(from);
+                            let is_new_peer = vid_peer_slot_rx
+                                .lock()
+                                .map(|mut slot| {
+                                    let changed = *slot != Some(from);
+                                    *slot = Some(from);
+                                    changed
+                                })
+                                .unwrap_or(false);
                             vid_telemetry.video_peer_discovered.store(true, Ordering::Release);
                             if is_new_peer {
                                 vid_peer_idr.store(true, Ordering::Release);
@@ -1771,51 +2267,86 @@ impl StreamingSessionManager {
                             last_bad_ping_log = Some(Instant::now());
                         }
                     }
-                    Some(frame) = vid_rx.recv() => {
-                        let Some(dst) = peer else { continue; };
-                        let (fps, packet_size) = vid_state_arc
-                            .lock()
-                            .ok()
-                            .and_then(|g| g.active_config.as_ref().map(|c| (c.fps.max(1), c.packet_size)))
-                            .unwrap_or((60, DEFAULT_VIDEO_PACKET_SIZE));
-                        frame_idx = frame_idx.wrapping_add(1);
-                        if frame_idx == 0 {
-                            frame_idx = 1;
-                        }
-                        let ts = frame_idx.wrapping_mul(90_000 / fps);
-                        let pkts = packetize_video_frame(
-                            frame_idx,
-                            frame.is_idr,
-                            &mut seq,
-                            &mut spi,
-                            ts,
-                            packet_size,
-                            &frame.annex_b,
-                        );
-                        let pacing = compute_video_burst_pacing(pkts.len());
-                        let send_start = Instant::now();
-                        for (idx, p) in pkts.iter().enumerate() {
-                            let _ = video_sock.send_to(p, dst).await;
-                            // Lightweight microsecond spin-pacing ONLY on oversized bursts (>64 pkts),
-                            // strictly capped at 1.5ms/frame so Windows 15.6ms timer ticks never stall video.
-                            if let Some(pace) = pacing {
-                                if (idx + 1) % pace.batch_packets == 0 && idx + 1 < pkts.len() {
-                                    let batch_num = ((idx + 1) / pace.batch_packets) as u64;
-                                    let target_us = batch_num
-                                        .saturating_mul(pace.batch_interval_us)
-                                        .min(pace.max_frame_budget_us);
-                                    let target = Duration::from_micros(target_us);
-                                    while send_start.elapsed() < target {
-                                        std::hint::spin_loop();
+                }
+            }
+        });
+
+        // 2b. Dedicated real-time OS thread for packetization, RS FEC, and smooth microsecond UDP pacing
+        let vid_tx_state_arc = self.inner.clone();
+        let vid_tx_telemetry = telemetry.clone();
+        let vid_tx_peer_slot = shared_video_peer;
+        let vid_tx_handle = std::thread::Builder::new()
+            .name("prismdesk-udp-video-tx".to_string())
+            .spawn(move || {
+                let _high_res_timer = HighResTimerGuard::acquire();
+                elevate_realtime_thread_priority();
+                let pace_timer = HighResWaitableTimer::new();
+                let tx_start = Instant::now();
+                let mut seq: u16 = 1;
+                let mut spi: u32 = 0;
+                let mut frame_idx: u32 = 0;
+
+                while let Some(frame) = vid_rx.blocking_recv() {
+                    let dst_opt = vid_tx_peer_slot.lock().ok().and_then(|g| *g);
+                    let Some(dst) = dst_opt else { continue };
+                    let (fps, packet_size) = vid_tx_state_arc
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.active_config.as_ref().map(|c| (c.fps.max(1), c.packet_size)))
+                        .unwrap_or((60, DEFAULT_VIDEO_PACKET_SIZE));
+
+                    frame_idx = frame_idx.wrapping_add(1);
+                    if frame_idx == 0 {
+                        frame_idx = 1;
+                    }
+                    // Prefer real wall-clock 90kHz RTP timestamp stamped at capture/encode; fallback to tx clock.
+                    let ts = if frame.rtp_timestamp_90khz != 0 {
+                        frame.rtp_timestamp_90khz
+                    } else {
+                        ((tx_start.elapsed().as_micros() * 90) / 1000) as u32
+                    };
+                    let pkts = packetize_video_frame_ex(
+                        frame_idx,
+                        frame.is_idr,
+                        &mut seq,
+                        &mut spi,
+                        ts,
+                        packet_size,
+                        &frame.annex_b,
+                        frame.host_processing_latency_100us,
+                        frame.fec_percentage,
+                    );
+                    let pacing = compute_adaptive_frame_pacing(pkts.len(), fps);
+                    let send_start = Instant::now();
+                    for (idx, p) in pkts.iter().enumerate() {
+                        let _ = std_video_tx_sock.send_to(p, dst);
+                        if let Some(pace) = pacing {
+                            if (idx + 1) % pace.batch_packets == 0 && idx + 1 < pkts.len() {
+                                let batch_num = ((idx + 1) / pace.batch_packets) as u64;
+                                let target_us = batch_num
+                                    .saturating_mul(pace.batch_interval_us)
+                                    .min(pace.max_frame_budget_us);
+                                let target = Duration::from_micros(target_us);
+                                let elapsed = send_start.elapsed();
+                                if target > elapsed {
+                                    let rem = target - elapsed;
+                                    if rem >= Duration::from_micros(400) {
+                                        pace_timer.sleep(rem);
+                                    } else {
+                                        while send_start.elapsed() < target {
+                                            std::hint::spin_loop();
+                                        }
                                     }
                                 }
                             }
                         }
-                        vid_telemetry.video_frames_sent.fetch_add(1, Ordering::Relaxed);
                     }
+                    vid_tx_telemetry
+                        .video_frames_sent
+                        .fetch_add(1, Ordering::Relaxed);
                 }
-            }
-        });
+            })
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
 
         // 3. Spawn async UDP audio sender + strict ping peer discovery task
         let mut aud_stop = stop_rx;
@@ -1881,7 +2412,8 @@ impl StreamingSessionManager {
         {
             let mut guard = self.inner.lock().expect("stream mutex poisoned");
             guard.control_thread = Some(ctrl_handle);
-            guard.async_tasks.push(vid_task);
+            guard.media_threads.push(vid_tx_handle);
+            guard.async_tasks.push(vid_ping_task);
             guard.async_tasks.push(aud_task);
         }
 
@@ -1901,7 +2433,9 @@ impl StreamingSessionManager {
             desktop_switched_flag,
             capture_reopen_flag,
             capture_target_arc,
+            active_output_name_arc,
             monitor_bounds_arc,
+            cursor_hub,
             vid_tx,
             aud_tx,
         ) = {
@@ -1919,7 +2453,9 @@ impl StreamingSessionManager {
                 guard.desktop_switched.clone(),
                 guard.capture_reopen_requested.clone(),
                 guard.capture_target.clone(),
+                guard.active_output_name.clone(),
                 guard.active_monitor_bounds.clone(),
+                guard.cursor_hub.clone(),
                 guard.video_tx.clone(),
                 guard.audio_tx.clone(),
             )
@@ -1938,13 +2474,19 @@ impl StreamingSessionManager {
             let vid_desktop_switched = desktop_switched_flag;
             let vid_capture_reopen = capture_reopen_flag;
             let vid_capture_target = capture_target_arc;
+            let vid_active_output_name = active_output_name_arc;
             let vid_monitor_bounds = monitor_bounds_arc;
+            let vid_cursor_hub = cursor_hub;
             let vid_thread_logs = self.logs.clone();
             let vid_thread_cfg = cfg.clone();
             let vid_telemetry = self.telemetry();
             let spawn_res = std::thread::Builder::new()
                 .name("prismdesk-video-cap-enc".to_string())
                 .spawn(move || {
+                    let _high_res_timer = HighResTimerGuard::acquire();
+                    elevate_realtime_thread_priority();
+                    let wait_timer = HighResWaitableTimer::new();
+
                     let (init_use_virtual, init_target_output) = vid_capture_target
                         .lock()
                         .map(|g| g.clone())
@@ -1960,6 +2502,9 @@ impl StreamingSessionManager {
                                 let info = cap.active_output();
                                 if let Ok(mut b) = vid_monitor_bounds.lock() {
                                     *b = Some(info.monitor_bounds());
+                                }
+                                if let Ok(mut o) = vid_active_output_name.lock() {
+                                    *o = Some(info.output_name.clone());
                                 }
                                 vid_desktop_switched.store(true, Ordering::Release);
                                 vid_thread_logs.info(
@@ -1980,7 +2525,7 @@ impl StreamingSessionManager {
                                 vid_thread_logs.error(
                                     "capture",
                                     format!(
-                                        "DxgiDesktopCapturer::open failed (retrying every 500ms): {e}"
+                                        "DxgiDesktopCapturer::open failed (retrying with fast backoff): {e}"
                                     ),
                                 );
                                 None
@@ -1988,7 +2533,7 @@ impl StreamingSessionManager {
                         };
 
                     // Pixel-exact capture rule: never upscale a smaller host desktop (e.g. 1920x1080)
-                    // up to a larger preset (e.g. 2560x1440) on CPU, which destroys ClearType text and
+                    // up to a larger preset (e.g. 2560x1440), which destroys ClearType text and
                     // wastes WAN bandwidth. Encode at native capture pixels instead so the client gets
                     // a razor-sharp 1:1 source stream.
                     let (encode_w, encode_h) = if let Some(ref cap) = capturer {
@@ -2023,6 +2568,8 @@ impl StreamingSessionManager {
                         fps: vid_thread_cfg.fps,
                         bitrate_kbps: vid_thread_cfg.bitrate_kbps,
                         hdr_10bit: vid_thread_cfg.hdr,
+                        color_range_full: vid_thread_cfg.color_range_full,
+                        max_ref_frames: vid_thread_cfg.max_ref_frames,
                     };
                     let dst_w = (enc_cfg.width as usize).max(2);
                     let dst_h = (enc_cfg.height as usize).max(2);
@@ -2031,59 +2578,117 @@ impl StreamingSessionManager {
                     let mut nv12_scratch = Vec::new();
                     let mut scaler_scratch = Nv12ScalerScratch::new();
                     let mut has_real_frame = false;
+                    #[cfg(windows)]
+                    let mut last_gpu_nv12: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D> = None;
+                    let mut gpu_path_failed = false;
 
-                    let mut encoder: Option<MftHardwareEncoder> =
-                        match MftHardwareEncoder::open(enc_cfg.clone()) {
-                            Ok(enc) => {
-                                vid_thread_logs.info(
-                                    "encoder",
-                                    format!(
-                                        "Activated MFT encoder: '{}' (async={}, {:?} {}x{}@{} {}kbps)",
-                                        enc.friendly_name(),
-                                        enc.is_async(),
-                                        enc_cfg.codec,
-                                        enc_cfg.width,
-                                        enc_cfg.height,
-                                        enc_cfg.fps,
-                                        enc_cfg.bitrate_kbps
-                                    ),
-                                );
-                                Some(enc)
+                    let open_encoder = |cap_opt: &Option<DxgiDesktopCapturer>| -> Result<MftHardwareEncoder, crate::encoder::EncoderError> {
+                        #[cfg(windows)]
+                        {
+                            let d3d_dev = cap_opt.as_ref().map(|c| c.d3d11_device());
+                            MftHardwareEncoder::open_with_d3d11(enc_cfg.clone(), d3d_dev.as_ref())
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            let _ = cap_opt;
+                            MftHardwareEncoder::open(enc_cfg.clone())
+                        }
+                    };
+
+                    let mut encoder: Option<MftHardwareEncoder> = match open_encoder(&capturer) {
+                        Ok(enc) => {
+                            if let Ok(mut name_slot) = vid_telemetry.encoder_name.lock() {
+                                *name_slot = enc.friendly_name().to_string();
                             }
-                            Err(e) => {
-                                vid_thread_logs.error(
+                            vid_telemetry
+                                .is_hardware_encoder
+                                .store(enc.is_hardware(), Ordering::Relaxed);
+                            vid_telemetry
+                                .d3d11_zero_copy
+                                .store(enc.is_d3d11_zero_copy(), Ordering::Relaxed);
+                            vid_telemetry
+                                .color_range_full
+                                .store(enc_cfg.color_range_full, Ordering::Relaxed);
+                            vid_telemetry
+                                .effective_bitrate_kbps
+                                .store(enc_cfg.bitrate_kbps as u64, Ordering::Relaxed);
+                            vid_telemetry
+                                .fec_percentage
+                                .store(DEFAULT_FEC_PERCENTAGE as u64, Ordering::Relaxed);
+
+                            let msg = format!(
+                                "Activated MFT encoder: '{}' (hw={}, d3d11_zero_copy={}, async={}, {:?} {}x{}@{} {}kbps full_range={} refs={})",
+                                enc.friendly_name(),
+                                enc.is_hardware(),
+                                enc.is_d3d11_zero_copy(),
+                                enc.is_async(),
+                                enc_cfg.codec,
+                                enc_cfg.width,
+                                enc_cfg.height,
+                                enc_cfg.fps,
+                                enc_cfg.bitrate_kbps,
+                                enc_cfg.color_range_full,
+                                enc_cfg.max_ref_frames,
+                            );
+                            if enc.is_hardware() {
+                                vid_thread_logs.info("encoder", msg);
+                            } else {
+                                vid_thread_logs.warn(
                                     "encoder",
-                                    format!(
-                                        "MftHardwareEncoder::open failed ({:?} {}x{}@{}): {e}",
-                                        enc_cfg.codec, enc_cfg.width, enc_cfg.height, enc_cfg.fps
-                                    ),
+                                    format!("SOFTWARE FALLBACK ACTIVE — {msg}"),
                                 );
-                                None
                             }
-                        };
+                            Some(enc)
+                        }
+                        Err(e) => {
+                            vid_thread_logs.error(
+                                "encoder",
+                                format!(
+                                    "MftHardwareEncoder::open failed ({:?} {}x{}@{}): {e}",
+                                    enc_cfg.codec, enc_cfg.width, enc_cfg.height, enc_cfg.fps
+                                ),
+                            );
+                            None
+                        }
+                    };
 
                     let stream_start = Instant::now();
-                    let mut last_encoded_at: Option<Instant> = None;
+                    let mut pacer = CapturePacer::new(vid_thread_cfg.fps);
+                    let mut idr_gate = IdrDebounceGate::new(Duration::from_millis(IDR_DEBOUNCE_MS));
+                    let mut abr = AdaptiveBitrateController::new(
+                        vid_thread_cfg.bitrate_kbps,
+                        Instant::now(),
+                    );
+                    let mut cap_retry_backoff_ms: u64 = 20;
                     let mut last_cap_retry = Instant::now();
                     let mut last_enc_retry = Instant::now();
                     let mut last_enc_err_log: Option<Instant> = None;
                     let mut peer_seen_live = false;
-                    let sleep_ms = (1000 / vid_thread_cfg.fps.max(1)).max(4) as u64;
+                    let mut force_idr_immediate = false;
+                    let mut fps_window_start = Instant::now();
+                    let mut fps_window_frames: u64 = 0;
+                    let sleep_ms = (1000 / vid_thread_cfg.fps.max(1)).clamp(4, 16) as u64;
 
                     while vid_thread_stop.load(Ordering::Relaxed) {
                         // Live blackout / display target switch requested (e.g. /privacy?blackout=0|1)
                         if vid_capture_reopen.swap(false, Ordering::AcqRel) {
                             capturer = None;
+                            #[cfg(windows)]
+                            {
+                                last_gpu_nv12 = None;
+                            }
+                            cap_retry_backoff_ms = 20;
                             last_cap_retry = Instant::now() - Duration::from_secs(1);
+                            force_idr_immediate = true;
                             vid_thread_logs.info(
                                 "capture",
                                 "Display privacy target updated; reopening DXGI Desktop Duplication",
                             );
                         }
 
-                        // Retry DXGI capture open every 500ms after desktop switch / mode change / startup failure
+                        // Fast exponential backoff DXGI capture reopen (20ms -> 50ms -> 100ms -> 250ms -> 500ms)
                         if capturer.is_none()
-                            && last_cap_retry.elapsed() >= Duration::from_millis(500)
+                            && last_cap_retry.elapsed() >= Duration::from_millis(cap_retry_backoff_ms)
                         {
                             last_cap_retry = Instant::now();
                             let (use_virtual, target_output) = vid_capture_target
@@ -2098,12 +2703,25 @@ impl StreamingSessionManager {
                                 target_output.as_deref(),
                             ) {
                                 Ok(cap) => {
+                                    cap_retry_backoff_ms = 20;
                                     let info = cap.active_output();
                                     if let Ok(mut b) = vid_monitor_bounds.lock() {
                                         *b = Some(info.monitor_bounds());
                                     }
+                                    if let Ok(mut o) = vid_active_output_name.lock() {
+                                        *o = Some(info.output_name.clone());
+                                    }
+                                    #[cfg(windows)]
+                                    if let Some(ref mut enc) = encoder {
+                                        if enc.is_d3d11_zero_copy()
+                                            && !enc.rebind_d3d11_device(&cap.d3d11_device())
+                                        {
+                                            gpu_path_failed = true;
+                                        }
+                                    }
                                     vid_desktop_switched.store(true, Ordering::Release);
                                     vid_idr_requested.store(true, Ordering::Release);
+                                    force_idr_immediate = true;
                                     vid_thread_logs.info(
                                         "capture",
                                         format!(
@@ -2119,9 +2737,17 @@ impl StreamingSessionManager {
                                     capturer = Some(cap);
                                 }
                                 Err(e) => {
+                                    cap_retry_backoff_ms = match cap_retry_backoff_ms {
+                                        0..=20 => 50,
+                                        21..=50 => 100,
+                                        51..=100 => 250,
+                                        _ => 500,
+                                    };
                                     vid_thread_logs.error(
                                         "capture",
-                                        format!("DxgiDesktopCapturer::open retry failed: {e}"),
+                                        format!(
+                                            "DxgiDesktopCapturer::open retry failed (next in {cap_retry_backoff_ms}ms): {e}"
+                                        ),
                                     );
                                 }
                             }
@@ -2132,14 +2758,26 @@ impl StreamingSessionManager {
                             && last_enc_retry.elapsed() >= Duration::from_secs(2)
                         {
                             last_enc_retry = Instant::now();
-                            match MftHardwareEncoder::open(enc_cfg.clone()) {
+                            match open_encoder(&capturer) {
                                 Ok(enc) => {
+                                    if let Ok(mut name_slot) = vid_telemetry.encoder_name.lock() {
+                                        *name_slot = enc.friendly_name().to_string();
+                                    }
+                                    vid_telemetry
+                                        .is_hardware_encoder
+                                        .store(enc.is_hardware(), Ordering::Relaxed);
+                                    vid_telemetry
+                                        .d3d11_zero_copy
+                                        .store(enc.is_d3d11_zero_copy(), Ordering::Relaxed);
                                     vid_idr_requested.store(true, Ordering::Release);
+                                    force_idr_immediate = true;
                                     vid_thread_logs.info(
                                         "encoder",
                                         format!(
-                                            "Activated MFT encoder on retry: '{}' (async={})",
+                                            "Activated MFT encoder on retry: '{}' (hw={}, zero_copy={}, async={})",
                                             enc.friendly_name(),
+                                            enc.is_hardware(),
+                                            enc.is_d3d11_zero_copy(),
                                             enc.is_async()
                                         ),
                                     );
@@ -2154,65 +2792,229 @@ impl StreamingSessionManager {
                             }
                         }
 
+                        // Apply adaptive bitrate / FEC adjustments based on client LOSS_STATS / FEC_STATUS
+                        let now_loop = Instant::now();
+                        let loss_events =
+                            vid_telemetry.loss_events_pending.swap(0, Ordering::AcqRel);
+                        let new_kbps = if loss_events > 0 {
+                            abr.on_loss(now_loop)
+                        } else {
+                            abr.tick_clean(now_loop)
+                        };
+                        if let Some(kbps) = new_kbps {
+                            vid_telemetry
+                                .effective_bitrate_kbps
+                                .store(kbps as u64, Ordering::Relaxed);
+                            if let Some(ref mut enc) = encoder {
+                                let _ = enc.update_bitrate_kbps(kbps);
+                            }
+                        }
+                        let active_fec_pct = abr.fec_percentage();
+                        vid_telemetry
+                            .fec_percentage
+                            .store(active_fec_pct as u64, Ordering::Relaxed);
+
                         let peer_ready =
                             vid_telemetry.video_peer_discovered.load(Ordering::Acquire);
                         let idr_pending = vid_idr_requested.load(Ordering::Acquire)
                             || vid_telemetry.idr_requested.load(Ordering::Acquire);
-                        let keepalive_due = last_encoded_at
-                            .map(|t| t.elapsed() >= Duration::from_millis(150))
-                            .unwrap_or_else(|| stream_start.elapsed() >= Duration::from_millis(120));
 
+                        // Pace capture/encode to configured target FPS (coalesce excess 120/144/240Hz frames)
+                        if peer_ready && !idr_pending {
+                            if let Some(delay) = pacer.pace_delay(Instant::now()) {
+                                wait_timer.sleep(delay);
+                            }
+                        }
+
+                        let frame_started = Instant::now();
+                        let timeout_ms = pacer.acquire_timeout_ms();
+                        let use_gpu_zero_copy = !gpu_path_failed
+                            && encoder.as_ref().is_some_and(|e| e.is_d3d11_zero_copy());
+
+                        let mut is_new_real_frame = false;
                         let mut should_encode = false;
+                        let mut should_drain_only = false;
+                        let mut was_pure_cursor = false;
+                        let mut drop_capturer = false;
 
                         if let Some(ref mut cap) = capturer {
-                            match cap.acquire_frame_into(16, &mut bgra_scratch) {
-                                Ok((fw, fh, _ts)) => {
-                                    scaler_scratch.convert_into(
-                                        &bgra_scratch,
-                                        fw as usize,
-                                        fh as usize,
-                                        dst_w,
-                                        dst_h,
-                                        &mut nv12_scratch,
-                                    );
-                                    if !has_real_frame {
-                                        has_real_frame = true;
-                                        vid_idr_requested.store(true, Ordering::Release);
+                            let cap_t0 = Instant::now();
+                            #[cfg(windows)]
+                            let gpu_handled = if use_gpu_zero_copy {
+                                match cap.acquire_gpu_nv12_frame(
+                                    timeout_ms,
+                                    enc_cfg.width,
+                                    enc_cfg.height,
+                                    enc_cfg.color_range_full,
+                                    Some(&vid_cursor_hub),
+                                ) {
+                                    Ok(crate::capture::GpuCaptureOutcome::Frame {
+                                        nv12_texture,
+                                        recovered_from_access_lost,
+                                        ..
+                                    }) => {
+                                        vid_telemetry
+                                            .record_capture_us(cap_t0.elapsed().as_micros() as u64);
+                                        if recovered_from_access_lost {
+                                            let info = cap.active_output();
+                                            if let Ok(mut b) = vid_monitor_bounds.lock() {
+                                                *b = Some(info.monitor_bounds());
+                                            }
+                                            if let Ok(mut o) = vid_active_output_name.lock() {
+                                                *o = Some(info.output_name.clone());
+                                            }
+                                            if let Some(ref mut enc) = encoder {
+                                                let _ = enc.rebind_d3d11_device(&cap.d3d11_device());
+                                            }
+                                            vid_desktop_switched.store(true, Ordering::Release);
+                                            vid_idr_requested.store(true, Ordering::Release);
+                                            force_idr_immediate = true;
+                                        }
+                                        last_gpu_nv12 = Some(nv12_texture);
+                                        if !has_real_frame {
+                                            has_real_frame = true;
+                                            vid_idr_requested.store(true, Ordering::Release);
+                                            force_idr_immediate = true;
+                                        }
+                                        is_new_real_frame = true;
+                                        should_encode = true;
+                                        true
                                     }
-                                    should_encode = true;
+                                    Ok(crate::capture::GpuCaptureOutcome::PureCursor) => {
+                                        was_pure_cursor = true;
+                                        true
+                                    }
+                                    Ok(crate::capture::GpuCaptureOutcome::Timeout) => true,
+                                    Err(crate::capture::CaptureError::AccessLost) => {
+                                        vid_thread_logs.warn(
+                                            "capture",
+                                            "DXGI GPU capture access lost; reopening with fast backoff",
+                                        );
+                                        vid_desktop_switched.store(true, Ordering::Release);
+                                        drop_capturer = true;
+                                        last_gpu_nv12 = None;
+                                        last_cap_retry = Instant::now();
+                                        force_idr_immediate = true;
+                                        true
+                                    }
+                                    Err(e) => {
+                                        vid_thread_logs.warn(
+                                            "capture",
+                                            format!(
+                                                "GPU VideoProcessor NV12 path unavailable ({e}); falling back to CPU NV12"
+                                            ),
+                                        );
+                                        gpu_path_failed = true;
+                                        last_gpu_nv12 = None;
+                                        vid_telemetry
+                                            .d3d11_zero_copy
+                                            .store(false, Ordering::Relaxed);
+                                        false
+                                    }
                                 }
-                                Err(CaptureError::Timeout) => {
-                                    // Static desktop / Lock Screen keepalive
-                                    if peer_ready && (idr_pending || keepalive_due) {
+                            } else {
+                                false
+                            };
+                            #[cfg(not(windows))]
+                            let gpu_handled = false;
+
+                            if !gpu_handled {
+                                match cap.acquire_frame_detailed_into(
+                                    timeout_ms,
+                                    &mut bgra_scratch,
+                                    Some(&vid_cursor_hub),
+                                ) {
+                                    Ok(CaptureStatus::Frame {
+                                        width: fw,
+                                        height: fh,
+                                        recovered_from_access_lost,
+                                        ..
+                                    }) => {
+                                        scaler_scratch.convert_into_with_range(
+                                            &bgra_scratch,
+                                            fw as usize,
+                                            fh as usize,
+                                            dst_w,
+                                            dst_h,
+                                            enc_cfg.color_range_full,
+                                            &mut nv12_scratch,
+                                        );
+                                        vid_telemetry
+                                            .record_capture_us(cap_t0.elapsed().as_micros() as u64);
+                                        if recovered_from_access_lost {
+                                            let info = cap.active_output();
+                                            if let Ok(mut b) = vid_monitor_bounds.lock() {
+                                                *b = Some(info.monitor_bounds());
+                                            }
+                                            if let Ok(mut o) = vid_active_output_name.lock() {
+                                                *o = Some(info.output_name.clone());
+                                            }
+                                            vid_desktop_switched.store(true, Ordering::Release);
+                                            vid_idr_requested.store(true, Ordering::Release);
+                                            force_idr_immediate = true;
+                                        }
+                                        if !has_real_frame {
+                                            has_real_frame = true;
+                                            vid_idr_requested.store(true, Ordering::Release);
+                                            force_idr_immediate = true;
+                                        }
+                                        is_new_real_frame = true;
                                         should_encode = true;
                                     }
-                                }
-                                Err(e) => {
-                                    vid_thread_logs.warn(
-                                        "capture",
-                                        format!(
-                                            "DXGI capture error (will reopen in 500ms): {e}"
-                                        ),
-                                    );
-                                    vid_desktop_switched.store(true, Ordering::Release);
-                                    capturer = None;
-                                    last_cap_retry = Instant::now();
-                                    if peer_ready && (idr_pending || keepalive_due) {
-                                        should_encode = true;
+                                    Ok(CaptureStatus::PureCursor) => {
+                                        was_pure_cursor = true;
+                                    }
+                                    Ok(CaptureStatus::Timeout) => {}
+                                    Err(e) => {
+                                        vid_thread_logs.warn(
+                                            "capture",
+                                            format!(
+                                                "DXGI capture error (reopening with fast backoff): {e}"
+                                            ),
+                                        );
+                                        vid_desktop_switched.store(true, Ordering::Release);
+                                        drop_capturer = true;
+                                        last_cap_retry = Instant::now();
+                                        force_idr_immediate = true;
                                     }
                                 }
                             }
                         } else {
                             // Capture unavailable temporarily (e.g. UAC / desktop transition): keep stream alive
-                            if peer_ready && (idr_pending || keepalive_due) {
-                                should_encode = true;
+                            wait_timer.sleep(Duration::from_millis(sleep_ms));
+                        }
+                        if drop_capturer {
+                            capturer = None;
+                        }
+
+                        // Handle static desktop / pure-cursor wakeups without spinning CPU or trapping MFT frames
+                        if peer_ready && !should_encode {
+                            let mft_in_flight =
+                                encoder.as_ref().map(|e| e.in_flight_frames()).unwrap_or(0);
+                            match pacer.on_static_tick(
+                                Instant::now(),
+                                stream_start,
+                                idr_pending,
+                                mft_in_flight,
+                            ) {
+                                StaticStepAction::EncodeKeepalive => {
+                                    should_encode = true;
+                                }
+                                StaticStepAction::DrainMftOnly => {
+                                    should_drain_only = true;
+                                }
+                                StaticStepAction::Idle => {
+                                    if was_pure_cursor {
+                                        // Prevent 1000Hz mouse-move busy spin while desktop pixels are static
+                                        wait_timer.sleep(Duration::from_millis(2));
+                                    }
+                                }
                             }
-                            std::thread::sleep(Duration::from_millis(sleep_ms));
                         }
 
                         // Wait until UDP video peer is discovered before clearing initial idr_requested
                         // so the very first frame transmitted to the client is always a fresh IDR!
-                        if !peer_ready || !should_encode {
+                        if !peer_ready || (!should_encode && !should_drain_only) {
                             continue;
                         }
 
@@ -2220,38 +3022,146 @@ impl StreamingSessionManager {
                             let first_after_peer = !peer_seen_live;
                             peer_seen_live = true;
 
-                            let forced_idr = first_after_peer
+                            let any_idr_req = first_after_peer
+                                || force_idr_immediate
                                 || vid_idr_requested.swap(false, Ordering::AcqRel)
                                 || vid_telemetry.idr_requested.swap(false, Ordering::AcqRel);
-                            if forced_idr {
-                                vid_telemetry.idr_requested.store(false, Ordering::Release);
-                                let _ = enc.request_keyframe();
+                            let immediate_idr = first_after_peer || force_idr_immediate;
+                            force_idr_immediate = false;
+
+                            // Pre-encode backpressure check: if the 2-frame UDP send queue is already full
+                            // and this is not a forced IDR, drop BEFORE encoding so the P-frame reference
+                            // chain is never broken (eliminating post-encode drop -> IDR storm loops!).
+                            if should_encode && !any_idr_req && vid_tx.capacity() == 0 {
+                                vid_telemetry
+                                    .frames_dropped
+                                    .fetch_add(1, Ordering::Relaxed);
+                                continue;
                             }
 
-                            let nv12_ref: &[u8] = if has_real_frame {
-                                nv12_scratch.as_slice()
-                            } else {
-                                &placeholder_nv12
-                            };
-                            let pts_100ns = (stream_start.elapsed().as_nanos() / 100) as i64;
+                            if any_idr_req {
+                                vid_telemetry.idr_requested.store(false, Ordering::Release);
+                                if idr_gate.should_emit_idr(Instant::now(), immediate_idr) {
+                                    let _ = enc.request_keyframe();
+                                }
+                            }
 
-                            match enc.encode_nv12_all(nv12_ref, pts_100ns) {
+                            let pts_100ns = (stream_start.elapsed().as_nanos() / 100) as i64;
+                            let enc_t0 = Instant::now();
+
+                            let enc_result = if should_drain_only {
+                                enc.drain_ready_outputs(Duration::from_millis(4))
+                            } else {
+                                #[cfg(windows)]
+                                let gpu_tex_opt = if !gpu_path_failed && enc.is_d3d11_zero_copy() {
+                                    last_gpu_nv12.as_ref()
+                                } else {
+                                    None
+                                };
+                                #[cfg(windows)]
+                                {
+                                    if let Some(tex) = gpu_tex_opt {
+                                        match enc.encode_d3d11_nv12_all(tex, pts_100ns) {
+                                            Ok(frames) => Ok(frames),
+                                            Err(e) => {
+                                                vid_thread_logs.warn(
+                                                    "encoder",
+                                                    format!(
+                                                        "D3D11 zero-copy encode failed ({e}); switching to CPU NV12 path"
+                                                    ),
+                                                );
+                                                gpu_path_failed = true;
+                                                last_gpu_nv12 = None;
+                                                vid_telemetry
+                                                    .d3d11_zero_copy
+                                                    .store(false, Ordering::Relaxed);
+                                                let nv12_ref: &[u8] = if has_real_frame
+                                                    && nv12_scratch.len() == placeholder_nv12.len()
+                                                {
+                                                    nv12_scratch.as_slice()
+                                                } else {
+                                                    &placeholder_nv12
+                                                };
+                                                enc.encode_nv12_all(nv12_ref, pts_100ns)
+                                            }
+                                        }
+                                    } else {
+                                        let nv12_ref: &[u8] = if has_real_frame
+                                            && nv12_scratch.len() == placeholder_nv12.len()
+                                        {
+                                            nv12_scratch.as_slice()
+                                        } else {
+                                            &placeholder_nv12
+                                        };
+                                        enc.encode_nv12_all(nv12_ref, pts_100ns)
+                                    }
+                                }
+                                #[cfg(not(windows))]
+                                {
+                                    let nv12_ref: &[u8] = if has_real_frame
+                                        && nv12_scratch.len() == placeholder_nv12.len()
+                                    {
+                                        nv12_scratch.as_slice()
+                                    } else {
+                                        &placeholder_nv12
+                                    };
+                                    enc.encode_nv12_all(nv12_ref, pts_100ns)
+                                }
+                            };
+
+                            match enc_result {
                                 Ok(frames) => {
+                                    if !should_drain_only {
+                                        vid_telemetry
+                                            .record_encode_us(enc_t0.elapsed().as_micros() as u64);
+                                        if is_new_real_frame {
+                                            pacer.mark_active_frame_encoded(Instant::now());
+                                        } else {
+                                            pacer.mark_keepalive_encoded(Instant::now());
+                                        }
+                                    }
+                                    let host_proc_100us =
+                                        ((frame_started.elapsed().as_micros() / 100) as u32)
+                                            .min(0xFFFE) as u16;
+                                    let rtp_ts_90khz =
+                                        ((stream_start.elapsed().as_micros() * 90) / 1000) as u32;
+
                                     for nal in frames {
-                                        last_encoded_at = Some(Instant::now());
+                                        vid_telemetry
+                                            .frames_encoded
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        fps_window_frames += 1;
                                         let is_idr =
                                             annex_b_is_idr_for_codec(&nal, vid_thread_cfg.codec);
                                         if vid_tx
                                             .try_send(VideoFrameUnit {
                                                 annex_b: nal,
                                                 is_idr,
+                                                host_processing_latency_100us: host_proc_100us,
+                                                rtp_timestamp_90khz: rtp_ts_90khz,
+                                                fec_percentage: active_fec_pct,
                                             })
                                             .is_err()
                                         {
-                                            // Sending dropped an encoded frame, breaking the P-frame
-                                            // reference chain: force a fresh IDR on the next frame.
+                                            vid_telemetry
+                                                .frames_dropped
+                                                .fetch_add(1, Ordering::Relaxed);
+                                            // Sending dropped an already-encoded frame; request a debounced IDR.
                                             vid_idr_requested.store(true, Ordering::Release);
                                         }
+                                    }
+
+                                    let fps_elapsed = fps_window_start.elapsed();
+                                    if fps_elapsed >= Duration::from_millis(500) {
+                                        let fps_x10 = ((fps_window_frames as f64 * 10.0)
+                                            / fps_elapsed.as_secs_f64())
+                                        .round()
+                                            as u64;
+                                        vid_telemetry
+                                            .capture_fps_x10
+                                            .store(fps_x10, Ordering::Relaxed);
+                                        fps_window_start = Instant::now();
+                                        fps_window_frames = 0;
                                     }
                                 }
                                 Err(e) => {
@@ -2261,14 +3171,14 @@ impl StreamingSessionManager {
                                     if should_log {
                                         vid_thread_logs.error(
                                             "encoder",
-                                            format!("MFT encode_nv12 error: {e}"),
+                                            format!("MFT encode error: {e}"),
                                         );
                                         last_enc_err_log = Some(Instant::now());
                                     }
                                 }
                             }
                         } else {
-                            std::thread::sleep(Duration::from_millis(sleep_ms));
+                            wait_timer.sleep(Duration::from_millis(sleep_ms));
                         }
                     }
                 });
@@ -2850,6 +3760,209 @@ mod tests {
         assert!(
             elapsed < Duration::from_millis(60),
             "10x 500us high-res sleeps should finish well under 60ms, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn packetize_ex_embeds_host_processing_latency_and_recovers_dropped_packets_via_rs_fec() {
+        // Multi-packet IDR (~6.5 KB -> 7 data shards + 2 parity shards at 20% FEC)
+        let mut annex_b = vec![0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01];
+        for i in 0..6_500usize {
+            annex_b.push(((i * 31 + 17) & 0xFF) as u8);
+        }
+
+        let mut seq = 100u16;
+        let mut spi = 50u32;
+        let latency_100us: u16 = 47; // 4.7ms
+        let pkts = packetize_video_frame_ex(
+            7,
+            true,
+            &mut seq,
+            &mut spi,
+            90_000,
+            DEFAULT_VIDEO_PACKET_SIZE,
+            &annex_b,
+            latency_100us,
+            20,
+        );
+
+        // Verify hostProcessingLatency at FRAME_HEADER[1..3] (offset 33..35 of packet 0)
+        assert_eq!(pkts[0][32], 0x01);
+        assert_eq!(u16::from_le_bytes([pkts[0][33], pkts[0][34]]), latency_100us);
+        assert_eq!(pkts[0][35], 2); // IDR
+
+        // Inspect fecInfo on packet 0
+        let fec0 = u32::from_le_bytes([pkts[0][28], pkts[0][29], pkts[0][30], pkts[0][31]]);
+        let ds = ((fec0 & 0xFFC0_0000) >> 22) as usize;
+        let pct = ((fec0 & 0x0000_0FF0) >> 4) as u8;
+        let ps = crate::fec::moonlight_parity_count(ds, pct);
+        assert_eq!(pct, 20);
+        assert_eq!(ds, 7);
+        assert_eq!(ps, 2);
+        assert_eq!(pkts.len(), ds + ps);
+        assert_eq!(seq, 100 + (ds + ps) as u16);
+        assert_eq!(spi, 50 + ds as u32); // parity shards do NOT increment streamPacketIndex
+
+        // Zero-pad all packets to receive_size (16 + 1024 = 1040) exactly like RtpVideoQueue.c,
+        // drop data packets 0 (SOF) and ds-1 (EOF), and recover them via RS erasure decoding!
+        let receive_size = EXTENDED_RTP_HEADER_SIZE + DEFAULT_VIDEO_PACKET_SIZE;
+        let mut padded: Vec<Vec<u8>> = pkts
+            .iter()
+            .map(|p| {
+                let mut v = p.clone();
+                v.resize(receive_size, 0);
+                v
+            })
+            .collect();
+        let orig_sof = padded[0].clone();
+        let orig_eof = padded[ds - 1].clone();
+
+        let mut present = vec![true; ds + ps];
+        present[0] = false;
+        present[ds - 1] = false;
+        padded[0].fill(0);
+        padded[ds - 1].fill(0);
+
+        crate::fec::decode_gamestream_rs_erasures(&mut padded, &present, ds, ps)
+            .expect("RS FEC must recover dropped SOF + EOF data packets");
+
+        // Bytes 16..20 (streamPacketIndex), 24..27 (flags/extraFlags/multiFecFlags), and 32.. (payload)
+        // must match the original dropped packets byte-for-byte!
+        assert_eq!(&padded[0][16..20], &orig_sof[16..20]);
+        assert_eq!(&padded[0][24..27], &orig_sof[24..27]);
+        assert_eq!(&padded[0][32..], &orig_sof[32..]);
+
+        assert_eq!(&padded[ds - 1][16..20], &orig_eof[16..20]);
+        assert_eq!(&padded[ds - 1][24..27], &orig_eof[24..27]);
+        assert_eq!(&padded[ds - 1][32..], &orig_eof[32..]);
+
+        // Verify clamping of hostProcessingLatency > 0xFFFE
+        let mut s2 = 1u16;
+        let mut spi2 = 0u32;
+        let pkts_clamp = packetize_video_frame_ex(
+            1,
+            false,
+            &mut s2,
+            &mut spi2,
+            1500,
+            DEFAULT_VIDEO_PACKET_SIZE,
+            &[0, 0, 0, 1, 0x41, 0x9A],
+            0xFFFF,
+            0,
+        );
+        assert_eq!(
+            u16::from_le_bytes([pkts_clamp[0][33], pkts_clamp[0][34]]),
+            0xFFFE
+        );
+    }
+
+    #[test]
+    fn burst_slow_consumer_anti_backlog_and_idr_debounce_bound_latency() {
+        // Simulate a 120-frame burst (e.g. T3code minimize repaint storm) against a stalled UDP consumer
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<VideoFrameUnit>(VIDEO_FRAME_QUEUE_CAPACITY);
+        let mut dropped_before_encode = 0usize;
+        let mut encoded_queued = 0usize;
+
+        for idx in 0..120u32 {
+            let is_idr = idx == 0;
+            // Pre-encode backpressure policy used by capture/encode thread:
+            if !is_idr && tx.capacity() == 0 {
+                dropped_before_encode += 1;
+                continue;
+            }
+            if tx
+                .try_send(VideoFrameUnit {
+                    annex_b: vec![0xAA; 1024],
+                    is_idr,
+                    host_processing_latency_100us: 15,
+                    rtp_timestamp_90khz: idx * 1500,
+                    fec_percentage: DEFAULT_FEC_PERCENTAGE,
+                })
+                .is_ok()
+            {
+                encoded_queued += 1;
+            }
+        }
+        // Queue depth MUST stay strictly bounded at VIDEO_FRAME_QUEUE_CAPACITY (2 frames), never 120!
+        assert_eq!(encoded_queued, VIDEO_FRAME_QUEUE_CAPACITY);
+        assert_eq!(dropped_before_encode, 120 - VIDEO_FRAME_QUEUE_CAPACITY);
+
+        // Drain 2 frames -> channel immediately accepts fresh frames again
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
+
+        // Verify IdrDebounceGate suppresses rapid client IDR storms while honoring immediate peer/switch IDRs
+        let t0 = Instant::now();
+        let mut gate = IdrDebounceGate::new(Duration::from_millis(IDR_DEBOUNCE_MS));
+        assert!(gate.should_emit_idr(t0, false));
+        assert!(!gate.should_emit_idr(t0 + Duration::from_millis(50), false));
+        assert!(!gate.should_emit_idr(t0 + Duration::from_millis(200), false));
+        assert!(gate.should_emit_idr(t0 + Duration::from_millis(260), false));
+        // Immediate override (new peer / desktop switch) bypasses cooldown
+        assert!(gate.should_emit_idr(t0 + Duration::from_millis(270), true));
+
+        // Verify AdaptiveBitrateController reacts to LOSS_STATS / FEC_STATUS and recovers cleanly
+        let mut abr = AdaptiveBitrateController::new(40_000, t0);
+        assert_eq!(abr.current_kbps(), 40_000);
+        assert_eq!(abr.fec_percentage(), DEFAULT_FEC_PERCENTAGE);
+        assert!(control_packet_indicates_loss(
+            CTL_PTYPE_LOSS_STATS,
+            &5u32.to_le_bytes()
+        ));
+        assert!(!control_packet_indicates_loss(
+            CTL_PTYPE_LOSS_STATS,
+            &0u32.to_le_bytes()
+        ));
+        let stepped = abr.on_loss(t0 + Duration::from_millis(600)).unwrap();
+        assert_eq!(stepped, 32_000);
+        assert_eq!(abr.fec_percentage(), LOSS_ADAPTIVE_FEC_PERCENTAGE);
+        // After 2.5s clean, ramps back up
+        let ramped = abr.tick_clean(t0 + Duration::from_millis(3_000)).unwrap();
+        assert!(ramped > 32_000 && ramped <= 40_000);
+    }
+
+    #[test]
+    fn static_to_active_transition_pacer_flushes_mft_and_paces_high_fps() {
+        let start = Instant::now();
+        let mut pacer = CapturePacer::new(60);
+        assert_eq!(pacer.acquire_timeout_ms(), 16);
+
+        // 144fps pacer uses tight <= 6ms acquire timeout
+        let pacer144 = CapturePacer::new(144);
+        assert!(pacer144.acquire_timeout_ms() <= 7);
+
+        // Active frame encoded at t=100ms
+        let t_active = start + Duration::from_millis(100);
+        pacer.mark_active_frame_encoded(t_active);
+
+        // Excess 240Hz frame arriving 4ms later is paced/coalesced
+        assert!(pacer.pace_delay(t_active + Duration::from_millis(4)).is_some());
+        // Frame arriving at 16ms passes immediately
+        assert!(pacer.pace_delay(t_active + Duration::from_millis(16)).is_none());
+
+        // Transition to static desktop (e.g. T3code minimized) with 1 frame still in MFT:
+        // First 2 ticks drain MFT immediately (instead of trapping frame for 150ms!), then idle until 200ms keepalive
+        assert_eq!(
+            pacer.on_static_tick(t_active + Duration::from_millis(18), start, false, 1),
+            StaticStepAction::DrainMftOnly
+        );
+        assert_eq!(
+            pacer.on_static_tick(t_active + Duration::from_millis(22), start, false, 1),
+            StaticStepAction::DrainMftOnly
+        );
+        assert_eq!(
+            pacer.on_static_tick(t_active + Duration::from_millis(50), start, false, 0),
+            StaticStepAction::Idle
+        );
+        assert_eq!(
+            pacer.on_static_tick(t_active + Duration::from_millis(210), start, false, 0),
+            StaticStepAction::EncodeKeepalive
+        );
+        // Forced IDR wakes static desktop immediately
+        assert_eq!(
+            pacer.on_static_tick(t_active + Duration::from_millis(25), start, true, 0),
+            StaticStepAction::EncodeKeepalive
         );
     }
 }

@@ -26,6 +26,33 @@ pub fn certs_dir_path() -> PathBuf {
     prismdesk_data_dir().join("certs")
 }
 
+fn sanitize_config(cfg: &mut AppConfig) {
+    if cfg.version == 0 {
+        cfg.version = 1;
+    }
+    if cfg.host_listen_port == 0 {
+        cfg.host_listen_port = 47989;
+    }
+    cfg.host_lock_on_disconnect_delay_secs = cfg.host_lock_on_disconnect_delay_secs.min(60);
+    for ov in cfg.device_presets.values_mut() {
+        if let Some(w) = ov.width.as_mut() {
+            *w = (*w).clamp(320, 7680);
+        }
+        if let Some(h) = ov.height.as_mut() {
+            *h = (*h).clamp(240, 4320);
+        }
+        if let Some(fps) = ov.fps.as_mut() {
+            *fps = (*fps).clamp(15, 240);
+        }
+        if let Some(br) = ov.bitrate_kbps.as_mut() {
+            *br = (*br).clamp(500, 150_000);
+        }
+        if let Some(s) = ov.sharpness.as_mut() {
+            *s = (*s).min(100);
+        }
+    }
+}
+
 pub fn load_config_from_path(path: &Path) -> Result<AppConfig, String> {
     if !path.exists() {
         return Ok(AppConfig::default());
@@ -34,13 +61,7 @@ pub fn load_config_from_path(path: &Path) -> Result<AppConfig, String> {
         .map_err(|e| format!("failed to read config {}: {}", path.display(), e))?;
     let mut cfg: AppConfig = serde_json::from_str(&raw)
         .map_err(|e| format!("failed to parse config {}: {}", path.display(), e))?;
-    if cfg.version == 0 {
-        cfg.version = 1;
-    }
-    if cfg.host_listen_port == 0 {
-        cfg.host_listen_port = 47989;
-    }
-    cfg.host_lock_on_disconnect_delay_secs = cfg.host_lock_on_disconnect_delay_secs.min(60);
+    sanitize_config(&mut cfg);
     Ok(cfg)
 }
 
@@ -89,13 +110,7 @@ where
 {
     let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
     mutator(&mut guard);
-    if guard.version == 0 {
-        guard.version = 1;
-    }
-    if guard.host_listen_port == 0 {
-        guard.host_listen_port = 47989;
-    }
-    guard.host_lock_on_disconnect_delay_secs = guard.host_lock_on_disconnect_delay_secs.min(60);
+    sanitize_config(&mut guard);
     let path = config_file_path();
     save_config_to_path(&path, &guard)?;
     Ok(guard.clone())
@@ -204,7 +219,7 @@ pub fn update_app_config(config: AppConfig) -> Result<AppConfig, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{AppRole, DevicePresetOverride, QualityPresetId};
+    use crate::models::{AppRole, ColorRangeMode, DevicePresetOverride, QualityPresetId};
 
     #[test]
     fn roundtrip_unified_config_json() {
@@ -234,6 +249,9 @@ mod tests {
             "100.64.0.20".into(),
             DevicePresetOverride {
                 preset: QualityPresetId::Office1440p60,
+                width: Some(2560),
+                height: Some(1440),
+                fps: Some(60),
                 bitrate_kbps: Some(40000),
                 codec: None,
                 hdr: Some(false),
@@ -243,6 +261,11 @@ mod tests {
                 window_mode: None,
                 absolute_mouse: Some(true),
                 capture_sys_keys: Some(false),
+                color_range: Some(ColorRangeMode::Full),
+                sharpness: Some(25),
+                low_latency_mode: Some(true),
+                match_local_display: Some(false),
+                show_perf_hud: Some(false),
             },
         );
 
@@ -379,5 +402,77 @@ mod tests {
             merged.client_key_path.as_deref(),
             Some(r"C:\certs\client.key")
         );
+    }
+
+    #[test]
+    fn legacy_device_preset_override_deserializes_and_clamps_extended_fields() {
+        let tmp = std::env::temp_dir().join(format!(
+            "prismdesk-preset-compat-test-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let path = tmp.join("prismdesk.json");
+        let json = r#"{
+            "version": 1,
+            "role": "client",
+            "minimize_to_tray_on_close": true,
+            "autostart_minimized": false,
+            "host_ensure_only_display": true,
+            "host_headless_mode": true,
+            "host_privacy_blackout": false,
+            "host_listen_port": 47989,
+            "client_cert_path": null,
+            "client_key_path": null,
+            "paired_hosts": [],
+            "device_presets": {
+                "100.64.0.20": {
+                    "preset": "office_1440p60",
+                    "bitrate_kbps": 40000,
+                    "codec": "hevc",
+                    "hdr": false,
+                    "yuv444": false,
+                    "vsync": false,
+                    "frame_pacing": false,
+                    "window_mode": "borderless",
+                    "absolute_mouse": true,
+                    "capture_sys_keys": false
+                },
+                "100.64.0.30": {
+                    "preset": "native_ultra",
+                    "width": 99999,
+                    "height": 100,
+                    "fps": 999,
+                    "bitrate_kbps": 500000,
+                    "color_range": "full",
+                    "sharpness": 200,
+                    "low_latency_mode": true,
+                    "match_local_display": true,
+                    "show_perf_hud": true
+                }
+            },
+            "recent_hosts": []
+        }"#;
+        fs::write(&path, json).expect("write json");
+
+        let loaded = load_config_from_path(&path).expect("load compat config");
+        let legacy_ov = loaded.device_presets.get("100.64.0.20").expect("legacy override");
+        assert_eq!(legacy_ov.preset, QualityPresetId::Office1440p60);
+        assert_eq!(legacy_ov.width, None);
+        assert_eq!(legacy_ov.color_range, None);
+        assert_eq!(legacy_ov.sharpness, None);
+
+        let new_ov = loaded.device_presets.get("100.64.0.30").expect("new override");
+        assert_eq!(new_ov.preset, QualityPresetId::NativeUltra);
+        assert_eq!(new_ov.width, Some(7680));
+        assert_eq!(new_ov.height, Some(240));
+        assert_eq!(new_ov.fps, Some(240));
+        assert_eq!(new_ov.bitrate_kbps, Some(150_000));
+        assert_eq!(new_ov.color_range, Some(ColorRangeMode::Full));
+        assert_eq!(new_ov.sharpness, Some(100));
+        assert_eq!(new_ov.low_latency_mode, Some(true));
+        assert_eq!(new_ov.match_local_display, Some(true));
+        assert_eq!(new_ov.show_perf_hud, Some(true));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

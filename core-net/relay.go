@@ -17,7 +17,10 @@ var (
 )
 
 const (
-	udpSocketBufferBytes = 4 * 1024 * 1024
+	// Keep UDP socket buffers bounded (512 KB) to avoid multi-second stale video
+	// bufferbloat during temporary network/consumer stalls while still absorbing
+	// 100+ Mbps bursts cleanly.
+	udpSocketBufferBytes = 512 * 1024
 	maxUDPPacketBytes    = 65535
 	udpSessionIdleTTL    = 90 * time.Second
 )

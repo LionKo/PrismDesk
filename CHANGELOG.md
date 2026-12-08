@@ -1,0 +1,108 @@
+# Changelog
+
+本文件记录 **PrismDesk** 的主要版本演进与重要架构变更。版本号遵循语义化版本规范（Semantic Versioning）。
+
+---
+
+## [v0.1.7] — 2026-12-08
+
+### 重大性能与画质升级（对标超低延迟付费级远控体验）
+- **彻底修复最小化 GPU 加速应用（如 Electron/Chromium 类应用 T3code）后出现 5 秒以上高延迟堆积问题**：
+  - **控制端独立拉流解码与零堆积追帧 (`core-client/src/session.rs`, `decoder.rs`, `ffi.rs`)**：将视频解码呈现从 UDP 收包线程彻底解耦为独立高优先级 `CAPABILITY_PULL_RENDERER` 线程（`THREAD_PRIORITY_ABOVE_NORMAL` + EcoQoS 退出），引入 `FrameBacklogPolicy` 零堆积追帧策略（排队中间 P 帧仅解码维护参考链、跳过呈现，超限时自动刷新 MFT 并请求 IDR），杜绝任何场景下的多秒 FIFO 延迟滞留。
+  - **DXGI 零等待呈现与 MFT 硬解加固 (`core-client/src/decoder.rs`)**：启用 `ALLOW_TEARING` + `FRAME_LATENCY_WAITABLE_OBJECT` + `SetMaximumFrameLatency(1)`、`ICodecAPI` `CODECAPI_AVLowLatencyMode`，修复异步 MFT 超时静默丢帧与 `WM_SIZE` 拖拽锁竞争。
+  - **被控端零拷贝 GPU 采集→NV12→硬编管线与防拥塞发送 (`core-host/src/capture.rs`, `encoder.rs`, `stream.rs`, `fec.rs`)**：升级 `IDXGIOutput5::DuplicateOutput1` + D3D11 `ID3D11VideoProcessor` GPU 硬件 BGRA→NV12 色彩转换与缩放 + `IMFDXGIDeviceManager` 零拷贝 MFT 硬编（低延迟 B-frame=0 / 单参考帧 / 长 GOP / 异步队列上限 ≤2），彻底消除同步 CPU 读回与静态桌面光标空转；将 UDP 封包与平滑发包迁出 Tokio 至独立高优先级发送线程，`SO_SNDBUF` 降至 `512 KB`，新增 **Moonlight 兼容 GF(2^8) Reed-Solomon FEC 抗丢包冗余**、250ms IDR 防风暴去抖与基于 `LOSS_STATS` 的自适应码率（ABR）。
+  - **Tauri 与内嵌网络热路径去阻塞 (`src-tauri/src/logger.rs`, `host_ipc.rs`, `src/App.tsx`, `core-net/relay.go`)**：日志写入改为独立后台有界缓冲线程（回调线程零磁盘阻塞）；为宿主服务 `sc.exe` 探针引入 45s TTL 缓存并在串流期间自动节流后台轮询；内嵌 UDP 中继缓冲下调至 `512 KB` 并在断连时自动清理本地隧道。
+- **清晰度、色彩精度与预设全面升级 (`core-client/src/decoder.rs`, `hud.rs`, `src-tauri/src/native_client.rs`, `src/components/AdvancedSettingsDrawer.tsx`)**：
+  - 新增自定义 D3D11 **BT.709 Full (0–255) / Limited (16–235) NV12→BGRA 像素着色器**：1:1 点对点精准采样本机像素、缩放时采用 5-tap Catmull-Rom 双三次插值，并内置 **CAS 文字对比度自适应锐化（0–100%）**；同步升级每显示器 DPI 感知与无锁 `WM_MOUSEMOVE`。
+  - 新增本地主屏物理分辨率/刷新率/DPI 自动探测（`get_local_display_profile`）与 6 档预设：**原画 1:1 匹配本机（默认）**、办公极清 2K 60fps、丝滑高刷 2K 120fps、极速电竞 144fps、4K 超清原画 60fps、省流稳连 1080p；高级面板支持自定义分辨率/帧率（60–144Hz）、最高 **150 Mbps** 码率调节、色彩范围与锐化滑块及 DERP 中转高码率预警。
+  - **全链路实时性能遥测与 HUD (`Ctrl + Alt + Shift + D`)**：被控端真实写入 `FRAME_HEADER` 采集编码耗时（`hostProcessingLatency`）并暴露 `HostStreamTelemetry`；控制端提供可切换实时性能 HUD 与 `DevicesView` / `DiagnosticsView` 端到端遥测面板（RTT / 宿主采集编码 / 队列 / 解码 / 渲染 / 实时码率 / 丢帧）。
+
+### 新增
+- **内嵌 Wintun 整机虚拟网卡模式 (`core-net` + `src-tauri/src/network.rs` + `NetworkAuthModal`)**：支持在未运行官方 Tailscale 服务时通过官方签名 `wintun.dll` 启用内嵌内核态虚拟网卡直通，并自动打包进 NSIS 安装器与 Release 产物。
+- **远控桌面交互增强套件（`core-host` + `core-client`）**：
+  - **实时远端硬件光标形态同步 (`core-host/src/cursor.rs`, `core-client/src/cursor.rs`)**：DXGI `GetFramePointerShape` 捕获单色 AND/XOR、32-bit 彩色与掩码光标及可见性，经 Keep-Alive mTLS `/prismdesk/cursor` 长轮询推送，客户端按哈希缓存原生 Win32 `HCURSOR` 并在 `WM_SETCURSOR` 零延迟切换（表格列宽拉伸 `↔`、文本 `I`、手型及自定义光标原样还原）。
+  - **双向剪贴板同步 (`core-host/src/clipboard.rs`, `core-client/src/clipboard.rs`)**：支持 `CF_UNICODETEXT` 文本与 zlib 压缩 `CF_DIB` 截图图片双向同步（SHA-256 哈希防回环），可在 HUD `···` 菜单随时开关。
+  - **中文输入法（IME）兼容与跨屏 DPI 自适应 (`core-client/src/window.rs`, `input.rs`)**：串流窗口默认调用 `ImmAssociateContext(hwnd, 0)` 禁用本机 IME 弹窗冲突并过滤 `VK_PROCESSKEY (0xE5)`，支持在 HUD 菜单一键切换「本地输入法上屏」（`WM_IME_COMPOSITION` + 32 字节 UTF-8 分段经 `LiSendUtf8TextEvent` 直发）；处理 `WM_DPICHANGED` 自动适配跨缩放屏拖动。
+  - **多显示器实时热切换与 `Ctrl+Alt+Del`（SAS）**：新增 mTLS `/prismdesk/displays` 与 `/power?action=sas`（`sas.dll!SendSAS`），在 HUD `···` 菜单提供 `切换显示器 ▸` 子菜单与 `发送 Ctrl+Alt+Del`。
+  - **双向流式文件传输 (`core-host/src/files.rs`)**：支持文件直接拖放至串流窗口（`WM_DROPFILES`）或经 HUD `发送文件...` 流式上传至远端活动用户桌面 `PrismDesk传输` 目录；支持在远端 `Ctrl+C` 复制文件后经 HUD `接收远端复制的文件` 通过不透明随机 Token 流式下载至本机 `下载\PrismDesk接收`。
+
+### 修复
+- **应用内自动更新定时检查修复 (`src/App.tsx`)**：修复启动期自动更新定时器竞态，新增托盘常驻周期性后台检查与窗口唤醒节流复检。
+- **黑边鼠标悬停坐标偏移修复 (`core-client/src/window.rs`)**：`WM_MOUSEMOVE` 统一复用 `compute_aspect_fit_rect` 等比视口映射，解决窗口存在黑边时悬停定位与点击定位错位的问题。
+- **切窗 / 失焦防卡键与卡拖拽 (`core-client/src/input.rs`, `window.rs`)**：在 `WM_KILLFOCUS`、`WM_CAPTURECHANGED` 与 `WM_CLOSE` 自动向远端补发所有已按下键盘键、修饰键与鼠标键的释放事件。
+- **虚拟显示器刷新率校验修复 (`core-host/src/vda.rs`)**：`ensure_gdi_display_mode` 同步校验 `dmDisplayFrequency == refresh_hz`，避免 120/144Hz 模式切换时误判已匹配而停留在 60Hz。
+
+---
+
+## [v0.1.6] — 2026-12-08
+
+### 新增
+- **内嵌 Tailscale (`tsnet`) 网络引擎 (`core-net` / `prismdesk-net.exe`)**：
+  - 支持免安装系统 Tailscale，直接在 PrismDesk 内完成 OAuth 浏览器登录与设备发现，独立维护状态目录（`%LOCALAPPDATA%\PrismDesk\tsnet-state\`），不安装 Wintun 驱动、不修改操作系统路由表。
+  - 通过 ACL 保护的本地命名管道 `\\.\pipe\PrismDeskNetIPC` 提供状态查询、登录/注销、对端测速、客户端出站隧道、被控端入站中继与进程内同账号 WhoIs 校验（`whois_local_port` / `whois_ip`）。
+  - 使用 `ts_omit_*` 编译标签裁剪体积，并集成至 CI、Release 工作流、NSIS 安装包与个人部署脚本。
+- **多模式网络提供者 (`src-tauri/src/network.rs` + `NetworkAuthModal`)**：
+  - 统一支持 **自动选择 (`Auto`)**、**内置 Tailscale (`EmbeddedTsnet`)**、**系统 Tailscale (`SystemTailscale`)**、**自建 Headscale (`Headscale`，支持自定义 ControlURL / AuthKey)** 与 **局域网直连 (`DirectLan`，免账号手动添加局域网主机)**。
+- **性能与可行性 PoC (`poc/tsnet-relay/`)**：新增非侵入式 `tsnet` 中继与高码率（25 / 50 / 80 Mbps）UDP 压测工具与基准报告。
+
+---
+
+## [v0.1.5] — 2026-12-08
+
+### 新增
+- **版本信息展示与应用内自动更新 (`src-tauri/src/updater.rs` + `UpdateModal`)**：
+  - 侧边栏与设置页展示当前版本、构建模式（`release` / `debug`）与安装模式（`installed` / `portable`）。
+  - 对接 GitHub Releases（`latest.json` + `SHA256SUMS.txt`）实现应用内更新检查、SHA-256 校验、流式下载进度事件（`prismdesk://update-progress`）与一键触发安装器升级；支持 `PRISMDESK_UPDATE_URL` / `PRISMDESK_UPDATE_REPO` / `PRISMDESK_GITHUB_TOKEN` 覆盖。
+- **Release 工作流完善**：自动生成并随 GitHub Release 发布 `latest.json`、`SHA256SUMS.txt` 与单文件 NSIS 安装包。
+
+### 优化
+- **极简串流 HUD (`core-client/src/hud.rs`)**：将顶部悬浮药丸精简为实时延迟指示点 + 延迟数值及 4 个核心操作（`全屏/窗口`、`隐私`、`···` 原生菜单、`断开`），减少画面遮挡。
+
+---
+
+## [v0.1.4] — 2026-12-08
+
+### 新增
+- **Remote Privacy Suite（远程隐私防窥套件）**：
+  - **物理屏黑屏防窥 (`core-host/src/vda.rs`, `privacy.rs`)**：连入时启用独占虚拟屏（`ensure_only_display`），断开/停服务时自动恢复原物理显示器布局，支持严格隐私模式。
+  - **虚拟音频黑洞静音 (`core-host/src/audio_privacy.rs` + `core-host/driver-audio/`)**：远控静音被控端物理扬声器的同时保留远端 48 kHz Opus 完整音频；优先复用已有健康虚拟音频设备（Steam Streaming Speakers / VB-Cable / VoiceMeeter），并配套 WHQL 签名驱动安装/卸载脚本与所有权清单（`audio-ownership.json`）。
+  - **本地物理键鼠拦截 (`core-host/src/input_guard.rs`)**：基于 `WH_KEYBOARD_LL` / `WH_MOUSE_LL` 拦截被控端本地键鼠输入同时放行远端 `SendInput`（带 `PRISMDESK_INPUT_EXTRA_INFO` 标记），保留物理端 **`Ctrl + Alt + Esc`** 紧急逃生快捷键与不可拦截的 `Ctrl + Alt + Del`。
+  - **断连延时自动锁屏**：支持可配置的断连后延时自动锁屏策略（最长 60 秒，可取消），并在服务停止或异常退出时按严格顺序安全清理。
+  - **串流期实时切换**：通过 mTLS `/privacy` 端点与客户端快捷键 `Ctrl + Alt + Shift + P` 或 HUD 按钮实现实时一键开关。
+- **品牌图标重绘**：全新棱镜风格图标（`src-tauri/icons/`）。
+
+---
+
+## [v0.1.3] — 2026-12-08
+
+### 新增
+- **UU / ToDesk 风格界面重构**：引入左侧导航栏（`Sidebar`）与明暗双主题，划分为 **远程设备 (`DevicesView`)**、**本机被控 (`HostView`)**、**网络体检 (`DiagnosticsView`)**、**设置 (`SettingsView`)** 四大视图，并配套 `AdvancedSettingsDrawer` 与独立弹窗体系。
+- **顶部自动隐藏悬浮控制条（Auto-Hide HUD）**：连入时展示约 2.5s 后自动收起为顶部居中细拉条（`56×7` 逻辑像素，贴齐 `y = 0`），悬停展开、移开约 1.2s 收起，支持右键菜单固定（`Pinned`）。
+- **mTLS 远程电源管理 (`core-host/src/power.rs` + `RemotePowerModal`)**：经已配对客户端 mTLS 证书鉴权调用 `/power` 端点，支持远程锁屏（`lock`）、延时关机（`shutdown`）、延时重启（`reboot`）与取消计划（`cancel_shutdown`），默认保底 5 秒延时以便回包与撤销。
+
+---
+
+## [v0.1.2] — 2026-12-08
+
+### 修复与架构升级
+- **Session 0 Supervisor → Session 1 Interactive `SYSTEM` Worker 架构 (`core-host/src/session_broker.rs`)**：
+  - 解决 Windows 服务在 Session 0 中无法使用 DXGI 桌面复制、WASAPI Loopback 与 `SendInput` 的系统限制；由 Session 0 监管进程通过 `KILL_ON_JOB_CLOSE` Job Object 在当前活动控制台会话中拉起 `LocalSystem` 权限的 `--worker` 子进程，原生支持锁屏界面（`Winlogon`）与 UAC 弹窗采集和输入。
+- **异步硬件 MFT 视频编码器**：优化 `core-host/src/encoder.rs` 硬件编码管线，提升 2K 60/120fps 稳定性。
+
+---
+
+## [v0.1.1] — 2026-12-08
+
+### 新增
+- **Tailscale 同账号零 PIN mTLS 自动配对 (`core-host/src/tailscale_whois.rs` + `/prismdesk/autopair`)**：
+  - 校验连接来源确为 Tailscale CGNAT/ULA 地址（`100.64.0.0/10` 或 `fd7a:115c:a1e0::/48`）且 `UserID` 与本机一致，严格拒绝 `Tagged` 节点与 `ShareeNode` 共享节点，验证客户端 TLS 证书后自动完成配对写入；非同账号或关闭开关时自动回落标准 4 位 PIN 审批流程。
+
+---
+
+## [v0.1.0] — 2026-12-08
+
+### 初始发布
+- **PrismDesk 四合一统一原生架构**：
+  - Tauri v2 桌面控制壳（`src-tauri`）+ 原生内嵌串流客户端（`core-client`，静态链接 `moonlight-common-c`，Win32 串流窗口 + D3D11 + Media Foundation D3D11VA 硬解 + 1:1 绝对鼠标）+ 共享静态 `libopus 1.5.2` 音频库（`core-opus`）+ 统一无头宿主服务（`core-host` / `prismdesk-service.exe`，DXGI 采集 + MFT 硬编 + WASAPI Loopback + `\\.\pipe\PrismDeskHostIPC` 本地命名管道控制面 + 集成 SudoVDA 虚拟屏管理）。
+  - Windows 单实例防多开与托盘唤醒（`Local\PrismDeskSingleInstanceMutex` + `\\.\pipe\PrismDeskSingleInstanceWake`）、统一配置（`prismdesk.json`）与统一日志中心（`prismdesk.log`）。
+  - 只读 Clash / Mihomo 路由与 Fake-IP 体检、零管理员权限便携编译脚本（`scripts/dev-env.ps1`）、一键个人部署脚本与单文件 NSIS 安装器（`installer/`）。

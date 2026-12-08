@@ -7,9 +7,9 @@
 use crate::config;
 use crate::logger;
 use crate::models::{
-    ActiveSession, AppRole, LogComponent, LogLevel, PairedHost, PairingSession, PairingStage,
-    QualityPreset, QualityPresetId, RemotePowerResult, ShortcutItem, StreamLaunchOptions,
-    VideoCodec, WindowMode,
+    ActiveSession, AppRole, ColorRangeMode, LocalDisplayProfile, LogComponent, LogLevel,
+    PairedHost, PairingSession, PairingStage, QualityPreset, QualityPresetId, RemotePowerResult,
+    ShortcutItem, StreamLaunchOptions, StreamTelemetrySnapshot, VideoCodec, WindowMode,
 };
 use chrono::Utc;
 use prismdesk_client::certs::{generate_pairing_pin, parse_pem_certificate, ClientIdentity};
@@ -31,6 +31,181 @@ use std::time::Duration;
 
 static LOG_SINK_INIT: Once = Once::new();
 static ACTIVE_PAIRING: OnceLock<Mutex<Option<ActivePairingState>>> = OnceLock::new();
+static ACTIVE_SESSION_META: OnceLock<Mutex<Option<ActiveSessionMeta>>> = OnceLock::new();
+
+#[derive(Debug, Clone)]
+struct ActiveSessionMeta {
+    host_ip: String,
+    host_name: String,
+    preset: QualityPresetId,
+    bitrate_kbps: u32,
+    transport_mode: String,
+    color_range: ColorRangeMode,
+    sharpness: u8,
+}
+
+fn session_meta_store() -> &'static Mutex<Option<ActiveSessionMeta>> {
+    ACTIVE_SESSION_META.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg(windows)]
+mod win_display {
+    use crate::models::LocalDisplayProfile;
+    use std::ffi::c_void;
+
+    const ENUM_CURRENT_SETTINGS: u32 = u32::MAX;
+    const LOGPIXELSX: i32 = 88;
+
+    #[repr(C)]
+    pub(super) struct DevModeW {
+        pub dm_device_name: [u16; 32],
+        pub dm_spec_version: u16,
+        pub dm_driver_version: u16,
+        pub dm_size: u16,
+        pub dm_driver_extra: u16,
+        pub dm_fields: u32,
+        pub dm_position_x: i32,
+        pub dm_position_y: i32,
+        pub dm_display_orientation: u32,
+        pub dm_display_fixed_output: u32,
+        pub dm_color: i16,
+        pub dm_duplex: i16,
+        pub dm_y_resolution: i16,
+        pub dm_tt_option: i16,
+        pub dm_collate: i16,
+        pub dm_form_name: [u16; 32],
+        pub dm_log_pixels: u16,
+        pub dm_bits_per_pel: u32,
+        pub dm_pels_width: u32,
+        pub dm_pels_height: u32,
+        pub dm_display_flags: u32,
+        pub dm_display_frequency: u32,
+        pub dm_icm_method: u32,
+        pub dm_icm_intent: u32,
+        pub dm_media_type: u32,
+        pub dm_dither_type: u32,
+        pub dm_reserved1: u32,
+        pub dm_reserved2: u32,
+        pub dm_panning_width: u32,
+        pub dm_panning_height: u32,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumDisplaySettingsW(
+            lpsz_device_name: *const u16,
+            i_mode_num: u32,
+            lp_dev_mode: *mut DevModeW,
+        ) -> i32;
+        fn GetDC(hwnd: *mut c_void) -> *mut c_void;
+        fn ReleaseDC(hwnd: *mut c_void, hdc: *mut c_void) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn GetDeviceCaps(hdc: *mut c_void, index: i32) -> i32;
+    }
+
+    pub fn probe_primary_display() -> LocalDisplayProfile {
+        let mut dm: DevModeW = unsafe { std::mem::zeroed() };
+        dm.dm_size = std::mem::size_of::<DevModeW>() as u16;
+        let ok = unsafe { EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut dm) };
+
+        let (width, height, refresh_hz, device_name) = if ok != 0 && dm.dm_pels_width >= 640 && dm.dm_pels_height >= 480 {
+            let hz = if dm.dm_display_frequency >= 30 && dm.dm_display_frequency <= 360 {
+                dm.dm_display_frequency
+            } else {
+                60
+            };
+            let name_len = dm
+                .dm_device_name
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(dm.dm_device_name.len());
+            let name = String::from_utf16_lossy(&dm.dm_device_name[..name_len])
+                .trim()
+                .to_string();
+            (
+                dm.dm_pels_width.clamp(640, 7680),
+                dm.dm_pels_height.clamp(480, 4320),
+                hz,
+                if name.is_empty() {
+                    "Primary Display".to_string()
+                } else {
+                    name
+                },
+            )
+        } else {
+            (2560, 1440, 60, "Primary Display".to_string())
+        };
+
+        let dpi_scale_percent = unsafe {
+            let hdc = GetDC(std::ptr::null_mut());
+            if hdc.is_null() {
+                100
+            } else {
+                let dpi = GetDeviceCaps(hdc, LOGPIXELSX);
+                ReleaseDC(std::ptr::null_mut(), hdc);
+                if dpi >= 96 && dpi <= 480 {
+                    ((dpi as u32 * 100) + 48) / 96
+                } else {
+                    100
+                }
+            }
+        };
+
+        LocalDisplayProfile {
+            width,
+            height,
+            refresh_hz,
+            dpi_scale_percent,
+            device_name,
+        }
+    }
+}
+
+pub fn probe_local_display_profile() -> LocalDisplayProfile {
+    #[cfg(windows)]
+    {
+        win_display::probe_primary_display()
+    }
+    #[cfg(not(windows))]
+    {
+        LocalDisplayProfile {
+            width: 2560,
+            height: 1440,
+            refresh_hz: 60,
+            dpi_scale_percent: 100,
+            device_name: "Primary Display".to_string(),
+        }
+    }
+}
+
+pub fn recommended_bitrate_kbps(width: u32, height: u32, fps: u32) -> u32 {
+    let pixels = (width as u64) * (height as u64);
+    let base_60 = if pixels >= 3840 * 2160 {
+        95_000
+    } else if pixels >= 2560 * 1440 {
+        50_000
+    } else {
+        30_000
+    };
+    let scaled = if fps >= 140 {
+        (base_60 as f64 * 1.65) as u32
+    } else if fps >= 110 {
+        (base_60 as f64 * 1.45) as u32
+    } else if fps >= 85 {
+        (base_60 as f64 * 1.25) as u32
+    } else {
+        base_60
+    };
+    (((scaled + 500) / 1000) * 1000).clamp(15_000, 140_000)
+}
+
+#[tauri::command]
+pub fn get_local_display_profile() -> Result<LocalDisplayProfile, String> {
+    Ok(probe_local_display_profile())
+}
 
 struct ActivePairingState {
     session: PairingSession,
@@ -284,7 +459,11 @@ fn map_window_mode(mode: WindowMode) -> StreamWindowMode {
 }
 
 fn infer_preset(info: &NativeSessionInfo) -> QualityPresetId {
-    if info.height <= 1080 {
+    if info.width >= 3840 || info.height >= 2160 {
+        QualityPresetId::Ultra4k60
+    } else if info.fps >= 140 {
+        QualityPresetId::EsportsLowLatency
+    } else if info.height <= 1080 {
         QualityPresetId::Saver1080p
     } else if info.fps >= 100 {
         QualityPresetId::Smooth1440p120
@@ -294,7 +473,14 @@ fn infer_preset(info: &NativeSessionInfo) -> QualityPresetId {
 }
 
 fn to_active_session(info: NativeSessionInfo, preset_override: Option<QualityPresetId>) -> ActiveSession {
-    let preset = preset_override.unwrap_or_else(|| infer_preset(&info));
+    let meta = session_meta_store()
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .filter(|m| m.host_ip.eq_ignore_ascii_case(&info.host_ip));
+    let preset = preset_override
+        .or_else(|| meta.as_ref().map(|m| m.preset))
+        .unwrap_or_else(|| infer_preset(&info));
     ActiveSession {
         session_id: info.session_id,
         host_ip: info.host_ip,
@@ -307,6 +493,16 @@ fn to_active_session(info: NativeSessionInfo, preset_override: Option<QualityPre
         height: info.height,
         fps: info.fps,
         native_embedded: true,
+        bitrate_kbps: meta.as_ref().map(|m| m.bitrate_kbps).unwrap_or(0),
+        transport_mode: meta
+            .as_ref()
+            .map(|m| m.transport_mode.clone())
+            .unwrap_or_else(|| "direct".to_string()),
+        color_range: meta
+            .as_ref()
+            .map(|m| m.color_range)
+            .unwrap_or(ColorRangeMode::Limited),
+        sharpness: meta.as_ref().map(|m| m.sharpness).unwrap_or(0),
     }
 }
 
@@ -316,14 +512,40 @@ pub async fn connect_native_session(options: StreamLaunchOptions) -> Result<Acti
 
     let host_ip = validate_host(&options.host_ip).map_err(|e| format!("目标地址非法: {e}"))?;
     let app_name = validate_app_name(&options.app_name)?;
-    if !(320..=7680).contains(&options.width) || !(240..=4320).contains(&options.height) {
+    let local_display = if options.match_local_display && (options.width == 0 || options.height == 0 || options.fps == 0) {
+        Some(probe_local_display_profile())
+    } else {
+        None
+    };
+    let eff_width = if options.width == 0 {
+        local_display.as_ref().map(|d| d.width).unwrap_or(2560)
+    } else {
+        options.width
+    };
+    let eff_height = if options.height == 0 {
+        local_display.as_ref().map(|d| d.height).unwrap_or(1440)
+    } else {
+        options.height
+    };
+    let eff_fps = if options.fps == 0 {
+        local_display
+            .as_ref()
+            .map(|d| d.refresh_hz.clamp(60, 144))
+            .unwrap_or(60)
+    } else {
+        options.fps
+    };
+    let eff_sharpness = options.sharpness.min(100);
+    let color_range_full = options.color_range == ColorRangeMode::Full;
+
+    if !(320..=7680).contains(&eff_width) || !(240..=4320).contains(&eff_height) {
         return Err(format!(
             "分辨率超出支持范围: {}x{}",
-            options.width, options.height
+            eff_width, eff_height
         ));
     }
-    if !(15..=240).contains(&options.fps) {
-        return Err(format!("帧率超出支持范围: {}fps", options.fps));
+    if !(15..=240).contains(&eff_fps) {
+        return Err(format!("帧率超出支持范围: {}fps", eff_fps));
     }
     if !(500..=150_000).contains(&options.bitrate_kbps) {
         return Err(format!("码率超出支持范围: {}kbps", options.bitrate_kbps));
@@ -370,6 +592,12 @@ pub async fn connect_native_session(options: StreamLaunchOptions) -> Result<Acti
     .await
     .map_err(|e| format!("解析网络隧道任务异常: {e}"))??;
 
+    let transport_mode = if endpoint.via_embedded_tunnel {
+        "embedded_tunnel".to_string()
+    } else {
+        "direct".to_string()
+    };
+
     let mut req = NativeConnectRequest {
         host_ip: endpoint.transport_host.clone(),
         logical_host_ip: Some(host_ip.clone()),
@@ -380,9 +608,9 @@ pub async fn connect_native_session(options: StreamLaunchOptions) -> Result<Acti
         rtsp_port_override: endpoint.rtsp_port_override,
         pinned_server_cert_pem: pinned_cert,
         certs_dir: config::certs_dir_path(),
-        width: options.width,
-        height: options.height,
-        fps: options.fps,
+        width: eff_width,
+        height: eff_height,
+        fps: eff_fps,
         bitrate_kbps: options.bitrate_kbps,
         codec: map_codec_to_client(options.codec),
         hdr: options.hdr,
@@ -391,6 +619,11 @@ pub async fn connect_native_session(options: StreamLaunchOptions) -> Result<Acti
         frame_pacing: options.frame_pacing,
         window_mode: map_window_mode(options.window_mode),
         capture_sys_keys: options.capture_sys_keys,
+        color_range_full,
+        sharpness: eff_sharpness,
+        low_latency_mode: options.low_latency_mode,
+        show_perf_hud: options.show_perf_hud,
+        absolute_mouse: options.absolute_mouse,
     };
 
     logger::log_entry(
@@ -398,13 +631,18 @@ pub async fn connect_native_session(options: StreamLaunchOptions) -> Result<Acti
         LogComponent::Client,
         "prismdesk::native_client",
         format!(
-            "启动内置原生串流窗口 -> {} ({}) [{}x{} @{}fps, {:?}]",
+            "启动内置原生串流窗口 -> {} ({}) [{}x{} @{}fps, {}kbps, {:?}, range={}, sharp={}, low_lat={}, transport={}]",
             host_name,
             host_ip,
-            options.width,
-            options.height,
-            options.fps,
+            eff_width,
+            eff_height,
+            eff_fps,
+            options.bitrate_kbps,
             options.codec,
+            if color_range_full { "full" } else { "limited" },
+            eff_sharpness,
+            options.low_latency_mode,
+            transport_mode,
         ),
     );
 
@@ -452,6 +690,18 @@ pub async fn connect_native_session(options: StreamLaunchOptions) -> Result<Acti
         Err(first_err) => return Err(first_err),
     };
 
+    if let Ok(mut slot) = session_meta_store().lock() {
+        *slot = Some(ActiveSessionMeta {
+            host_ip: host_ip.clone(),
+            host_name: info.host_name.clone(),
+            preset,
+            bitrate_kbps: options.bitrate_kbps,
+            transport_mode,
+            color_range: options.color_range,
+            sharpness: eff_sharpness,
+        });
+    }
+
     let _ = config::record_recent_host(&host_ip);
     Ok(to_active_session(info, Some(preset)))
 }
@@ -461,15 +711,28 @@ pub async fn disconnect_native_session(host_ip: String) -> Result<bool, String> 
     ensure_client_log_sink();
     let target = validate_host(&host_ip).map_err(|e| format!("目标地址非法: {e}"))?;
     let target_for_log = target.clone();
-    let stopped = tokio::task::spawn_blocking(move || session::disconnect_local_session(&target))
-        .await
-        .map_err(|e| format!("断开本地串流会话任务异常: {e}"))?;
+    let target_for_tunnel = target.clone();
+    let stopped = tokio::task::spawn_blocking(move || {
+        let res = session::disconnect_local_session(&target);
+        crate::network::close_embedded_tunnel_if_open(&target_for_tunnel);
+        res
+    })
+    .await
+    .map_err(|e| format!("断开本地串流会话任务异常: {e}"))?;
+    if let Ok(mut slot) = session_meta_store().lock() {
+        if slot
+            .as_ref()
+            .is_some_and(|m| m.host_ip.eq_ignore_ascii_case(&target_for_log))
+        {
+            *slot = None;
+        }
+    }
     logger::log_entry(
         LogLevel::Info,
         LogComponent::Client,
         "prismdesk::native_client",
         format!(
-            "本地安全断开会话 {}（stopped={}，未向远端发送 /cancel）",
+            "本地安全断开会话 {}（stopped={}，已清理本地隧道且未向远端发送 /cancel）",
             target_for_log, stopped
         ),
     );
@@ -483,6 +746,52 @@ pub fn get_active_sessions() -> Result<Vec<ActiveSession>, String> {
         .map(|s| to_active_session(s, None))
         .collect();
     Ok(sessions)
+}
+
+#[tauri::command]
+pub fn get_session_telemetry() -> Result<Option<StreamTelemetrySnapshot>, String> {
+    let Some(snap) = prismdesk_client::get_active_session_telemetry() else {
+        return Ok(None);
+    };
+    let active_info = session::list_active_sessions().into_iter().next();
+    let meta = session_meta_store().lock().ok().and_then(|g| g.clone());
+    let host_ip = active_info
+        .as_ref()
+        .map(|a| a.host_ip.clone())
+        .or_else(|| meta.as_ref().map(|m| m.host_ip.clone()))
+        .unwrap_or_default();
+    let host_name = active_info
+        .as_ref()
+        .map(|a| a.host_name.clone())
+        .or_else(|| meta.as_ref().map(|m| m.host_name.clone()))
+        .unwrap_or_else(|| host_ip.clone());
+    let transport_mode = meta
+        .as_ref()
+        .map(|m| m.transport_mode.clone())
+        .unwrap_or_else(|| "direct".to_string());
+
+    Ok(Some(StreamTelemetrySnapshot {
+        host_ip,
+        host_name,
+        live_fps: snap.live_fps,
+        rtt_ms: snap.rtt_ms,
+        host_processing_ms: snap.host_processing_ms,
+        queue_ms: snap.queue_ms,
+        decode_ms: snap.decode_ms,
+        render_ms: snap.render_ms,
+        pending_frames: snap.pending_frames,
+        received_bitrate_kbps: snap.received_bitrate_kbps,
+        frames_decoded: snap.frames_decoded,
+        frames_rendered: snap.frames_rendered,
+        frames_skipped_present: snap.frames_skipped_present,
+        frames_dropped: snap.frames_dropped,
+        rtp_packets_lost: snap.rtp_packets_lost,
+        codec_label: snap.codec_label,
+        color_range_full: snap.color_range_full,
+        sharpness: snap.sharpness,
+        hardware_accelerated: snap.hardware_accelerated,
+        transport_mode,
+    }))
 }
 
 fn format_remote_power_error(host_ip: &str, err: GameStreamError) -> String {
@@ -840,16 +1149,42 @@ pub fn revoke_paired_host(host_ip: String) -> Result<bool, String> {
 
 #[tauri::command]
 pub fn get_quality_presets() -> Result<Vec<QualityPreset>, String> {
+    let local = probe_local_display_profile();
+    let native_w = local.width.clamp(1280, 3840);
+    let native_h = local.height.clamp(720, 2160);
+    let native_fps = if local.refresh_hz >= 140 {
+        144
+    } else if local.refresh_hz >= 115 {
+        120
+    } else if local.refresh_hz >= 85 {
+        90
+    } else {
+        60
+    };
+    let native_bitrate = recommended_bitrate_kbps(native_w, native_h, native_fps);
+    let esports_w = native_w.min(2560);
+    let esports_h = native_h.min(1440);
+    let esports_bitrate = recommended_bitrate_kbps(esports_w, esports_h, 144).max(85_000);
+
     Ok(vec![
         QualityPreset {
-            id: QualityPresetId::Office1440p60,
-            name: "办公极清 2K 60fps".to_string(),
-            tagline: "原生 2560×1440 · 点对点锐利文字 · 默认推荐".to_string(),
-            description: "2560×1440 @ 60fps · 40 Mbps HEVC 8-bit (SDR) · 默认无边框全屏实现 2K 物理像素 1:1 清晰显示，按 Left Ctrl+Alt+Shift+X 可切窗口化。".to_string(),
-            width: 2560,
-            height: 1440,
-            fps: 60,
-            bitrate_kbps: 40_000,
+            id: QualityPresetId::NativeUltra,
+            name: "原画 1:1 匹配本机".to_string(),
+            tagline: format!(
+                "自动匹配本机 {}×{} @{}Hz · 全范围色彩 + 锐化 · 默认推荐",
+                native_w, native_h, native_fps
+            ),
+            description: format!(
+                "自动同步本机物理分辨率 {}×{} 与 {}fps 刷新率 · {} Mbps HEVC 8-bit 全范围色彩 (BT.709 Full) + 轻度 CAS 文字锐化，点对点零模糊。",
+                native_w,
+                native_h,
+                native_fps,
+                native_bitrate / 1000
+            ),
+            width: native_w,
+            height: native_h,
+            fps: native_fps,
+            bitrate_kbps: native_bitrate,
             codec: VideoCodec::Hevc,
             hdr: false,
             yuv444: false,
@@ -858,23 +1193,28 @@ pub fn get_quality_presets() -> Result<Vec<QualityPreset>, String> {
             window_mode: WindowMode::Borderless,
             absolute_mouse: true,
             capture_sys_keys: false,
+            color_range: ColorRangeMode::Full,
+            sharpness: 20,
+            low_latency_mode: true,
+            match_local_display: true,
+            show_perf_hud: false,
             badges: vec![
-                "默认 2K".to_string(),
-                "HEVC 8-bit SDR".to_string(),
-                "无边框全屏".to_string(),
+                "默认原画".to_string(),
+                format!("{}×{} {}Hz", native_w, native_h, native_fps),
+                "Full 色彩 · 零缓冲".to_string(),
             ],
-            capability_note: "诚实标注：SDR 默认 HEVC 8-bit（BT.709）；被控端自动启用 2K 原生/虚拟屏输出，开启 HDR 时自动协商 HEVC Main10（10-bit）。".to_string(),
+            capability_note: "自动匹配本机显示器点对点分辨率与高刷，启用 BT.709 Full 色彩与低延迟直出；当前宿主支持 HEVC 8-bit / H.264 硬编（YUV 4:4:4 与 AV1 宿主硬编尚未开放）。".to_string(),
             is_default: true,
         },
         QualityPreset {
-            id: QualityPresetId::Smooth1440p120,
-            name: "丝滑高刷 1440p120".to_string(),
-            tagline: "高刷桌面 / 顺滑拖拽与视频回放".to_string(),
-            description: "2560×1440 @ 120fps · 65 Mbps HEVC 8-bit · 配合 Tailscale 直连与零缓冲 Flip-Discard 呈现实现极低延迟。".to_string(),
+            id: QualityPresetId::Office1440p60,
+            name: "办公极清 2K 60fps".to_string(),
+            tagline: "固定 2560×1440 · 代码/文档锐利文字".to_string(),
+            description: "2560×1440 @ 60fps · 45 Mbps HEVC 8-bit (BT.709 Full) · CAS 锐度 25% 强化代码与小字边缘，默认无边框全屏。".to_string(),
             width: 2560,
             height: 1440,
-            fps: 120,
-            bitrate_kbps: 65_000,
+            fps: 60,
+            bitrate_kbps: 45_000,
             codec: VideoCodec::Hevc,
             hdr: false,
             yuv444: false,
@@ -883,23 +1223,123 @@ pub fn get_quality_presets() -> Result<Vec<QualityPreset>, String> {
             window_mode: WindowMode::Borderless,
             absolute_mouse: true,
             capture_sys_keys: false,
+            color_range: ColorRangeMode::Full,
+            sharpness: 25,
+            low_latency_mode: true,
+            match_local_display: false,
+            show_perf_hud: false,
+            badges: vec![
+                "2K 锐利文字".to_string(),
+                "45 Mbps HEVC".to_string(),
+                "BT.709 Full".to_string(),
+            ],
+            capability_note: "适合 2K 办公/编码场景；默认 SDR HEVC 8-bit 4:2:0 + Full 色彩，开启 HDR 时自动协商 HEVC Main10（10-bit）。".to_string(),
+            is_default: false,
+        },
+        QualityPreset {
+            id: QualityPresetId::Smooth1440p120,
+            name: "丝滑高刷 2K 120fps".to_string(),
+            tagline: "120Hz 高刷桌面 / 顺滑滚动与拖拽".to_string(),
+            description: "2560×1440 @ 120fps · 75 Mbps HEVC 8-bit · 配合直连链路、ALLOW_TEARING 零缓冲呈现与低延迟编码实现丝滑操控。".to_string(),
+            width: 2560,
+            height: 1440,
+            fps: 120,
+            bitrate_kbps: 75_000,
+            codec: VideoCodec::Hevc,
+            hdr: false,
+            yuv444: false,
+            vsync: false,
+            frame_pacing: false,
+            window_mode: WindowMode::Borderless,
+            absolute_mouse: true,
+            capture_sys_keys: false,
+            color_range: ColorRangeMode::Full,
+            sharpness: 20,
+            low_latency_mode: true,
+            match_local_display: false,
+            show_perf_hud: false,
             badges: vec![
                 "120Hz 高刷".to_string(),
-                "低延迟直出".to_string(),
-                "无边框全屏".to_string(),
+                "75 Mbps".to_string(),
+                "极速低延迟".to_string(),
             ],
-            capability_note: "需 Tailscale Direct 直连且双方 GPU 支持 HEVC 1440p120 硬件编解码。".to_string(),
+            capability_note: "推荐局域网或 Tailscale Direct 直连且双端支持 HEVC 1440p120 硬件编解码。".to_string(),
+            is_default: false,
+        },
+        QualityPreset {
+            id: QualityPresetId::EsportsLowLatency,
+            name: "极速电竞 144fps".to_string(),
+            tagline: "144Hz 极限低延迟 · 零缓冲直出".to_string(),
+            description: format!(
+                "{}×{} @ 144fps · {} Mbps HEVC 8-bit · 关闭 V-Sync 与帧平滑，最小化端到端操作延迟。",
+                esports_w,
+                esports_h,
+                esports_bitrate / 1000
+            ),
+            width: esports_w,
+            height: esports_h,
+            fps: 144,
+            bitrate_kbps: esports_bitrate,
+            codec: VideoCodec::Hevc,
+            hdr: false,
+            yuv444: false,
+            vsync: false,
+            frame_pacing: false,
+            window_mode: WindowMode::Borderless,
+            absolute_mouse: true,
+            capture_sys_keys: false,
+            color_range: ColorRangeMode::Full,
+            sharpness: 15,
+            low_latency_mode: true,
+            match_local_display: false,
+            show_perf_hud: false,
+            badges: vec![
+                "144Hz 极速".to_string(),
+                format!("{} Mbps", esports_bitrate / 1000),
+                "零队列直出".to_string(),
+            ],
+            capability_note: "需 Direct 直连与 144Hz 显示器；若中转链路丢包严重，请切回「省流 1080p」。".to_string(),
+            is_default: false,
+        },
+        QualityPreset {
+            id: QualityPresetId::Ultra4k60,
+            name: "4K 超清原画 60fps".to_string(),
+            tagline: "3840×2160 · 设计审图 / 4K 大屏原画".to_string(),
+            description: "3840×2160 @ 60fps · 100 Mbps HEVC 8-bit (BT.709 Full) · 高码率保留 4K 画面细节与细腻渐变。".to_string(),
+            width: 3840,
+            height: 2160,
+            fps: 60,
+            bitrate_kbps: 100_000,
+            codec: VideoCodec::Hevc,
+            hdr: false,
+            yuv444: false,
+            vsync: false,
+            frame_pacing: false,
+            window_mode: WindowMode::Borderless,
+            absolute_mouse: true,
+            capture_sys_keys: false,
+            color_range: ColorRangeMode::Full,
+            sharpness: 20,
+            low_latency_mode: true,
+            match_local_display: false,
+            show_perf_hud: false,
+            badges: vec![
+                "4K 原画".to_string(),
+                "100 Mbps".to_string(),
+                "BT.709 Full".to_string(),
+            ],
+            capability_note: "推荐千兆局域网或高速 Direct 直连（上行带宽 ≥ 100 Mbps）；高级设置最高支持 150 Mbps。".to_string(),
             is_default: false,
         },
         QualityPreset {
             id: QualityPresetId::Saver1080p,
-            name: "省流 1080p".to_string(),
+            name: "省流稳连 1080p".to_string(),
             tagline: "弱网 / 移动热点 / DERP 中继保底".to_string(),
-            description: "1920×1080 @ 60fps · 15 Mbps HEVC 8-bit · 在外出热点或中继环境下保持稳定清晰与低卡顿。".to_string(),
+            description: "1920×1080 @ 60fps · 16 Mbps HEVC 8-bit · 在外出热点或 DERP 中继环境下优先保证低延迟与稳定不卡顿。".to_string(),
             width: 1920,
             height: 1080,
             fps: 60,
-            bitrate_kbps: 15_000,
+            bitrate_kbps: 16_000,
             codec: VideoCodec::Hevc,
             hdr: false,
             yuv444: false,
@@ -908,12 +1348,17 @@ pub fn get_quality_presets() -> Result<Vec<QualityPreset>, String> {
             window_mode: WindowMode::Windowed,
             absolute_mouse: true,
             capture_sys_keys: false,
+            color_range: ColorRangeMode::Limited,
+            sharpness: 15,
+            low_latency_mode: true,
+            match_local_display: false,
+            show_perf_hud: false,
             badges: vec![
                 "省流稳连".to_string(),
-                "15 Mbps".to_string(),
-                "热点友好".to_string(),
+                "16 Mbps".to_string(),
+                "中继友好".to_string(),
             ],
-            capability_note: "如外出网络丢包严重，可在此基础上切换为 H.264 兼容编码。".to_string(),
+            capability_note: "DERP 中继或外出热点首选；如仍遇丢包可在高级参数下调码率至 8–10 Mbps 或切换 H.264。".to_string(),
             is_default: false,
         },
     ])
@@ -942,6 +1387,11 @@ pub fn get_shortcut_cheatsheet() -> Result<Vec<ShortcutItem>, String> {
             action: "远程隐私防窥开关（黑屏 / 静音 / 键鼠锁定）".to_string(),
             description: "一键切换远端物理屏防窥黑屏、被控端静音与本地键鼠输入拦截；物理端可随时按 Ctrl+Alt+Esc 或 Ctrl+Alt+Del 紧急解锁。".to_string(),
         },
+        ShortcutItem {
+            keys: "Ctrl + Alt + Shift + D".to_string(),
+            action: "切换实时性能监控 HUD".to_string(),
+            description: "在顶部悬浮条实时显示 RTT / 解码耗时 / 帧率 / 码率 / 队列深度，便于验证低延迟与流畅度。".to_string(),
+        },
     ])
 }
 
@@ -952,25 +1402,65 @@ mod tests {
     #[test]
     fn presets_enforce_honest_defaults_and_1to1_mouse() {
         let presets = get_quality_presets().expect("presets");
-        assert_eq!(presets.len(), 3);
+        assert_eq!(presets.len(), 6);
         let default_preset = presets.iter().find(|p| p.is_default).expect("default preset");
-        assert_eq!(default_preset.id, QualityPresetId::Office1440p60);
-        assert_eq!(default_preset.width, 2560);
-        assert_eq!(default_preset.height, 1440);
-        assert_eq!(default_preset.fps, 60);
+        assert_eq!(default_preset.id, QualityPresetId::NativeUltra);
+        assert!(default_preset.width >= 1280 && default_preset.height >= 720);
+        assert!(default_preset.fps >= 60);
+        assert!(default_preset.match_local_display);
+        assert!(default_preset.low_latency_mode);
+        assert_eq!(default_preset.color_range, ColorRangeMode::Full);
         assert!(!default_preset.hdr);
         assert!(!default_preset.vsync);
         assert!(!default_preset.frame_pacing);
         assert!(default_preset.absolute_mouse);
         assert!(!default_preset.capture_sys_keys);
+
+        let ultra4k = presets
+            .iter()
+            .find(|p| p.id == QualityPresetId::Ultra4k60)
+            .expect("ultra 4k preset");
+        assert_eq!((ultra4k.width, ultra4k.height, ultra4k.fps), (3840, 2160, 60));
+        assert!(ultra4k.bitrate_kbps >= 80_000);
+
+        let esports = presets
+            .iter()
+            .find(|p| p.id == QualityPresetId::EsportsLowLatency)
+            .expect("esports preset");
+        assert_eq!(esports.fps, 144);
+        assert!(esports.low_latency_mode);
     }
 
     #[test]
-    fn shortcuts_cover_all_four_chord_actions_including_privacy() {
+    fn local_display_profile_and_recommended_bitrate_return_sane_geometry() {
+        #[cfg(windows)]
+        assert_eq!(
+            std::mem::size_of::<win_display::DevModeW>(),
+            220,
+            "Win32 DEVMODEW struct size must be exactly 220 bytes"
+        );
+
+        let profile = get_local_display_profile().expect("local display profile");
+        assert!(profile.width >= 640 && profile.width <= 7680);
+        assert!(profile.height >= 480 && profile.height <= 4320);
+        assert!(profile.refresh_hz >= 30 && profile.refresh_hz <= 360);
+        assert!(profile.dpi_scale_percent >= 100 && profile.dpi_scale_percent <= 500);
+        assert!(!profile.device_name.is_empty());
+
+        assert_eq!(recommended_bitrate_kbps(1920, 1080, 60), 30_000);
+        assert_eq!(recommended_bitrate_kbps(2560, 1440, 60), 50_000);
+        assert!(recommended_bitrate_kbps(2560, 1440, 120) >= 70_000);
+        assert!(recommended_bitrate_kbps(3840, 2160, 60) >= 90_000);
+        assert!(recommended_bitrate_kbps(3840, 2160, 144) <= 140_000);
+    }
+
+    #[test]
+    fn shortcuts_cover_all_five_chord_actions_including_privacy_and_hud() {
         let items = get_shortcut_cheatsheet().expect("shortcuts");
-        assert_eq!(items.len(), 4);
+        assert_eq!(items.len(), 5);
         assert!(items.iter().all(|s| s.keys.starts_with("Ctrl + Alt + Shift + ")));
         assert!(items.iter().any(|s| s.keys == "Ctrl + Alt + Shift + P"));
+        assert!(items.iter().any(|s| s.keys == "Ctrl + Alt + Shift + D"));
         assert!(!items.iter().any(|s| s.keys == "Ctrl + Alt + Shift + M"));
         assert!(!items.iter().any(|s| s.keys == "Ctrl + Alt + Shift + S"));
     }

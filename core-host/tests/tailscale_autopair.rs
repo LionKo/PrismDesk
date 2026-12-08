@@ -155,6 +155,8 @@ fn make_test_state(
         vda,
         privacy,
         sessions,
+        clipboard: prismdesk_host::clipboard::HostClipboardManager::new(),
+        downloads: prismdesk_host::files::SharedDownloadRegistry::new(),
         logs,
         pair_wait_timeout_secs: 5,
         auto_pair_same_tailnet: auto_pair_flag,

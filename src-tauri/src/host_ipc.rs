@@ -1,21 +1,23 @@
 use crate::config;
 use crate::logger;
 use crate::models::{
-    AppConfig, AppRole, HostPrivacyPolicyPatch, LogComponent, LogLevel, PairedHost,
-    PendingPairRequest, UnifiedHostStatus, UnifiedLogEntry,
+    AppConfig, AppRole, HostPrivacyPolicyPatch, HostStreamTelemetrySnapshot, LogComponent,
+    LogLevel, PairedHost, PendingPairRequest, UnifiedHostStatus, UnifiedLogEntry,
 };
 use prismdesk_host::audio_privacy::{
     is_virtual_audio_sink_name, AudioPrivacyBackend, WindowsAudioPrivacyBackend,
 };
 use prismdesk_host::cert::{PairedClientRecord, PendingPairRequestInfo};
 use prismdesk_host::ipc::{
-    send_ipc_request_sync, HostStatusSnapshot, IpcRequest, IpcResponseData, DEFAULT_PIPE_NAME,
+    send_ipc_request_sync, HostStatusSnapshot, HostStreamTelemetry, IpcRequest, IpcResponseData,
+    DEFAULT_PIPE_NAME,
 };
 use prismdesk_host::log_ring::{HostLogEntry, HostLogLevel};
 use prismdesk_host::vda::{DisplayTopologyBackend, WindowsDisplayBackend};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -23,7 +25,68 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+const SERVICE_PROBE_TTL: Duration = Duration::from_secs(45);
+
+#[derive(Debug, Clone)]
+struct CachedServiceProbes {
+    service_installed: bool,
+    legacy_conflict: Option<String>,
+}
+
+struct TtlCache<T> {
+    ttl: Duration,
+    slot: Mutex<Option<(Instant, T)>>,
+}
+
+impl<T: Clone> TtlCache<T> {
+    fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            slot: Mutex::new(None),
+        }
+    }
+
+    fn get_or_refresh<F>(&self, now: Instant, probe: F) -> T
+    where
+        F: FnOnce() -> T,
+    {
+        {
+            let guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((fetched_at, ref val)) = *guard {
+                if now.saturating_duration_since(fetched_at) < self.ttl {
+                    return val.clone();
+                }
+            }
+        }
+        let fresh = probe();
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some((now, fresh.clone()));
+        fresh
+    }
+
+    fn invalidate(&self) {
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
+}
+
+static SERVICE_PROBE_CACHE: OnceLock<TtlCache<CachedServiceProbes>> = OnceLock::new();
 static MANAGED_USER_SERVICE: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
+
+fn service_probe_cache() -> &'static TtlCache<CachedServiceProbes> {
+    SERVICE_PROBE_CACHE.get_or_init(|| TtlCache::new(SERVICE_PROBE_TTL))
+}
+
+fn get_cached_service_probes() -> CachedServiceProbes {
+    service_probe_cache().get_or_refresh(Instant::now(), || CachedServiceProbes {
+        service_installed: is_windows_service_installed("PrismDeskService"),
+        legacy_conflict: detect_legacy_service_conflict(),
+    })
+}
+
+fn invalidate_service_probe_cache() {
+    service_probe_cache().invalidate();
+}
 
 fn managed_child_slot() -> &'static Mutex<Option<Child>> {
     MANAGED_USER_SERVICE.get_or_init(|| Mutex::new(None))
@@ -146,6 +209,21 @@ fn find_service_executable() -> Option<PathBuf> {
     None
 }
 
+fn map_host_stream_telemetry(t: HostStreamTelemetry) -> HostStreamTelemetrySnapshot {
+    HostStreamTelemetrySnapshot {
+        capture_fps: t.capture_fps,
+        encode_ms: t.encode_ms,
+        capture_ms: t.capture_ms,
+        bitrate_kbps: t.bitrate_kbps,
+        encoder_name: t.encoder_name,
+        is_hardware: t.is_hardware,
+        color_range_full: t.color_range_full,
+        frames_encoded: t.frames_encoded,
+        frames_dropped: t.frames_dropped,
+        idr_requests: t.idr_requests,
+    }
+}
+
 pub fn map_snapshot_to_unified_status(
     snap: HostStatusSnapshot,
     service_installed: bool,
@@ -199,6 +277,7 @@ pub fn map_snapshot_to_unified_status(
         listen_port: snap.http_port,
         legacy_conflict,
         last_error: None,
+        stream_telemetry: snap.stream_telemetry.map(map_host_stream_telemetry),
     }
 }
 
@@ -264,6 +343,7 @@ fn build_offline_status_with_probes(
         listen_port: cfg.host_listen_port,
         legacy_conflict,
         last_error,
+        stream_telemetry: None,
     }
 }
 
@@ -271,13 +351,14 @@ fn build_offline_status(last_error: Option<String>) -> UnifiedHostStatus {
     let cfg = config::get_config_snapshot();
     let vda_probe = WindowsDisplayBackend.detect_sudovda();
     let (virtual_audio_detected, virtual_audio_name) = probe_virtual_audio_readonly();
+    let probes = get_cached_service_probes();
     build_offline_status_with_probes(
         &cfg,
-        is_windows_service_installed("PrismDeskService"),
+        probes.service_installed,
         vda_probe.sudovda_detected,
         virtual_audio_detected,
         virtual_audio_name,
-        detect_legacy_service_conflict(),
+        probes.legacy_conflict,
         last_error,
     )
 }
@@ -288,11 +369,14 @@ fn query_status_over_pipe() -> Result<UnifiedHostStatus, String> {
         return Err(resp.error.unwrap_or_else(|| "IPC returned error".to_string()));
     }
     match resp.data {
-        Some(IpcResponseData::HostStatus(snap)) => Ok(map_snapshot_to_unified_status(
-            snap,
-            is_windows_service_installed("PrismDeskService"),
-            detect_legacy_service_conflict(),
-        )),
+        Some(IpcResponseData::HostStatus(snap)) => {
+            let probes = get_cached_service_probes();
+            Ok(map_snapshot_to_unified_status(
+                snap,
+                probes.service_installed,
+                probes.legacy_conflict,
+            ))
+        }
         _ => Err("Unexpected IPC payload for GetHostStatus".to_string()),
     }
 }
@@ -312,6 +396,7 @@ pub async fn get_unified_host_status() -> Result<UnifiedHostStatus, String> {
 }
 
 pub fn start_host_service_sync() -> Result<UnifiedHostStatus, String> {
+    invalidate_service_probe_cache();
     let pipe = pipe_name();
     // 1. If PrismDeskService is already reachable over Named Pipe, start streaming listeners directly.
     if let Ok(resp) = send_ipc_request_sync(&pipe, IpcRequest::StartStreamingHost) {
@@ -449,6 +534,7 @@ pub async fn start_host_service() -> Result<UnifiedHostStatus, String> {
 }
 
 pub fn stop_host_service_sync() -> Result<UnifiedHostStatus, String> {
+    invalidate_service_probe_cache();
     let pipe = pipe_name();
     let stop_resp = send_ipc_request_sync(&pipe, IpcRequest::StopStreamingHost);
     logger::log_entry(
@@ -679,10 +765,11 @@ pub async fn update_host_privacy_policy(
                     format!("已更新宿主远程隐私防窥策略（{summary}）"),
                 );
                 if let Some(IpcResponseData::HostStatus(snap)) = resp.data {
+                    let probes = get_cached_service_probes();
                     return Ok(map_snapshot_to_unified_status(
                         snap,
-                        is_windows_service_installed("PrismDeskService"),
-                        detect_legacy_service_conflict(),
+                        probes.service_installed,
+                        probes.legacy_conflict,
                     ));
                 }
                 Ok(build_offline_status(None))
@@ -729,10 +816,11 @@ pub async fn set_host_privacy_mode(enabled: bool) -> Result<UnifiedHostStatus, S
                         "prismdesk::host_ipc",
                         format!("已更新宿主隐私黑屏策略：enabled={enabled}"),
                     );
+                    let probes = get_cached_service_probes();
                     return Ok(map_snapshot_to_unified_status(
                         snap,
-                        is_windows_service_installed("PrismDeskService"),
-                        detect_legacy_service_conflict(),
+                        probes.service_installed,
+                        probes.legacy_conflict,
                     ));
                 }
                 Ok(build_offline_status(None))
@@ -764,10 +852,11 @@ pub async fn set_host_auto_pair_same_tailnet(enabled: bool) -> Result<UnifiedHos
                         "prismdesk::host_ipc",
                         format!("已更新同账号 Tailscale 免 PIN 自动配对策略：enabled={enabled}"),
                     );
+                    let probes = get_cached_service_probes();
                     return Ok(map_snapshot_to_unified_status(
                         snap,
-                        is_windows_service_installed("PrismDeskService"),
-                        detect_legacy_service_conflict(),
+                        probes.service_installed,
+                        probes.legacy_conflict,
                     ));
                 }
                 Ok(build_offline_status(None))
@@ -785,6 +874,49 @@ pub async fn set_host_auto_pair_same_tailnet(enabled: bool) -> Result<UnifiedHos
 /// Internal helper called by `native_client::revoke_paired_host` to also revoke a paired
 /// remote client on the local `PrismDeskService` over Named Pipe IPC (matching `client_id`,
 /// `cert_fingerprint_sha256`, or `last_seen_ip`).
+/// Delegates Wintun OS-level TUN supervision (`prismdesk-net.exe --tun`) to the elevated
+/// `PrismDeskService` Windows service when running in `windows_service` / `windows_service_worker` mode.
+/// Returns `Ok(Some(active))` if `PrismDeskService` handled it, `Ok(None)` if no elevated service is reachable.
+pub fn try_delegate_embedded_tun_to_service_sync(
+    enabled: bool,
+    control_url: Option<String>,
+    seed_state_dir: Option<String>,
+) -> Result<Option<bool>, String> {
+    let status = match send_ipc_request_sync(&pipe_name(), IpcRequest::GetHostStatus) {
+        Ok(resp) if resp.ok => match resp.data {
+            Some(IpcResponseData::HostStatus(snap)) => snap,
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+
+    // Only delegate to PrismDeskService when it is running as a real elevated Windows Service;
+    // user_background mode does not hold LocalSystem rights to create Wintun adapters.
+    let is_elevated_service = status.run_mode == "windows_service"
+        || status.run_mode == "windows_service_worker";
+    if !is_elevated_service {
+        return Ok(None);
+    }
+
+    match send_ipc_request_sync(
+        &pipe_name(),
+        IpcRequest::SetEmbeddedTunMode {
+            enabled,
+            control_url,
+            seed_state_dir,
+        },
+    ) {
+        Ok(resp) if resp.ok => {
+            let active = matches!(resp.data, Some(IpcResponseData::Bool(true)));
+            Ok(Some(active))
+        }
+        Ok(resp) => Err(resp
+            .error
+            .unwrap_or_else(|| "PrismDeskService 切换 Wintun 模式失败".to_string())),
+        Err(err) => Err(format!("通过宿主服务切换 Wintun 模式失败: {err}")),
+    }
+}
+
 pub fn revoke_host_paired_client_silent(identifier: &str) -> bool {
     let trimmed = identifier.trim();
     if trimmed.is_empty() {
@@ -944,10 +1076,27 @@ mod tests {
             },
             paired_clients: Vec::new(),
             pending_pair_requests: Vec::new(),
+            stream_telemetry: Some(HostStreamTelemetry {
+                capture_fps: 119.5,
+                encode_ms: 2.4,
+                capture_ms: 0.8,
+                bitrate_kbps: 65_000,
+                encoder_name: "NVIDIA NVENC HEVC".into(),
+                is_hardware: true,
+                color_range_full: true,
+                frames_encoded: 1200,
+                frames_dropped: 1,
+                idr_requests: 2,
+            }),
         };
 
         let unified = map_snapshot_to_unified_status(snap, true, None);
         assert!(unified.service_running);
+        let telem = unified.stream_telemetry.as_ref().expect("host telemetry mapped");
+        assert!(telem.is_hardware);
+        assert!(telem.color_range_full);
+        assert_eq!(telem.bitrate_kbps, 65_000);
+        assert_eq!(telem.frames_encoded, 1200);
         assert!(unified.privacy_blackout_enabled);
         assert!(unified.strict_privacy_mode);
         assert!(unified.mute_host_audio);
@@ -1056,5 +1205,39 @@ mod tests {
             }
             other => panic!("unexpected IPC request variant: {:?}", other),
         }
+    }
+
+    #[test]
+    fn ttl_probe_cache_avoids_redundant_sc_spawns_within_ttl() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = TtlCache::new(Duration::from_secs(45));
+        let calls = AtomicUsize::new(0);
+        let t0 = Instant::now();
+
+        let v1 = cache.get_or_refresh(t0, || calls.fetch_add(1, Ordering::SeqCst) + 1);
+        let v2 = cache.get_or_refresh(t0 + Duration::from_secs(3), || {
+            calls.fetch_add(1, Ordering::SeqCst) + 1
+        });
+        let v3 = cache.get_or_refresh(t0 + Duration::from_secs(44), || {
+            calls.fetch_add(1, Ordering::SeqCst) + 1
+        });
+        assert_eq!((v1, v2, v3), (1, 1, 1));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // After TTL expires, probe runs again
+        let v4 = cache.get_or_refresh(t0 + Duration::from_secs(46), || {
+            calls.fetch_add(1, Ordering::SeqCst) + 1
+        });
+        assert_eq!(v4, 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Manual invalidation forces immediate refresh
+        cache.invalidate();
+        let v5 = cache.get_or_refresh(t0 + Duration::from_secs(47), || {
+            calls.fetch_add(1, Ordering::SeqCst) + 1
+        });
+        assert_eq!(v5, 3);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 }

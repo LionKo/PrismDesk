@@ -19,6 +19,7 @@ import type {
   DevicePresetOverride,
   DownloadedUpdateInfo,
   HostPrivacyPolicyPatch,
+  LocalDisplayProfile,
   PairedHost,
   PendingPairRequest,
   PreflightReport,
@@ -26,6 +27,7 @@ import type {
   QualityPresetId,
   ShortcutItem,
   StreamLaunchOptions,
+  StreamTelemetrySnapshot,
   TailscalePeer,
   TailscaleStatus,
   UnifiedHostStatus,
@@ -41,7 +43,9 @@ import {
   getActiveSessions,
   getAppConfig,
   getAppVersionInfo,
+  getLocalDisplayProfile,
   getQualityPresets,
+  getSessionTelemetry,
   getShortcutCheatsheet,
   getTailscaleStatus,
   getUnifiedHostStatus,
@@ -120,9 +124,9 @@ function buildOptionsFromPreset(
     host_name: peer.hostname,
     app_name: "Desktop",
     preset: override?.preset ?? preset.id,
-    width: preset.width,
-    height: preset.height,
-    fps: preset.fps,
+    width: override?.width ?? preset.width,
+    height: override?.height ?? preset.height,
+    fps: override?.fps ?? preset.fps,
     bitrate_kbps: override?.bitrate_kbps ?? preset.bitrate_kbps,
     codec: override?.codec ?? preset.codec,
     hdr: override?.hdr ?? preset.hdr,
@@ -132,6 +136,12 @@ function buildOptionsFromPreset(
     window_mode: override?.window_mode ?? preset.window_mode,
     absolute_mouse: override?.absolute_mouse ?? preset.absolute_mouse,
     capture_sys_keys: override?.capture_sys_keys ?? preset.capture_sys_keys,
+    color_range: override?.color_range ?? preset.color_range ?? "full",
+    sharpness: override?.sharpness ?? preset.sharpness ?? 20,
+    low_latency_mode: override?.low_latency_mode ?? preset.low_latency_mode ?? true,
+    match_local_display:
+      override?.match_local_display ?? preset.match_local_display ?? false,
+    show_perf_hud: override?.show_perf_hud ?? preset.show_perf_hud ?? false,
   };
 }
 
@@ -141,6 +151,9 @@ function isCustomizedAgainstPreset(
 ): boolean {
   if (!preset) return false;
   return (
+    options.width !== preset.width ||
+    options.height !== preset.height ||
+    options.fps !== preset.fps ||
     options.bitrate_kbps !== preset.bitrate_kbps ||
     options.codec !== preset.codec ||
     options.hdr !== preset.hdr ||
@@ -149,7 +162,12 @@ function isCustomizedAgainstPreset(
     options.frame_pacing !== preset.frame_pacing ||
     options.window_mode !== preset.window_mode ||
     options.absolute_mouse !== preset.absolute_mouse ||
-    options.capture_sys_keys !== preset.capture_sys_keys
+    options.capture_sys_keys !== preset.capture_sys_keys ||
+    options.color_range !== (preset.color_range ?? "full") ||
+    options.sharpness !== (preset.sharpness ?? 20) ||
+    options.low_latency_mode !== (preset.low_latency_mode ?? true) ||
+    options.match_local_display !== (preset.match_local_display ?? false) ||
+    options.show_perf_hud !== (preset.show_perf_hud ?? false)
   );
 }
 
@@ -160,6 +178,9 @@ function buildOverrideDiff(
   if (!preset) {
     return {
       preset: options.preset,
+      width: options.width,
+      height: options.height,
+      fps: options.fps,
       bitrate_kbps: options.bitrate_kbps,
       codec: options.codec,
       hdr: options.hdr,
@@ -169,10 +190,18 @@ function buildOverrideDiff(
       window_mode: options.window_mode,
       absolute_mouse: options.absolute_mouse,
       capture_sys_keys: options.capture_sys_keys,
+      color_range: options.color_range,
+      sharpness: options.sharpness,
+      low_latency_mode: options.low_latency_mode,
+      match_local_display: options.match_local_display,
+      show_perf_hud: options.show_perf_hud,
     };
   }
   return {
     preset: options.preset,
+    width: options.width !== preset.width ? options.width : null,
+    height: options.height !== preset.height ? options.height : null,
+    fps: options.fps !== preset.fps ? options.fps : null,
     bitrate_kbps:
       options.bitrate_kbps !== preset.bitrate_kbps ? options.bitrate_kbps : null,
     codec: options.codec !== preset.codec ? options.codec : null,
@@ -191,19 +220,37 @@ function buildOverrideDiff(
       options.capture_sys_keys !== preset.capture_sys_keys
         ? options.capture_sys_keys
         : null,
+    color_range:
+      options.color_range !== (preset.color_range ?? "full")
+        ? options.color_range
+        : null,
+    sharpness:
+      options.sharpness !== (preset.sharpness ?? 20) ? options.sharpness : null,
+    low_latency_mode:
+      options.low_latency_mode !== (preset.low_latency_mode ?? true)
+        ? options.low_latency_mode
+        : null,
+    match_local_display:
+      options.match_local_display !== (preset.match_local_display ?? false)
+        ? options.match_local_display
+        : null,
+    show_perf_hud:
+      options.show_perf_hud !== (preset.show_perf_hud ?? false)
+        ? options.show_perf_hud
+        : null,
   };
 }
 
 const FALLBACK_PRESET: QualityPreset = {
-  id: "office_1440p60",
-  name: "办公极清 2K 60fps",
-  tagline: "原生 2560×1440 · 点对点锐利文字 · 默认推荐",
+  id: "native_ultra",
+  name: "原画 1:1 匹配本机",
+  tagline: "自动匹配本机分辨率与高刷 · 全范围色彩 + 锐化 · 默认推荐",
   description:
-    "2560×1440 @ 60fps，内置原生硬解 HEVC 8-bit (BT.709)，默认无边框全屏。",
+    "自动同步本机物理分辨率与刷新率，内置原生硬解 HEVC 8-bit (BT.709 Full) + CAS 文字锐化，默认无边框全屏。",
   width: 2560,
   height: 1440,
   fps: 60,
-  bitrate_kbps: 40000,
+  bitrate_kbps: 50000,
   codec: "hevc",
   hdr: false,
   yuv444: false,
@@ -212,9 +259,14 @@ const FALLBACK_PRESET: QualityPreset = {
   window_mode: "borderless",
   absolute_mouse: true,
   capture_sys_keys: false,
-  badges: ["默认推荐", "HEVC 8-bit SDR", "无边框全屏"],
+  color_range: "full",
+  sharpness: 20,
+  low_latency_mode: true,
+  match_local_display: true,
+  show_perf_hud: false,
+  badges: ["默认原画", "HEVC 8-bit Full", "无边框全屏"],
   capability_note:
-    "SDR 默认使用 HEVC 8-bit；开启 HDR 后启用 HEVC Main10 (10-bit)。",
+    "自动匹配本机显示器点对点分辨率；SDR 默认 HEVC 8-bit 4:2:0，开启 HDR 后启用 HEVC Main10 (10-bit)。",
   is_default: true,
 };
 
@@ -250,6 +302,11 @@ export function App() {
   const [presets, setPresets] = useState<QualityPreset[]>([FALLBACK_PRESET]);
   const [shortcuts, setShortcuts] = useState<ShortcutItem[]>([]);
   const [activeSessions, setActiveSessions] = useState<ActiveSession[]>([]);
+  const [sessionTelemetry, setSessionTelemetry] =
+    useState<StreamTelemetrySnapshot | null>(null);
+  const [localDisplay, setLocalDisplay] = useState<LocalDisplayProfile | null>(
+    null
+  );
   const [hostStatus, setHostStatus] = useState<UnifiedHostStatus | null>(null);
   const [versionInfo, setVersionInfo] = useState<AppVersionInfo | null>(null);
 
@@ -321,6 +378,10 @@ export function App() {
   const refreshSeqRef = useRef(0);
   const fastPollInFlightRef = useRef(false);
   const slowPollInFlightRef = useRef(false);
+  const hasActiveSessionRef = useRef(false);
+  hasActiveSessionRef.current = activeSessions.length > 0;
+  const activeTabRef = useRef<NavTab>(activeTab);
+  activeTabRef.current = activeTab;
 
   const notify = useCallback((message: string, kind: ToastKind = "info") => {
     setToast({ message, kind });
@@ -502,6 +563,9 @@ export function App() {
     getAppVersionInfo()
       .then((info) => setVersionInfo(info))
       .catch(() => {});
+    getLocalDisplayProfile()
+      .then((profile) => setLocalDisplay(profile))
+      .catch(() => {});
 
     let unlistenProgress: (() => void) | null = null;
     let disposed = false;
@@ -533,7 +597,9 @@ export function App() {
     };
   }, [refreshAll]);
 
-  // Visibility-aware live polling (3s fast / 15s slow)
+  // Visibility-aware & stream-aware live polling:
+  // Throttles heavy host/tailscale subprocess polling while a native stream is active,
+  // and pulls lightweight live telemetry only while streaming.
   useEffect(() => {
     let disposed = false;
 
@@ -541,20 +607,40 @@ export function App() {
       if (disposed || document.hidden || fastPollInFlightRef.current) return;
       fastPollInFlightRef.current = true;
       try {
-        const [sessions, host] = await Promise.all([
+        const streaming = hasActiveSessionRef.current;
+        const needHostPoll =
+          !streaming ||
+          activeTabRef.current === "host" ||
+          activeTabRef.current === "diagnostics";
+        const [sessions, host, telemetry] = await Promise.all([
           getActiveSessions().catch(() => null),
-          getUnifiedHostStatus().catch(() => null),
+          needHostPoll ? getUnifiedHostStatus().catch(() => null) : Promise.resolve(null),
+          streaming ? getSessionTelemetry().catch(() => null) : Promise.resolve(null),
         ]);
         if (disposed) return;
-        if (sessions) setActiveSessions(sessions);
+        if (sessions) {
+          setActiveSessions(sessions);
+          if (sessions.length === 0) {
+            setSessionTelemetry(null);
+          }
+        }
         if (host) setHostStatus(host);
+        if (streaming) setSessionTelemetry(telemetry);
       } finally {
         fastPollInFlightRef.current = false;
       }
     };
 
     const pollSlow = async () => {
-      if (disposed || document.hidden || slowPollInFlightRef.current) return;
+      // Pause slow subprocess polling (tailscale status / reg / prefs) during active streaming
+      if (
+        disposed ||
+        document.hidden ||
+        hasActiveSessionRef.current ||
+        slowPollInFlightRef.current
+      ) {
+        return;
+      }
       slowPollInFlightRef.current = true;
       try {
         const [ts, paired, cfg] = await Promise.all([
@@ -1428,6 +1514,7 @@ export function App() {
                 appConfig={appConfig}
                 presets={presets}
                 activeSessions={activeSessions}
+                sessionTelemetry={sessionTelemetry}
                 getOptionsForPeer={getOptionsForPeer}
                 isPeerCustomized={isPeerCustomized}
                 pingingIps={pingingIps}
@@ -1477,6 +1564,8 @@ export function App() {
             {activeTab === "diagnostics" && (
               <DiagnosticsView
                 report={preflightReport}
+                sessionTelemetry={sessionTelemetry}
+                hostStreamTelemetry={hostStatus?.stream_telemetry ?? null}
                 loading={diagLoading}
                 onRefresh={() => refreshDiagnostics()}
                 onNotify={(msg) => notify(msg, "success")}
@@ -1555,6 +1644,7 @@ export function App() {
         presets={presets}
         options={advancedOptions}
         preset={advancedPreset}
+        localDisplay={localDisplay}
         onSelectPreset={(presetId) => {
           if (advancedPeer) {
             handleSelectPreset(advancedPeer, presetId);

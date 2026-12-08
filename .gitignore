@@ -22,6 +22,7 @@ installer/**/*.exe
 installer/**/*.msi
 poc/**/*.exe
 core-net/*.exe
+core-net/*.dll
 core-host/driver-vda/payload/
 core-host/driver-audio/payload/
 

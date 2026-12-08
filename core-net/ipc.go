@@ -136,6 +136,19 @@ func dispatchIpcRequest(ctx context.Context, req IpcRequest, daemon *NetDaemon) 
 		}
 		return IpcResponse{Ok: true, Data: map[string]bool{"enabled": cfg.Enabled}}
 
+	case "set_tun_mode":
+		var p struct {
+			Enabled    bool   `json:"enabled"`
+			ControlURL string `json:"control_url"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return IpcResponse{Ok: false, Error: fmt.Sprintf("invalid set_tun_mode params: %v", err)}
+		}
+		if err := daemon.SwitchTunMode(p.Enabled, p.ControlURL); err != nil {
+			return IpcResponse{Ok: false, Error: err.Error()}
+		}
+		return IpcResponse{Ok: true, Data: daemon.GetStatus(ctx)}
+
 	case "whois_local_port":
 		var p struct {
 			LocalPort int `json:"local_port"`

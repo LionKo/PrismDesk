@@ -107,7 +107,7 @@ pub struct AutoPairResult {
 }
 
 pub const SUPPORTED_REMOTE_POWER_ACTIONS: &[&str] =
-    &["shutdown", "reboot", "lock", "cancel_shutdown"];
+    &["shutdown", "reboot", "lock", "cancel_shutdown", "sas"];
 
 pub const DEFAULT_REMOTE_POWER_DELAY_SECS: u32 = 5;
 pub const MAX_REMOTE_POWER_DELAY_SECS: u32 = 3600;
@@ -1177,8 +1177,9 @@ pub fn validate_remote_power_action(action: &str) -> Result<&'static str, GameSt
         "reboot" => Ok("reboot"),
         "lock" => Ok("lock"),
         "cancel_shutdown" => Ok("cancel_shutdown"),
+        "sas" | "cad" | "ctrl_alt_del" => Ok("sas"),
         other => Err(GameStreamError::Protocol(format!(
-            "unsupported remote power action '{other}' (expected shutdown, reboot, lock, or cancel_shutdown)"
+            "unsupported remote power action '{other}' (expected shutdown, reboot, lock, cancel_shutdown, or sas)"
         ))),
     }
 }
@@ -1468,6 +1469,623 @@ pub fn set_remote_privacy(
     client.set_remote_privacy(update)
 }
 
+/// Remote display output descriptor returned by `/prismdesk/displays`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteDisplayInfo {
+    pub index: usize,
+    pub output_name: String,
+    pub adapter_name: String,
+    pub width: u32,
+    pub height: u32,
+    pub left: i32,
+    pub top: i32,
+    pub is_virtual_display: bool,
+    pub is_primary: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteDisplaysResponse {
+    pub active_output: Option<String>,
+    pub displays: Vec<RemoteDisplayInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteFileUploadResult {
+    pub saved_name: String,
+    pub saved_path: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteCopiedFileEntry {
+    pub id: String,
+    pub name: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct RawHttpResponse {
+    pub status: u16,
+    pub headers: std::collections::HashMap<String, String>,
+    pub body: Vec<u8>,
+}
+
+/// Persistent HTTP/1.1 Keep-Alive mTLS connection to a paired PrismDesk host,
+/// used by low-latency cursor & clipboard long-poll workers so each update takes 1 RTT
+/// with zero repeated TLS handshakes.
+pub struct PersistentMtlsSession {
+    client: GameStreamClient,
+    stream: Option<StreamOwned<ClientConnection, TcpStream>>,
+    carry: Vec<u8>,
+}
+
+impl PersistentMtlsSession {
+    pub fn new(
+        host_ip: &str,
+        https_port: u16,
+        identity: ClientIdentity,
+        pinned_server_cert_pem: Option<&str>,
+    ) -> Result<Self, GameStreamError> {
+        let effective_https_port = if https_port == 0 {
+            DEFAULT_HTTPS_PORT
+        } else {
+            https_port
+        };
+        let effective_http_port = effective_https_port
+            .checked_add(5)
+            .unwrap_or(DEFAULT_HTTP_PORT);
+        let client = GameStreamClient::new(
+            host_ip,
+            effective_http_port,
+            effective_https_port,
+            identity,
+            pinned_server_cert_pem,
+        )?;
+        Ok(Self {
+            client,
+            stream: None,
+            carry: Vec::new(),
+        })
+    }
+
+    fn ensure_connected(
+        &mut self,
+        io_timeout: Duration,
+    ) -> Result<&mut StreamOwned<ClientConnection, TcpStream>, GameStreamError> {
+        if let Some(ref mut s) = self.stream {
+            let _ = s.get_ref().set_read_timeout(Some(io_timeout));
+            let _ = s.get_ref().set_write_timeout(Some(io_timeout));
+            return Ok(s);
+        }
+        let s = self.client.open_mtls_stream(io_timeout)?;
+        self.carry.clear();
+        self.stream = Some(s);
+        Ok(self.stream.as_mut().unwrap())
+    }
+
+    pub fn disconnect(&mut self) {
+        self.stream = None;
+        self.carry.clear();
+    }
+
+    /// Sends a keep-alive HTTP/1.1 request and reads the exact binary response.
+    /// Automatically retries once on stale keep-alive EOF.
+    pub fn request_binary(
+        &mut self,
+        method: &str,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+        body: &[u8],
+        io_timeout: Duration,
+    ) -> Result<RawHttpResponse, GameStreamError> {
+        let had_existing = self.stream.is_some();
+        match self.request_binary_once(method, path, extra_headers, body, io_timeout) {
+            Ok(resp) => Ok(resp),
+            Err(err) if had_existing && matches!(err, GameStreamError::Network(_) | GameStreamError::Tls(_)) => {
+                self.disconnect();
+                self.request_binary_once(method, path, extra_headers, body, io_timeout)
+            }
+            Err(err) => {
+                if matches!(err, GameStreamError::Network(_) | GameStreamError::Tls(_)) {
+                    self.disconnect();
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn request_binary_once(
+        &mut self,
+        method: &str,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+        body: &[u8],
+        io_timeout: Duration,
+    ) -> Result<RawHttpResponse, GameStreamError> {
+        let host_hdr = format_host_port(&self.client.host, self.client.https_port);
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: PrismDesk/0.1\r\nConnection: keep-alive\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+        for (k, v) in extra_headers {
+            req.push_str(k);
+            req.push_str(": ");
+            req.push_str(v);
+            req.push_str("\r\n");
+        }
+        req.push_str("\r\n");
+
+        let _ = self.ensure_connected(io_timeout)?;
+        let stream = self.stream.as_mut().unwrap();
+        stream
+            .write_all(req.as_bytes())
+            .map_err(|e| GameStreamError::Tls(format!("HTTPS write: {e}")))?;
+        if !body.is_empty() {
+            stream
+                .write_all(body)
+                .map_err(|e| GameStreamError::Tls(format!("HTTPS body write: {e}")))?;
+        }
+        stream
+            .flush()
+            .map_err(|e| GameStreamError::Tls(format!("HTTPS flush: {e}")))?;
+
+        let resp = read_keepalive_http_response(stream, &mut self.carry)?;
+        let server_closed = resp
+            .headers
+            .get("connection")
+            .map(|v| v.eq_ignore_ascii_case("close"))
+            .unwrap_or(false);
+        if server_closed {
+            self.disconnect();
+        }
+        Ok(resp)
+    }
+}
+
+fn read_keepalive_http_response<R: Read>(
+    reader: &mut R,
+    carry: &mut Vec<u8>,
+) -> Result<RawHttpResponse, GameStreamError> {
+    const MAX_RESP_BYTES: usize = 24 * 1024 * 1024;
+    let mut buf = [0u8; 8192];
+
+    let header_end = loop {
+        if let Some(pos) = carry.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        match reader.read(&mut buf) {
+            Ok(0) => {
+                return Err(GameStreamError::Network(
+                    "HTTP keep-alive connection closed before headers".to_string(),
+                ));
+            }
+            Ok(n) => {
+                carry.extend_from_slice(&buf[..n]);
+                if carry.len() > 64 * 1024 {
+                    return Err(GameStreamError::Http {
+                        status: 500,
+                        message: "HTTP response headers exceeded 64 KiB".to_string(),
+                    });
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(GameStreamError::Network(format!("HTTP header read: {e}"))),
+        }
+    };
+
+    let head_str = String::from_utf8_lossy(&carry[..header_end]).into_owned();
+    let mut lines = head_str.lines();
+    let status = lines
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+
+    let mut headers = std::collections::HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+    let content_length = headers
+        .get("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    if content_length > MAX_RESP_BYTES {
+        return Err(GameStreamError::Http {
+            status: 413,
+            message: "HTTP binary response exceeded 24 MiB limit".to_string(),
+        });
+    }
+
+    carry.drain(..header_end + 4);
+    while carry.len() < content_length {
+        match reader.read(&mut buf) {
+            Ok(0) => {
+                return Err(GameStreamError::Network(
+                    "HTTP keep-alive EOF before Content-Length completed".to_string(),
+                ));
+            }
+            Ok(n) => carry.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(GameStreamError::Network(format!("HTTP body read: {e}"))),
+        }
+    }
+
+    let body = if content_length > 0 {
+        let rest = carry.split_off(content_length);
+        std::mem::replace(carry, rest)
+    } else {
+        Vec::new()
+    };
+
+    Ok(RawHttpResponse {
+        status,
+        headers,
+        body,
+    })
+}
+
+impl GameStreamClient {
+    pub(crate) fn open_mtls_stream(
+        &self,
+        io_timeout: Duration,
+    ) -> Result<StreamOwned<ClientConnection, TcpStream>, GameStreamError> {
+        let tcp = self.connect_tcp(self.https_port, io_timeout)?;
+
+        let verifier = Arc::new(PinnedServerCertVerifier {
+            expected_der: self.pinned_server_cert_der.clone(),
+            observed_der: Arc::new(Mutex::new(None)),
+        });
+
+        let client_cert = CertificateDer::from(self.identity.cert_der.clone());
+        let client_key =
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.identity.key_der.clone()));
+
+        let provider = Arc::new(ring_crypto_provider());
+        let tls_config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| GameStreamError::Tls(format!("TLS protocol config: {e}")))?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_client_auth_cert(vec![client_cert], client_key)
+            .map_err(|e| GameStreamError::Tls(format!("client mTLS cert setup: {e}")))?;
+
+        let server_name = ServerName::try_from(self.host.clone())
+            .or_else(|_| ServerName::try_from("prismdesk.local"))
+            .map_err(|e| GameStreamError::Tls(format!("server name: {e}")))?;
+
+        let conn = ClientConnection::new(Arc::new(tls_config), server_name)
+            .map_err(|e| GameStreamError::Tls(format!("TLS connection init: {e}")))?;
+        Ok(StreamOwned::new(conn, tcp))
+    }
+}
+
+/// Queries available attached displays on a paired PrismDesk host (`GET /prismdesk/displays`).
+pub fn list_remote_displays(
+    host_ip: &str,
+    https_port: u16,
+    identity: &ClientIdentity,
+    pinned_server_cert_pem: Option<&str>,
+) -> Result<RemoteDisplaysResponse, GameStreamError> {
+    let mut sess = PersistentMtlsSession::new(
+        host_ip,
+        https_port,
+        identity.clone(),
+        pinned_server_cert_pem,
+    )?;
+    let resp = sess.request_binary("GET", "/prismdesk/displays", &[], &[], Duration::from_secs(8))?;
+    if resp.status == 404 {
+        return Err(GameStreamError::Http {
+            status: 404,
+            message: "remote host does not support /prismdesk/displays".to_string(),
+        });
+    }
+    if !(200..300).contains(&resp.status) {
+        return Err(GameStreamError::Http {
+            status: resp.status,
+            message: String::from_utf8_lossy(&resp.body).into_owned(),
+        });
+    }
+    serde_json::from_slice(&resp.body)
+        .map_err(|e| GameStreamError::Protocol(format!("parse /prismdesk/displays JSON: {e}")))
+}
+
+/// Switches the active captured monitor on a paired PrismDesk host (`POST /prismdesk/displays?output=...`).
+pub fn select_remote_display(
+    host_ip: &str,
+    https_port: u16,
+    identity: &ClientIdentity,
+    pinned_server_cert_pem: Option<&str>,
+    output_name: &str,
+) -> Result<RemoteDisplaysResponse, GameStreamError> {
+    let mut sess = PersistentMtlsSession::new(
+        host_ip,
+        https_port,
+        identity.clone(),
+        pinned_server_cert_pem,
+    )?;
+    let path = format!("/prismdesk/displays?output={}", url_encode(output_name));
+    let resp = sess.request_binary("POST", &path, &[], &[], Duration::from_secs(8))?;
+    if !(200..300).contains(&resp.status) {
+        return Err(GameStreamError::Http {
+            status: resp.status,
+            message: String::from_utf8_lossy(&resp.body).into_owned(),
+        });
+    }
+    serde_json::from_slice(&resp.body)
+        .map_err(|e| GameStreamError::Protocol(format!("parse /prismdesk/displays JSON: {e}")))
+}
+
+/// Streams a local file directly over mTLS HTTPS (`POST /prismdesk/files/upload?name=...`)
+/// into the remote host user's `Desktop\PrismDesk传输` folder.
+pub fn upload_file_to_remote(
+    host_ip: &str,
+    https_port: u16,
+    identity: &ClientIdentity,
+    pinned_server_cert_pem: Option<&str>,
+    local_path: &std::path::Path,
+) -> Result<RemoteFileUploadResult, GameStreamError> {
+    let meta = std::fs::metadata(local_path).map_err(|e| {
+        GameStreamError::Protocol(format!("cannot read {}: {e}", local_path.display()))
+    })?;
+    if !meta.is_file() {
+        return Err(GameStreamError::Protocol(format!(
+            "{} is not a regular file",
+            local_path.display()
+        )));
+    }
+    let file_size = meta.len();
+    let filename = local_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| GameStreamError::Protocol("invalid local filename".to_string()))?;
+
+    let effective_https_port = if https_port == 0 {
+        DEFAULT_HTTPS_PORT
+    } else {
+        https_port
+    };
+    let effective_http_port = effective_https_port
+        .checked_add(5)
+        .unwrap_or(DEFAULT_HTTP_PORT);
+    let client = GameStreamClient::new(
+        host_ip,
+        effective_http_port,
+        effective_https_port,
+        identity.clone(),
+        pinned_server_cert_pem,
+    )?;
+
+    let mut tls = client.open_mtls_stream(Duration::from_secs(60))?;
+    let host_hdr = format_host_port(&client.host, client.https_port);
+    let encoded_name = url_encode(filename);
+    let req_head = format!(
+        "POST /prismdesk/files/upload?name={encoded_name} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: PrismDesk/0.1\r\nContent-Type: application/octet-stream\r\nContent-Length: {file_size}\r\nConnection: close\r\n\r\n"
+    );
+    tls.write_all(req_head.as_bytes())
+        .map_err(|e| GameStreamError::Tls(format!("upload header write: {e}")))?;
+
+    let mut file = std::fs::File::open(local_path).map_err(|e| {
+        GameStreamError::Protocol(format!("open {} failed: {e}", local_path.display()))
+    })?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut remaining = file_size;
+    while remaining > 0 {
+        let to_read = (remaining as usize).min(buf.len());
+        let n = file
+            .read(&mut buf[..to_read])
+            .map_err(|e| GameStreamError::Protocol(format!("read local file: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        tls.write_all(&buf[..n])
+            .map_err(|e| GameStreamError::Tls(format!("upload stream write: {e}")))?;
+        remaining -= n as u64;
+    }
+    tls.flush()
+        .map_err(|e| GameStreamError::Tls(format!("upload stream flush: {e}")))?;
+
+    let body = read_http_response_body(&mut tls)?;
+    serde_json::from_str(&body)
+        .map_err(|e| GameStreamError::Protocol(format!("parse upload JSON: {e}")))
+}
+
+/// Lists regular files currently copied onto the remote host's clipboard (`GET /prismdesk/files/copied`).
+pub fn list_remote_copied_files(
+    host_ip: &str,
+    https_port: u16,
+    identity: &ClientIdentity,
+    pinned_server_cert_pem: Option<&str>,
+) -> Result<Vec<RemoteCopiedFileEntry>, GameStreamError> {
+    let mut sess = PersistentMtlsSession::new(
+        host_ip,
+        https_port,
+        identity.clone(),
+        pinned_server_cert_pem,
+    )?;
+    let resp = sess.request_binary(
+        "GET",
+        "/prismdesk/files/copied",
+        &[],
+        &[],
+        Duration::from_secs(8),
+    )?;
+    if !(200..300).contains(&resp.status) {
+        return Err(GameStreamError::Http {
+            status: resp.status,
+            message: String::from_utf8_lossy(&resp.body).into_owned(),
+        });
+    }
+    #[derive(Deserialize)]
+    struct CopiedResp {
+        files: Vec<RemoteCopiedFileEntry>,
+    }
+    let parsed: CopiedResp = serde_json::from_slice(&resp.body)
+        .map_err(|e| GameStreamError::Protocol(format!("parse copied files JSON: {e}")))?;
+    Ok(parsed.files)
+}
+
+/// Downloads a remote clipboard-copied file token (`GET /prismdesk/files/download?id=...`)
+/// streaming directly to `dest_dir` without buffering the whole file in RAM.
+pub fn download_remote_copied_file(
+    host_ip: &str,
+    https_port: u16,
+    identity: &ClientIdentity,
+    pinned_server_cert_pem: Option<&str>,
+    file_id: &str,
+    fallback_name: &str,
+    dest_dir: &std::path::Path,
+) -> Result<std::path::PathBuf, GameStreamError> {
+    let effective_https_port = if https_port == 0 {
+        DEFAULT_HTTPS_PORT
+    } else {
+        https_port
+    };
+    let effective_http_port = effective_https_port
+        .checked_add(5)
+        .unwrap_or(DEFAULT_HTTP_PORT);
+    let client = GameStreamClient::new(
+        host_ip,
+        effective_http_port,
+        effective_https_port,
+        identity.clone(),
+        pinned_server_cert_pem,
+    )?;
+
+    let mut tls = client.open_mtls_stream(Duration::from_secs(60))?;
+    let host_hdr = format_host_port(&client.host, client.https_port);
+    let req = format!(
+        "GET /prismdesk/files/download?id={} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: PrismDesk/0.1\r\nConnection: close\r\n\r\n",
+        url_encode(file_id)
+    );
+    tls.write_all(req.as_bytes())
+        .map_err(|e| GameStreamError::Tls(format!("download req write: {e}")))?;
+    tls.flush()
+        .map_err(|e| GameStreamError::Tls(format!("download req flush: {e}")))?;
+
+    // Read headers first
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let header_end = loop {
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        let n = tls
+            .read(&mut chunk)
+            .map_err(|e| GameStreamError::Network(format!("download header read: {e}")))?;
+        if n == 0 {
+            return Err(GameStreamError::Network("download EOF before headers".to_string()));
+        }
+        raw.extend_from_slice(&chunk[..n]);
+        if raw.len() > 64 * 1024 {
+            return Err(GameStreamError::Http {
+                status: 500,
+                message: "download headers too large".to_string(),
+            });
+        }
+    };
+
+    let head_str = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+    let mut lines = head_str.lines();
+    let status = lines
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    let mut content_length: Option<u64> = None;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse::<u64>().ok();
+            }
+        }
+    }
+    if !(200..300).contains(&status) {
+        return Err(GameStreamError::Http {
+            status,
+            message: format!("download failed with HTTP {status}"),
+        });
+    }
+
+    std::fs::create_dir_all(dest_dir)
+        .map_err(|e| GameStreamError::Protocol(format!("create download dir: {e}")))?;
+    let safe_leaf = fallback_name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("downloaded_file")
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect::<String>();
+    let target_name = if safe_leaf.trim().is_empty() || safe_leaf == "." || safe_leaf == ".." {
+        "downloaded_file".to_string()
+    } else {
+        safe_leaf
+    };
+    let mut target_path = dest_dir.join(&target_name);
+    if target_path.exists() {
+        let p = std::path::Path::new(&target_name);
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(&target_name);
+        let ext = p.extension().and_then(|s| s.to_str());
+        for idx in 1..=9999 {
+            let candidate = match ext {
+                Some(e) if !e.is_empty() => dest_dir.join(format!("{stem} ({idx}).{e}")),
+                _ => dest_dir.join(format!("{stem} ({idx})")),
+            };
+            if !candidate.exists() {
+                target_path = candidate;
+                break;
+            }
+        }
+    }
+
+    let mut out_file = std::fs::File::create(&target_path)
+        .map_err(|e| GameStreamError::Protocol(format!("create download file: {e}")))?;
+    let leftover = &raw[header_end + 4..];
+    let mut written: u64 = 0;
+    if !leftover.is_empty() {
+        out_file
+            .write_all(leftover)
+            .map_err(|e| GameStreamError::Protocol(format!("write download file: {e}")))?;
+        written += leftover.len() as u64;
+    }
+
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        if let Some(total) = content_length {
+            if written >= total {
+                break;
+            }
+        }
+        match tls.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let to_write = match content_length {
+                    Some(total) => ((total - written) as usize).min(n),
+                    None => n,
+                };
+                if to_write > 0 {
+                    out_file
+                        .write_all(&buf[..to_write])
+                        .map_err(|e| GameStreamError::Protocol(format!("write download file: {e}")))?;
+                    written += to_write as u64;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(GameStreamError::Network(format!("download read: {e}"))),
+        }
+    }
+    let _ = out_file.flush();
+    Ok(target_path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1481,6 +2099,8 @@ mod tests {
             validate_remote_power_action("cancel_shutdown").unwrap(),
             "cancel_shutdown"
         );
+        assert_eq!(validate_remote_power_action("sas").unwrap(), "sas");
+        assert_eq!(validate_remote_power_action("ctrl_alt_del").unwrap(), "sas");
         assert!(validate_remote_power_action("").is_err());
         assert!(validate_remote_power_action("hibernate").is_err());
         assert!(validate_remote_power_action("shutdown;whoami").is_err());

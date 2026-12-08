@@ -75,6 +75,17 @@ struct NetDaemonStatusPayload {
     #[serde(default)]
     host_relay_active: bool,
     #[serde(default)]
+    tun_active: bool,
+    #[serde(default)]
+    tun_adapter_name: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    tun_capable: bool,
+    #[serde(default)]
+    tun_blocked_reason: Option<String>,
+    #[serde(default)]
+    system_tailscale_service_running: bool,
+    #[serde(default)]
     error: Option<String>,
 }
 
@@ -267,9 +278,53 @@ pub fn ensure_net_daemon_running_sync(
 }
 
 pub fn shutdown_net_daemon_if_running() {
-    if is_net_daemon_running() {
-        let _ = call_net_ipc("shutdown", None);
+    if !is_net_daemon_running() {
+        return;
     }
+    // Preserve OS-level Wintun daemon when active (so NAS access & remote host stay online
+    // even if the user quits the tray UI; PrismDeskService manages its lifecycle cleanly).
+    if is_embedded_tun_active_sync() {
+        return;
+    }
+    let _ = call_net_ipc("shutdown", None);
+}
+
+#[cfg(windows)]
+pub fn is_official_tailscale_service_running_sync() -> bool {
+    let sc = std::path::Path::new(r"C:\Windows\System32\sc.exe");
+    if !sc.is_file() {
+        return false;
+    }
+    let mut cmd = Command::new(sc);
+    cmd.args(["query", "Tailscale"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    let Ok(out) = cmd.output() else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&out.stdout).to_ascii_uppercase();
+    text.contains("RUNNING") || text.contains("START_PENDING")
+}
+
+#[cfg(not(windows))]
+pub fn is_official_tailscale_service_running_sync() -> bool {
+    false
+}
+
+pub fn has_wintun_dll_for_net_daemon() -> bool {
+    find_net_daemon_exe()
+        .and_then(|p| p.parent().map(|d| d.join("wintun.dll")))
+        .map(|p| p.is_file())
+        .unwrap_or(false)
+}
+
+pub fn is_embedded_tun_active_sync() -> bool {
+    call_net_ipc("get_status", None)
+        .ok()
+        .and_then(|v| v.get("tun_active").and_then(|b| b.as_bool()))
+        .unwrap_or(false)
 }
 
 /// Synchronizes host inbound relay state (`tsnet -> 127.0.0.1:core-host`) whenever the embedded
@@ -348,6 +403,21 @@ fn query_embedded_status_sync(
     }
 
     if !is_net_daemon_running() {
+        let sys_svc_running = is_official_tailscale_service_running_sync();
+        let has_wintun = has_wintun_dll_for_net_daemon();
+        let (tun_capable, tun_blocked_reason) = if sys_svc_running {
+            (
+                false,
+                Some("检测到官方 Tailscale 系统服务正在运行，请先退出/停止（或卸载）后再启用整机虚拟网卡模式。".to_string()),
+            )
+        } else if !has_wintun {
+            (
+                false,
+                Some("未找到官方签名 wintun.dll，无法创建 Wintun 整机虚拟网卡。".to_string()),
+            )
+        } else {
+            (embedded_available, None)
+        };
         return TailscaleStatus {
             installed: embedded_available,
             running: false,
@@ -374,6 +444,11 @@ fn query_embedded_status_sync(
             account_email: None,
             control_url: control_url.map(ToOwned::to_owned),
             host_relay_active: false,
+            tun_active: false,
+            tun_adapter_name: None,
+            tun_capable,
+            tun_blocked_reason,
+            system_tailscale_service_running: sys_svc_running,
         };
     }
 
@@ -391,6 +466,20 @@ fn query_embedded_status_sync(
                 NetworkProviderMode::Headscale
             } else {
                 NetworkProviderMode::EmbeddedTsnet
+            };
+            // Even if the currently running user-space prismdesk-net isn't elevated, UI CAN switch
+            // via PrismDeskService or UAC elevation as long as wintun.dll is present and official
+            // Tailscale service isn't running!
+            let ui_tun_capable = !payload.system_tailscale_service_running
+                && has_wintun_dll_for_net_daemon();
+            let ui_tun_blocked = if payload.system_tailscale_service_running {
+                payload.tun_blocked_reason.clone().or_else(|| {
+                    Some("检测到官方 Tailscale 系统服务正在运行，请先退出/停止（或卸载）后再启用整机虚拟网卡模式。".to_string())
+                })
+            } else if !has_wintun_dll_for_net_daemon() {
+                Some("未找到官方签名 wintun.dll，无法创建 Wintun 整机虚拟网卡。".to_string())
+            } else {
+                None
             };
             TailscaleStatus {
                 installed: true,
@@ -416,6 +505,11 @@ fn query_embedded_status_sync(
                     Some(payload.control_url)
                 },
                 host_relay_active: payload.host_relay_active,
+                tun_active: payload.tun_active,
+                tun_adapter_name: payload.tun_adapter_name,
+                tun_capable: ui_tun_capable,
+                tun_blocked_reason: ui_tun_blocked,
+                system_tailscale_service_running: payload.system_tailscale_service_running,
             }
         }
         Err(err) => TailscaleStatus {
@@ -438,6 +532,11 @@ fn query_embedded_status_sync(
             account_email: None,
             control_url: control_url.map(ToOwned::to_owned),
             host_relay_active: false,
+            tun_active: false,
+            tun_adapter_name: None,
+            tun_capable: false,
+            tun_blocked_reason: None,
+            system_tailscale_service_running: is_official_tailscale_service_running_sync(),
         },
     }
 }
@@ -510,6 +609,11 @@ fn query_direct_lan_status_sync(
         account_email: None,
         control_url: None,
         host_relay_active: false,
+        tun_active: false,
+        tun_adapter_name: None,
+        tun_capable: false,
+        tun_blocked_reason: None,
+        system_tailscale_service_running: is_official_tailscale_service_running_sync(),
     }
 }
 
@@ -584,6 +688,10 @@ pub fn query_network_status_sync() -> TailscaleStatus {
             status.embedded_running = is_net_daemon_running();
             status.system_tailscale_installed = status.installed;
             status.system_tailscale_logged_in = status.logged_in;
+            status.system_tailscale_service_running = is_official_tailscale_service_running_sync();
+            status.tun_capable = !status.system_tailscale_service_running
+                && embedded_available
+                && has_wintun_dll_for_net_daemon();
             status
         }
     }
@@ -701,6 +809,19 @@ pub fn resolve_transport_endpoint_sync(
             None
         };
         ensure_net_daemon_running_sync(ctrl_url, true, cfg.allow_remote_control)?;
+
+        // When Wintun OS-level TUN is active, Windows natively routes 100.64.0.0/10 —
+        // bypass the local loopback proxy completely for zero-overhead direct streaming!
+        if is_embedded_tun_active_sync() {
+            return Ok(ResolvedTransportEndpoint {
+                transport_host: trimmed.to_string(),
+                http_port: DEFAULT_HTTP_PORT,
+                https_port: DEFAULT_HTTPS_PORT,
+                rtsp_port_override: None,
+                via_embedded_tunnel: false,
+            });
+        }
+
         let val = call_net_ipc("open_tunnel", Some(json!({ "peer_ip": trimmed })))?;
         let tun: NetTunnelPayload = serde_json::from_value(val)
             .map_err(|e| format!("解析内置隧道地址失败: {e}"))?;
@@ -919,6 +1040,195 @@ pub async fn start_network_login(
             .map_err(|e| format!("启动内置登录任务异常: {e}"))?
         }
     }
+}
+
+#[cfg(windows)]
+fn launch_net_daemon_tun_elevated_uac(
+    exe: &std::path::Path,
+    state_dir: &std::path::Path,
+    control_url: Option<&str>,
+) -> Result<(), String> {
+    let ps = std::path::Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+    let mut arg_list = vec![
+        "'--tun'".to_string(),
+        "'--autostart'".to_string(),
+        "'--state-dir'".to_string(),
+        format!("'{}'", state_dir.to_string_lossy().replace('\'', "''")),
+    ];
+    if let Some(url) = control_url.map(str::trim).filter(|s| !s.is_empty()) {
+        arg_list.push("'--control-url'".to_string());
+        arg_list.push(format!("'{}'", url.replace('\'', "''")));
+    }
+    let exe_escaped = exe.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "Start-Process -FilePath '{exe_escaped}' -ArgumentList @({}) -Verb RunAs -WindowStyle Hidden",
+        arg_list.join(",")
+    );
+
+    let mut cmd = Command::new(ps);
+    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("拉起管理员权限确认 (UAC) 失败: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "管理员权限授权已取消或失败，无法启用 Wintun 整机虚拟网卡模式。".to_string()
+        } else {
+            format!("启用 Wintun 整机模式需要管理员权限：{stderr}")
+        });
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn set_embedded_tun_mode(enabled: bool) -> Result<TailscaleStatus, String> {
+    let cfg = config::get_config_snapshot();
+    let control_url = if cfg.network_provider == NetworkProviderMode::Headscale {
+        cfg.headscale_control_url.clone()
+    } else {
+        None
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let user_state_root = config::prismdesk_data_dir().join("tsnet-state");
+        let seed_str = Some(user_state_root.to_string_lossy().to_string());
+
+        if enabled {
+            if is_official_tailscale_service_running_sync() {
+                return Err(
+                    "检测到官方 Tailscale 系统服务正在运行。为防止虚拟网卡与 100.64.0.0/10 路由冲突，请先退出/停止（或卸载）官方 Tailscale 后再开启整机虚拟网卡模式。"
+                        .to_string(),
+                );
+            }
+            let exe = find_net_daemon_exe().ok_or_else(|| {
+                "未找到内置组网组件 prismdesk-net.exe，请先重新安装或构建 PrismDesk。"
+                    .to_string()
+            })?;
+            if !has_wintun_dll_for_net_daemon() {
+                return Err(
+                    "未在程序目录找到官方签名 wintun.dll，无法创建 Wintun 整机虚拟网卡。"
+                        .to_string(),
+                );
+            }
+
+            // 1. Preferred: delegate to elevated PrismDeskService (zero UAC prompt, survives reboot!)
+            match crate::host_ipc::try_delegate_embedded_tun_to_service_sync(
+                true,
+                control_url.clone(),
+                seed_str,
+            )? {
+                Some(true) => {
+                    logger::log_entry(
+                        LogLevel::Info,
+                        LogComponent::Network,
+                        "prismdesk::network",
+                        "已通过 PrismDeskService 系统服务启用 Wintun 整机虚拟网卡模式（免 UAC，支持开机自启）",
+                    );
+                }
+                _ => {
+                    // 2. Fallback: elevate prismdesk-net.exe --tun directly via UAC (dev / portable / client-only)
+                    if is_net_daemon_running() {
+                        let _ = call_net_ipc("shutdown", None);
+                        let wait_dl = Instant::now() + Duration::from_secs(3);
+                        while Instant::now() < wait_dl && is_net_daemon_running() {
+                            std::thread::sleep(Duration::from_millis(80));
+                        }
+                    }
+                    #[cfg(windows)]
+                    {
+                        launch_net_daemon_tun_elevated_uac(
+                            &exe,
+                            &user_state_root,
+                            control_url.as_deref(),
+                        )?;
+                    }
+                    let ready_dl = Instant::now() + Duration::from_secs(8);
+                    let mut ready = false;
+                    while Instant::now() < ready_dl {
+                        if is_net_daemon_running() {
+                            ready = true;
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(120));
+                    }
+                    if !ready {
+                        return Err(
+                            "已尝试以管理员权限启动 Wintun 整机虚拟网卡模式，但等待本地 IPC 超时。"
+                                .to_string(),
+                        );
+                    }
+                    // Ensure Wintun engine actually boots (even if no prior state existed yet)
+                    let _ = call_net_ipc(
+                        "set_tun_mode",
+                        Some(json!({
+                            "enabled": true,
+                            "control_url": control_url.clone().unwrap_or_default(),
+                        })),
+                    )?;
+                    logger::log_entry(
+                        LogLevel::Info,
+                        LogComponent::Network,
+                        "prismdesk::network",
+                        "已通过 UAC 提权启动 Wintun 整机虚拟网卡模式（支持全系统访问 NAS/SMB）",
+                    );
+                }
+            }
+
+            config::mutate_config(|c| {
+                c.embedded_tun_mode = true;
+                if matches!(
+                    c.network_provider,
+                    NetworkProviderMode::Auto
+                        | NetworkProviderMode::SystemTailscale
+                        | NetworkProviderMode::DirectLan
+                ) {
+                    c.network_provider = NetworkProviderMode::EmbeddedTsnet;
+                }
+            })?;
+        } else {
+            config::mutate_config(|c| {
+                c.embedded_tun_mode = false;
+            })?;
+
+            let _ = crate::host_ipc::try_delegate_embedded_tun_to_service_sync(
+                false,
+                control_url.clone(),
+                None,
+            );
+            if is_net_daemon_running() {
+                let _ = call_net_ipc("shutdown", None);
+                let wait_dl = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < wait_dl && is_net_daemon_running() {
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+            }
+            // Restore lightweight user-space tsnet immediately so user remains connected
+            if find_net_daemon_exe().is_some()
+                && has_persisted_embedded_state(control_url.as_deref())
+            {
+                let _ = ensure_net_daemon_running_sync(
+                    control_url.as_deref(),
+                    true,
+                    cfg.allow_remote_control,
+                );
+            }
+            logger::log_entry(
+                LogLevel::Info,
+                LogComponent::Network,
+                "prismdesk::network",
+                "已关闭 Wintun 整机虚拟网卡模式，已恢复应用隔离模式",
+            );
+        }
+
+        Ok::<TailscaleStatus, String>(query_network_status_sync())
+    })
+    .await
+    .map_err(|e| format!("切换 Wintun 整机虚拟网卡模式任务异常: {e}"))?
 }
 
 #[tauri::command]

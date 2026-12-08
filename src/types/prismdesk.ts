@@ -67,6 +67,11 @@ export interface TailscaleStatus {
   account_email?: string | null;
   control_url?: string | null;
   host_relay_active?: boolean;
+  tun_active?: boolean;
+  tun_adapter_name?: string | null;
+  tun_capable?: boolean;
+  tun_blocked_reason?: string | null;
+  system_tailscale_service_running?: boolean;
 }
 
 export interface PingResult {
@@ -121,13 +126,26 @@ export interface PreflightReport {
 }
 
 export type QualityPresetId =
+  | "native_ultra"
   | "office_1440p60"
   | "smooth_1440p120"
+  | "esports_low_latency"
+  | "ultra_4k60"
   | "saver_1080p";
 
 export type VideoCodec = "hevc" | "h264";
 
 export type WindowMode = "windowed" | "borderless" | "fullscreen";
+
+export type ColorRangeMode = "limited" | "full";
+
+export interface LocalDisplayProfile {
+  width: number;
+  height: number;
+  refresh_hz: number;
+  dpi_scale_percent: number;
+  device_name: string;
+}
 
 export interface QualityPreset {
   id: QualityPresetId;
@@ -146,6 +164,11 @@ export interface QualityPreset {
   window_mode: WindowMode;
   absolute_mouse: boolean;
   capture_sys_keys: boolean;
+  color_range: ColorRangeMode;
+  sharpness: number;
+  low_latency_mode: boolean;
+  match_local_display: boolean;
+  show_perf_hud: boolean;
   badges: string[];
   capability_note: string;
   is_default: boolean;
@@ -168,6 +191,11 @@ export interface StreamLaunchOptions {
   window_mode: WindowMode;
   absolute_mouse: boolean;
   capture_sys_keys: boolean;
+  color_range: ColorRangeMode;
+  sharpness: number;
+  low_latency_mode: boolean;
+  match_local_display: boolean;
+  show_perf_hud: boolean;
 }
 
 export interface ActiveSession {
@@ -182,6 +210,46 @@ export interface ActiveSession {
   height: number;
   fps: number;
   native_embedded: boolean;
+  bitrate_kbps?: number;
+  transport_mode?: string;
+  color_range?: ColorRangeMode;
+  sharpness?: number;
+}
+
+export interface StreamTelemetrySnapshot {
+  host_ip: string;
+  host_name: string;
+  live_fps: number;
+  rtt_ms: number;
+  host_processing_ms: number;
+  queue_ms: number;
+  decode_ms: number;
+  render_ms: number;
+  pending_frames: number;
+  received_bitrate_kbps: number;
+  frames_decoded: number;
+  frames_rendered: number;
+  frames_skipped_present: number;
+  frames_dropped: number;
+  rtp_packets_lost: number;
+  codec_label: string;
+  color_range_full: boolean;
+  sharpness: number;
+  hardware_accelerated: boolean;
+  transport_mode: string;
+}
+
+export interface HostStreamTelemetrySnapshot {
+  capture_fps: number;
+  encode_ms: number;
+  capture_ms: number;
+  bitrate_kbps: number;
+  encoder_name: string;
+  is_hardware: boolean;
+  color_range_full: boolean;
+  frames_encoded: number;
+  frames_dropped: number;
+  idr_requests: number;
 }
 
 export type PairingStage =
@@ -263,6 +331,7 @@ export interface UnifiedHostStatus {
   listen_port: number;
   legacy_conflict: string | null;
   last_error: string | null;
+  stream_telemetry?: HostStreamTelemetrySnapshot | null;
 }
 
 export type LogComponent = "app" | "client" | "host" | "vda" | "network";
@@ -288,6 +357,9 @@ export interface UnifiedLogExport {
 
 export interface DevicePresetOverride {
   preset: QualityPresetId;
+  width?: number | null;
+  height?: number | null;
+  fps?: number | null;
   bitrate_kbps: number | null;
   codec: VideoCodec | null;
   hdr: boolean | null;
@@ -297,6 +369,11 @@ export interface DevicePresetOverride {
   window_mode: WindowMode | null;
   absolute_mouse: boolean | null;
   capture_sys_keys: boolean | null;
+  color_range?: ColorRangeMode | null;
+  sharpness?: number | null;
+  low_latency_mode?: boolean | null;
+  match_local_display?: boolean | null;
+  show_perf_hud?: boolean | null;
 }
 
 export interface AppConfig {
@@ -321,6 +398,7 @@ export interface AppConfig {
   update_channel_url: string | null;
   update_github_token: string | null;
   network_provider?: NetworkProviderMode;
+  embedded_tun_mode?: boolean;
   headscale_control_url?: string | null;
   manual_lan_peers?: ManualLanPeer[];
   host_listen_port: number;

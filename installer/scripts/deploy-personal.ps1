@@ -4,9 +4,10 @@
 
 .DESCRIPTION
     Deploys or cleanly uninstalls the unified single-product PrismDesk suite:
-    - Installs PrismDesk.exe (desktop UI + native embedded streaming client + tray) and
-      PrismDeskService.exe (unified headless host engine over Named Pipe \\.\pipe\PrismDeskHostIPC)
-      into %ProgramFiles%\PrismDesk.
+    - Installs PrismDesk.exe (desktop UI + native embedded streaming client + tray),
+      PrismDeskService.exe (unified headless host engine over Named Pipe \\.\pipe\PrismDeskHostIPC),
+      and optional prismdesk-net.exe (embedded Tailscale/Headscale tsnet network engine over
+      Named Pipe \\.\pipe\PrismDeskNetIPC) into %ProgramFiles%\PrismDesk.
     - Configures auto-start minimized to system tray ("PrismDesk.exe" --minimized).
     - Checks external Tailscale prerequisite (read-only; prints official link if missing).
     - Registers PrismDeskService and applies tightly scoped GameStream streaming firewall rules
@@ -288,6 +289,7 @@ $portConflicts = @(Find-PortOccupancyWarning)
 
 $desktopCandidates = @()
 $serviceCandidates = @()
+$netCandidates = @()
 if (-not [string]::IsNullOrWhiteSpace($SourceDir)) {
     $desktopCandidates += @(
         (Join-Path $SourceDir 'PrismDesk.exe'),
@@ -296,6 +298,9 @@ if (-not [string]::IsNullOrWhiteSpace($SourceDir)) {
     $serviceCandidates += @(
         (Join-Path $SourceDir 'PrismDeskService.exe'),
         (Join-Path $SourceDir 'prismdesk-service.exe')
+    )
+    $netCandidates += @(
+        (Join-Path $SourceDir 'prismdesk-net.exe')
     )
 }
 $desktopCandidates += @(
@@ -313,12 +318,20 @@ $serviceCandidates += @(
     (Join-Path $repoRoot 'target\release\prismdesk-service.exe'),
     (Join-Path $repoRoot 'core-host\target\release\prismdesk-service.exe')
 )
+$netCandidates += @(
+    (Join-Path $repoRoot 'core-net\prismdesk-net.exe'),
+    (Join-Path $repoRoot 'target\x86_64-pc-windows-gnullvm\release\prismdesk-net.exe'),
+    (Join-Path $repoRoot 'target\x86_64-pc-windows-msvc\release\prismdesk-net.exe'),
+    (Join-Path $repoRoot 'target\release\prismdesk-net.exe')
+)
 
 $desktopSrc = Resolve-BuildArtifact -CandidatePaths $desktopCandidates
 $serviceSrc = Resolve-BuildArtifact -CandidatePaths $serviceCandidates
+$netSrc = Resolve-BuildArtifact -CandidatePaths $netCandidates
 
 $destDesktopExe = Join-Path $InstallDir 'PrismDesk.exe'
 $destServiceExe = Join-Path $InstallDir 'PrismDeskService.exe'
+$destNetExe = Join-Path $InstallDir 'prismdesk-net.exe'
 $destScriptsDir = Join-Path $InstallDir 'scripts'
 $destVdaDir = Join-Path $InstallDir 'driver-vda'
 $destAudioDir = Join-Path $InstallDir 'driver-audio'
@@ -343,6 +356,9 @@ if ($isDryRun) {
     if ($enableHostService) {
         $plannedSteps += "2. Copy PrismDeskService.exe -> `"$destServiceExe`""
     }
+    if ($null -ne $netSrc) {
+        $plannedSteps += "2b. Copy prismdesk-net.exe (embedded tsnet engine) -> `"$destNetExe`""
+    }
     $plannedSteps += "3. Copy management scripts into `"$destScriptsDir`"."
     if ($enableAutoStart) {
         $plannedSteps += "4. Register auto-start minimized to tray: $runRegPath\$runRegName = `"$destDesktopExe`" --minimized"
@@ -364,6 +380,8 @@ if ($isDryRun) {
         desktop_binary_source   = $desktopSrc
         service_binary_found    = [bool]($null -ne $serviceSrc)
         service_binary_source   = $serviceSrc
+        net_binary_found        = [bool]($null -ne $netSrc)
+        net_binary_source       = $netSrc
         tailscale_prerequisite  = $tailscaleCheck
         existing_vda            = $vdaCheck
         vda_plan                = $vdaAction
@@ -395,6 +413,9 @@ New-Item -ItemType Directory -Path $destScriptsDir -Force | Out-Null
 Copy-Item -LiteralPath $desktopSrc -Destination $destDesktopExe -Force
 if ($enableHostService) {
     Copy-Item -LiteralPath $serviceSrc -Destination $destServiceExe -Force
+}
+if ($null -ne $netSrc) {
+    Copy-Item -LiteralPath $netSrc -Destination $destNetExe -Force
 }
 
 foreach ($s in @('deploy-personal.ps1', 'configure-firewall.ps1', 'install-sudovda.ps1', 'uninstall-sudovda.ps1', 'install-virtual-audio.ps1', 'uninstall-virtual-audio.ps1')) {

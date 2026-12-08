@@ -55,21 +55,26 @@ type TunnelInfo struct {
 }
 
 type DaemonStatus struct {
-	Running         bool           `json:"running"`
-	LoggedIn        bool           `json:"logged_in"`
-	NeedsLogin      bool           `json:"needs_login"`
-	NeedsApproval   bool           `json:"needs_approval"`
-	BackendState    string         `json:"backend_state"`
-	ProviderMode    string         `json:"provider_mode"` // "embedded_tsnet" | "headscale"
-	ControlURL      string         `json:"control_url"`
-	AuthURL         *string        `json:"auth_url"`
-	AccountEmail    *string        `json:"account_email"`
-	TailnetName     *string        `json:"tailnet_name"`
-	SelfNode        *PeerSnapshot  `json:"self_node"`
-	Peers           []PeerSnapshot `json:"peers"`
-	HostRelayActive bool           `json:"host_relay_active"`
-	ActiveTunnels   []TunnelInfo   `json:"active_tunnels"`
-	Error           *string        `json:"error"`
+	Running                       bool           `json:"running"`
+	LoggedIn                      bool           `json:"logged_in"`
+	NeedsLogin                    bool           `json:"needs_login"`
+	NeedsApproval                 bool           `json:"needs_approval"`
+	BackendState                  string         `json:"backend_state"`
+	ProviderMode                  string         `json:"provider_mode"` // "embedded_tsnet" | "headscale"
+	ControlURL                    string         `json:"control_url"`
+	AuthURL                       *string        `json:"auth_url"`
+	AccountEmail                  *string        `json:"account_email"`
+	TailnetName                   *string        `json:"tailnet_name"`
+	SelfNode                      *PeerSnapshot  `json:"self_node"`
+	Peers                         []PeerSnapshot `json:"peers"`
+	HostRelayActive               bool           `json:"host_relay_active"`
+	ActiveTunnels                 []TunnelInfo   `json:"active_tunnels"`
+	TunActive                     bool           `json:"tun_active"`
+	TunAdapterName                *string        `json:"tun_adapter_name"`
+	TunCapable                    bool           `json:"tun_capable"`
+	TunBlockedReason              *string        `json:"tun_blocked_reason"`
+	SystemTailscaleServiceRunning bool           `json:"system_tailscale_service_running"`
+	Error                         *string        `json:"error"`
 }
 
 type PingPeerResponse struct {
@@ -98,6 +103,7 @@ type StartLoginParams struct {
 	AuthKey     string `json:"auth_key"`
 	Hostname    string `json:"hostname"`
 	OpenBrowser bool   `json:"open_browser"`
+	TunMode     *bool  `json:"tun_mode,omitempty"`
 }
 
 type StartLoginResponse struct {
@@ -131,6 +137,8 @@ type NetDaemon struct {
 
 	mu              sync.Mutex
 	srv             *tsnet.Server
+	tunEng          *WintunEngine
+	tunDesired      bool
 	lc              *local.Client
 	watchCancel     context.CancelFunc
 	controlURL      string
@@ -240,6 +248,10 @@ func (d *NetDaemon) stopLocked() {
 		d.watchCancel()
 		d.watchCancel = nil
 	}
+	if d.tunEng != nil {
+		_ = d.tunEng.Close()
+		d.tunEng = nil
+	}
 	if d.srv != nil {
 		_ = d.srv.Close()
 		d.srv = nil
@@ -249,13 +261,39 @@ func (d *NetDaemon) stopLocked() {
 	d.lastBackend = "Stopped"
 }
 
+func (d *NetDaemon) SetTunDesired(enabled bool) {
+	d.mu.Lock()
+	d.tunDesired = enabled
+	d.mu.Unlock()
+}
+
+// SwitchTunMode transitions the running daemon cleanly between Wintun OS-level TUN mode
+// and user-space tsnet mode (reusing the exact same state directory / node identity).
+func (d *NetDaemon) SwitchTunMode(enabled bool, controlURL string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.tunDesired = enabled
+	if strings.TrimSpace(controlURL) != "" {
+		d.controlURL = strings.TrimSpace(controlURL)
+	}
+	hasEngine := d.srv != nil || d.tunEng != nil
+	currentlyTun := d.tunEng != nil
+	if hasEngine && currentlyTun == enabled {
+		return nil
+	}
+	ctrl := d.controlURL
+	host := d.hostname
+	d.stopLocked()
+	return d.ensureStartedLocked(ctrl, "", host)
+}
+
 func (d *NetDaemon) Close() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.stopLocked()
 }
 
-// EnsureStarted starts tsnet.Server (restarting only if ControlURL or Hostname changed).
+// EnsureStarted starts either WintunEngine (when tunDesired==true) or tsnet.Server.
 func (d *NetDaemon) EnsureStarted(controlURL, authKey, hostname string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -269,8 +307,10 @@ func (d *NetDaemon) ensureStartedLocked(controlURL, authKey, hostname string) er
 		hostname = d.defaultHost
 	}
 
-	if d.srv != nil {
-		if d.controlURL == controlURL && (authKey == "" || d.lastBackend == "Running") {
+	hasRunning := d.srv != nil || d.tunEng != nil
+	currentlyTun := d.tunEng != nil
+	if hasRunning {
+		if d.controlURL == controlURL && currentlyTun == d.tunDesired && (authKey == "" || d.lastBackend == "Running") {
 			return nil
 		}
 		d.stopLocked()
@@ -282,36 +322,63 @@ func (d *NetDaemon) ensureStartedLocked(controlURL, authKey, hostname string) er
 		return err
 	}
 
-	srv := &tsnet.Server{
-		Hostname:   hostname,
-		Dir:        dir,
-		ControlURL: controlURL,
-		AuthKey:    strings.TrimSpace(authKey),
-	}
-	if d.verbose {
-		srv.Logf = log.Printf
-	} else {
-		srv.Logf = func(string, ...any) {}
-	}
-	srv.UserLogf = func(format string, args ...any) {
-		msg := strings.TrimSpace(fmt.Sprintf(format, args...))
-		if msg != "" {
-			log.Printf("[core-net] %s", msg)
+	var lc *local.Client
+	var watchToken any
+	if d.tunDesired {
+		logf := func(string, ...any) {}
+		if d.verbose {
+			logf = log.Printf
 		}
+		eng, err := StartWintunEngine(WintunEngineConfig{
+			Hostname:    hostname,
+			StateDir:    dir,
+			ControlURL:  controlURL,
+			AuthKey:     strings.TrimSpace(authKey),
+			AdapterName: DefaultWintunAdapterName,
+			Logf:        logf,
+		})
+		if err != nil {
+			d.lastErr = err.Error()
+			return err
+		}
+		d.tunEng = eng
+		lc = eng.LocalClient()
+		watchToken = eng
+		log.Printf("[core-net] 已启动 Wintun 整机虚拟网卡模式 (adapter=%s, state=%s)", eng.AdapterName(), dir)
+	} else {
+		srv := &tsnet.Server{
+			Hostname:   hostname,
+			Dir:        dir,
+			ControlURL: controlURL,
+			AuthKey:    strings.TrimSpace(authKey),
+		}
+		if d.verbose {
+			srv.Logf = log.Printf
+		} else {
+			srv.Logf = func(string, ...any) {}
+		}
+		srv.UserLogf = func(format string, args ...any) {
+			msg := strings.TrimSpace(fmt.Sprintf(format, args...))
+			if msg != "" {
+				log.Printf("[core-net] %s", msg)
+			}
+		}
+
+		if err := srv.Start(); err != nil {
+			d.lastErr = fmt.Sprintf("启动内置 tsnet 失败: %v", err)
+			return err
+		}
+		var err error
+		lc, err = srv.LocalClient()
+		if err != nil {
+			_ = srv.Close()
+			d.lastErr = fmt.Sprintf("获取 tsnet LocalClient 失败: %v", err)
+			return err
+		}
+		d.srv = srv
+		watchToken = srv
 	}
 
-	if err := srv.Start(); err != nil {
-		d.lastErr = fmt.Sprintf("启动内置 tsnet 失败: %v", err)
-		return err
-	}
-	lc, err := srv.LocalClient()
-	if err != nil {
-		_ = srv.Close()
-		d.lastErr = fmt.Sprintf("获取 tsnet LocalClient 失败: %v", err)
-		return err
-	}
-
-	d.srv = srv
 	d.lc = lc
 	d.controlURL = controlURL
 	d.hostname = hostname
@@ -321,11 +388,11 @@ func (d *NetDaemon) ensureStartedLocked(controlURL, authKey, hostname string) er
 
 	watchCtx, watchCancel := context.WithCancel(context.Background())
 	d.watchCancel = watchCancel
-	go d.watchIPNLoop(watchCtx, srv, lc)
+	go d.watchIPNLoop(watchCtx, watchToken, lc)
 	return nil
 }
 
-func (d *NetDaemon) watchIPNLoop(ctx context.Context, srv *tsnet.Server, lc *local.Client) {
+func (d *NetDaemon) watchIPNLoop(ctx context.Context, engineToken any, lc *local.Client) {
 	watcher, err := lc.WatchIPNBus(ctx, ipn.NotifyInitialState)
 	if err != nil {
 		return
@@ -338,7 +405,8 @@ func (d *NetDaemon) watchIPNLoop(ctx context.Context, srv *tsnet.Server, lc *loc
 			return
 		}
 		d.mu.Lock()
-		if d.srv != srv {
+		sameEngine := (d.srv != nil && any(d.srv) == engineToken) || (d.tunEng != nil && any(d.tunEng) == engineToken)
+		if !sameEngine {
 			d.mu.Unlock()
 			return
 		}
@@ -351,7 +419,7 @@ func (d *NetDaemon) watchIPNLoop(ctx context.Context, srv *tsnet.Server, lc *loc
 			if st == "Running" {
 				d.lastAuthURL = ""
 				d.lastErr = ""
-				if d.hostRelayWant.Enabled && !d.hostRelayActive {
+				if d.srv != nil && d.hostRelayWant.Enabled && !d.hostRelayActive {
 					go d.applyHostRelayAsync()
 				}
 			}
@@ -465,12 +533,19 @@ func toPeerSnapshot(p *ipnstate.PeerStatus, fallbackID string, isSelf bool, self
 }
 
 func (d *NetDaemon) GetStatus(ctx context.Context) DaemonStatus {
+	tunCapable, tunBlocked, sysTsRunning := CheckTunPrerequisites()
+
 	d.mu.Lock()
 	lc := d.lc
 	providerMode := d.providerModeLocked()
 	controlURL := d.controlURL
 	authURL := strPtrIfNonEmpty(d.lastAuthURL)
-	hostRelayActive := d.hostRelayActive
+	tunActive := d.tunEng != nil
+	var tunAdapterName *string
+	if d.tunEng != nil {
+		tunAdapterName = strPtrIfNonEmpty(d.tunEng.AdapterName())
+	}
+	hostRelayActive := d.hostRelayActive || tunActive
 	lastErr := strPtrIfNonEmpty(d.lastErr)
 	tunnels := make([]TunnelInfo, 0, len(d.tunnels))
 	for _, t := range d.tunnels {
@@ -482,17 +557,22 @@ func (d *NetDaemon) GetStatus(ctx context.Context) DaemonStatus {
 
 	if lc == nil {
 		return DaemonStatus{
-			Running:         false,
-			LoggedIn:        false,
-			NeedsLogin:      true,
-			BackendState:    "Stopped",
-			ProviderMode:    providerMode,
-			ControlURL:      controlURL,
-			AuthURL:         authURL,
-			Peers:           []PeerSnapshot{},
-			HostRelayActive: false,
-			ActiveTunnels:   tunnels,
-			Error:           lastErr,
+			Running:                       false,
+			LoggedIn:                      false,
+			NeedsLogin:                    true,
+			BackendState:                  "Stopped",
+			ProviderMode:                  providerMode,
+			ControlURL:                    controlURL,
+			AuthURL:                       authURL,
+			Peers:                         []PeerSnapshot{},
+			HostRelayActive:               false,
+			ActiveTunnels:                 tunnels,
+			TunActive:                     tunActive,
+			TunAdapterName:                tunAdapterName,
+			TunCapable:                    tunCapable,
+			TunBlockedReason:              strPtrIfNonEmpty(tunBlocked),
+			SystemTailscaleServiceRunning: sysTsRunning,
+			Error:                         lastErr,
 		}
 	}
 
@@ -502,17 +582,22 @@ func (d *NetDaemon) GetStatus(ctx context.Context) DaemonStatus {
 	if err != nil {
 		msg := fmt.Sprintf("查询内置 tsnet 状态失败: %v", err)
 		return DaemonStatus{
-			Running:         false,
-			LoggedIn:        false,
-			NeedsLogin:      false,
-			BackendState:    "Error",
-			ProviderMode:    providerMode,
-			ControlURL:      controlURL,
-			AuthURL:         authURL,
-			Peers:           []PeerSnapshot{},
-			HostRelayActive: hostRelayActive,
-			ActiveTunnels:   tunnels,
-			Error:           &msg,
+			Running:                       false,
+			LoggedIn:                      false,
+			NeedsLogin:                    false,
+			BackendState:                  "Error",
+			ProviderMode:                  providerMode,
+			ControlURL:                    controlURL,
+			AuthURL:                       authURL,
+			Peers:                         []PeerSnapshot{},
+			HostRelayActive:               hostRelayActive,
+			ActiveTunnels:                 tunnels,
+			TunActive:                     tunActive,
+			TunAdapterName:                tunAdapterName,
+			TunCapable:                    tunCapable,
+			TunBlockedReason:              strPtrIfNonEmpty(tunBlocked),
+			SystemTailscaleServiceRunning: sysTsRunning,
+			Error:                         &msg,
 		}
 	}
 
@@ -579,7 +664,7 @@ func (d *NetDaemon) GetStatus(ctx context.Context) DaemonStatus {
 
 	if backend == "Running" {
 		d.mu.Lock()
-		wantHost := d.hostRelayWant.Enabled && !d.hostRelayActive
+		wantHost := d.srv != nil && d.hostRelayWant.Enabled && !d.hostRelayActive
 		d.mu.Unlock()
 		if wantHost {
 			go d.applyHostRelayAsync()
@@ -587,25 +672,33 @@ func (d *NetDaemon) GetStatus(ctx context.Context) DaemonStatus {
 	}
 
 	return DaemonStatus{
-		Running:         running,
-		LoggedIn:        loggedIn,
-		NeedsLogin:      needsLogin,
-		NeedsApproval:   needsApproval,
-		BackendState:    backend,
-		ProviderMode:    providerMode,
-		ControlURL:      controlURL,
-		AuthURL:         authURL,
-		AccountEmail:    accountEmail,
-		TailnetName:     tailnetName,
-		SelfNode:        selfNode,
-		Peers:           peers,
-		HostRelayActive: hostRelayActive,
-		ActiveTunnels:   tunnels,
-		Error:           statusErr,
+		Running:                       running,
+		LoggedIn:                      loggedIn,
+		NeedsLogin:                    needsLogin,
+		NeedsApproval:                 needsApproval,
+		BackendState:                  backend,
+		ProviderMode:                  providerMode,
+		ControlURL:                    controlURL,
+		AuthURL:                       authURL,
+		AccountEmail:                  accountEmail,
+		TailnetName:                   tailnetName,
+		SelfNode:                      selfNode,
+		Peers:                         peers,
+		HostRelayActive:               hostRelayActive,
+		ActiveTunnels:                 tunnels,
+		TunActive:                     tunActive,
+		TunAdapterName:                tunAdapterName,
+		TunCapable:                    tunCapable,
+		TunBlockedReason:              strPtrIfNonEmpty(tunBlocked),
+		SystemTailscaleServiceRunning: sysTsRunning,
+		Error:                         statusErr,
 	}
 }
 
 func (d *NetDaemon) StartLogin(ctx context.Context, p StartLoginParams) (StartLoginResponse, error) {
+	if p.TunMode != nil {
+		d.SetTunDesired(*p.TunMode)
+	}
 	if err := d.EnsureStarted(p.ControlURL, p.AuthKey, p.Hostname); err != nil {
 		return StartLoginResponse{}, err
 	}
@@ -854,6 +947,19 @@ func (d *NetDaemon) OpenTunnel(peerIP string) (TunnelInfo, error) {
 	if existing, ok := d.tunnels[trimmed]; ok {
 		return existing.info, nil
 	}
+	if d.tunEng != nil {
+		// In Wintun OS-level TUN mode, Windows natively routes 100.64.0.0/10 — return direct peer address!
+		return TunnelInfo{
+			PeerIP:      trimmed,
+			LocalBindIP: trimmed,
+			HTTPPort:    47989,
+			HTTPSPort:   47984,
+			RTSPPort:    48010,
+			VideoPort:   47998,
+			ControlPort: 47999,
+			AudioPort:   48000,
+		}, nil
+	}
 	if d.srv == nil {
 		return TunnelInfo{}, errors.New("内置 Tailscale 引擎未启动，请先登录")
 	}
@@ -1006,6 +1112,11 @@ func (d *NetDaemon) SetHostRelay(cfg HostRelayConfig) error {
 
 	d.hostRelayWant = cfg
 	if !cfg.Enabled {
+		d.stopHostRelayLocked()
+		return nil
+	}
+	if d.tunEng != nil {
+		// In Wintun OS-level TUN mode, core-host on 0.0.0.0 is already directly reachable via Wintun.
 		d.stopHostRelayLocked()
 		return nil
 	}

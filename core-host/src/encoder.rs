@@ -45,6 +45,10 @@ pub struct HostEncoderCapabilities {
     pub notes: String,
 }
 
+fn default_max_ref_frames() -> u32 {
+    1
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncoderConfig {
     pub codec: HostVideoCodec,
@@ -53,6 +57,10 @@ pub struct EncoderConfig {
     pub fps: u32,
     pub bitrate_kbps: u32,
     pub hdr_10bit: bool,
+    #[serde(default)]
+    pub color_range_full: bool,
+    #[serde(default = "default_max_ref_frames")]
+    pub max_ref_frames: u32,
 }
 
 /// Enumerates live Windows Media Foundation hardware video encoders (NVENC / AMF / QSV)
@@ -234,6 +242,34 @@ impl Nv12ScalerScratch {
         (r as i32, g as i32, b as i32)
     }
 
+    #[inline]
+    fn rgb_to_y_bt709(r: i32, g: i32, b: i32, full_range: bool) -> u8 {
+        if full_range {
+            // BT.709 Full Range (0..255): Y = 0.2126*R + 0.7152*G + 0.0722*B
+            ((218 * r + 732 * g + 74 * b + 512) >> 10).clamp(0, 255) as u8
+        } else {
+            // BT.709 Limited Range (16..235): Y = 0.1826*R + 0.6142*G + 0.0620*B + 16
+            (((47 * r + 157 * g + 16 * b + 128) >> 8) + 16).clamp(16, 235) as u8
+        }
+    }
+
+    #[inline]
+    fn rgb_to_uv_bt709(r: i32, g: i32, b: i32, full_range: bool) -> (u8, u8) {
+        if full_range {
+            // BT.709 Full Range (0..255):
+            // Cb = -0.1146*R - 0.3854*G + 0.5000*B + 128
+            // Cr =  0.5000*R - 0.4542*G - 0.0458*B + 128
+            let u = (((-117 * r - 395 * g + 512 * b + 512) >> 10) + 128).clamp(0, 255) as u8;
+            let v = (((512 * r - 465 * g - 47 * b + 512) >> 10) + 128).clamp(0, 255) as u8;
+            (u, v)
+        } else {
+            // BT.709 Limited Range (16..240):
+            let u = (((-26 * r - 86 * g + 112 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
+            let v = (((112 * r - 102 * g - 10 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
+            (u, v)
+        }
+    }
+
     /// Converts BGRA8 `(src_w, src_h)` directly into reusable `out_nv12` buffer of `(dst_w, dst_h)`
     /// (BT.709 limited-range with 2x2 area-averaged chroma to keep ClearType text sharp)
     /// with zero per-frame heap allocations once warmed up.
@@ -244,6 +280,23 @@ impl Nv12ScalerScratch {
         src_h: usize,
         dst_w: usize,
         dst_h: usize,
+        out_nv12: &mut Vec<u8>,
+    ) {
+        self.convert_into_with_range(bgra, src_w, src_h, dst_w, dst_h, false, out_nv12);
+    }
+
+    /// Converts BGRA8 `(src_w, src_h)` directly into reusable `out_nv12` buffer of `(dst_w, dst_h)`
+    /// using BT.709 Limited (`color_range_full == false`, 16..235) or BT.709 Full (`color_range_full == true`, 0..255)
+    /// with 2x2 area-averaged chroma to keep ClearType coding text sharp.
+    #[allow(clippy::too_many_arguments)]
+    pub fn convert_into_with_range(
+        &mut self,
+        bgra: &[u8],
+        src_w: usize,
+        src_h: usize,
+        dst_w: usize,
+        dst_h: usize,
+        color_range_full: bool,
         out_nv12: &mut Vec<u8>,
     ) {
         if dst_w == 0 || dst_h == 0 {
@@ -260,7 +313,7 @@ impl Nv12ScalerScratch {
         }
 
         if src_w == 0 || src_h == 0 || bgra.len() < src_w.saturating_mul(src_h).saturating_mul(4) {
-            out_nv12[..y_plane_len].fill(16);
+            out_nv12[..y_plane_len].fill(if color_range_full { 0 } else { 16 });
             out_nv12[y_plane_len..].fill(128);
             return;
         }
@@ -300,32 +353,25 @@ impl Nv12ScalerScratch {
                     let g11 = src1[o1 + 1] as i32;
                     let r11 = src1[o1 + 2] as i32;
 
-                    y_top[x0] =
-                        (((47 * r00 + 157 * g00 + 16 * b00 + 128) >> 8) + 16).clamp(16, 235) as u8;
-                    y_top[x0 + 1] =
-                        (((47 * r10 + 157 * g10 + 16 * b10 + 128) >> 8) + 16).clamp(16, 235) as u8;
-                    y_bot[x0] =
-                        (((47 * r01 + 157 * g01 + 16 * b01 + 128) >> 8) + 16).clamp(16, 235) as u8;
-                    y_bot[x0 + 1] =
-                        (((47 * r11 + 157 * g11 + 16 * b11 + 128) >> 8) + 16).clamp(16, 235) as u8;
+                    y_top[x0] = Self::rgb_to_y_bt709(r00, g00, b00, color_range_full);
+                    y_top[x0 + 1] = Self::rgb_to_y_bt709(r10, g10, b10, color_range_full);
+                    y_bot[x0] = Self::rgb_to_y_bt709(r01, g01, b01, color_range_full);
+                    y_bot[x0 + 1] = Self::rgb_to_y_bt709(r11, g11, b11, color_range_full);
 
                     let r_avg = (r00 + r10 + r01 + r11 + 2) >> 2;
                     let g_avg = (g00 + g10 + g01 + g11 + 2) >> 2;
                     let b_avg = (b00 + b10 + b01 + b11 + 2) >> 2;
-                    uv_row[x0] = (((-26 * r_avg - 87 * g_avg + 112 * b_avg + 128) >> 8) + 128)
-                        .clamp(16, 240) as u8;
-                    uv_row[x0 + 1] = (((112 * r_avg - 102 * g_avg - 10 * b_avg + 128) >> 8) + 128)
-                        .clamp(16, 240) as u8;
+                    let (u, v) = Self::rgb_to_uv_bt709(r_avg, g_avg, b_avg, color_range_full);
+                    uv_row[x0] = u;
+                    uv_row[x0 + 1] = v;
                 }
                 if (dst_w & 1) != 0 {
                     let x = dst_w - 1;
                     let o = x * 4;
                     let (b0, g0, r0) = (src0[o] as i32, src0[o + 1] as i32, src0[o + 2] as i32);
                     let (b1, g1, r1) = (src1[o] as i32, src1[o + 1] as i32, src1[o + 2] as i32);
-                    y_top[x] =
-                        (((47 * r0 + 157 * g0 + 16 * b0 + 128) >> 8) + 16).clamp(16, 235) as u8;
-                    y_bot[x] =
-                        (((47 * r1 + 157 * g1 + 16 * b1 + 128) >> 8) + 16).clamp(16, 235) as u8;
+                    y_top[x] = Self::rgb_to_y_bt709(r0, g0, b0, color_range_full);
+                    y_bot[x] = Self::rgb_to_y_bt709(r1, g1, b1, color_range_full);
                 }
             }
             if (dst_h & 1) != 0 {
@@ -339,7 +385,7 @@ impl Nv12ScalerScratch {
                         src_row[px + 1] as i32,
                         src_row[px + 2] as i32,
                     );
-                    y_row[x] = (((47 * r + 157 * g + 16 * b + 128) >> 8) + 16).clamp(16, 235) as u8;
+                    y_row[x] = Self::rgb_to_y_bt709(r, g, b, color_range_full);
                 }
             }
             return;
@@ -428,22 +474,17 @@ impl Nv12ScalerScratch {
                     wy1,
                 );
 
-                y_top[dx0] =
-                    (((47 * r00 + 157 * g00 + 16 * b00 + 128) >> 8) + 16).clamp(16, 235) as u8;
-                y_top[dx1] =
-                    (((47 * r10 + 157 * g10 + 16 * b10 + 128) >> 8) + 16).clamp(16, 235) as u8;
-                y_bot[dx0] =
-                    (((47 * r01 + 157 * g01 + 16 * b01 + 128) >> 8) + 16).clamp(16, 235) as u8;
-                y_bot[dx1] =
-                    (((47 * r11 + 157 * g11 + 16 * b11 + 128) >> 8) + 16).clamp(16, 235) as u8;
+                y_top[dx0] = Self::rgb_to_y_bt709(r00, g00, b00, color_range_full);
+                y_top[dx1] = Self::rgb_to_y_bt709(r10, g10, b10, color_range_full);
+                y_bot[dx0] = Self::rgb_to_y_bt709(r01, g01, b01, color_range_full);
+                y_bot[dx1] = Self::rgb_to_y_bt709(r11, g11, b11, color_range_full);
 
                 let r_avg = (r00 + r10 + r01 + r11 + 2) >> 2;
                 let g_avg = (g00 + g10 + g01 + g11 + 2) >> 2;
                 let b_avg = (b00 + b10 + b01 + b11 + 2) >> 2;
-                uv_row[dx0] = (((-26 * r_avg - 87 * g_avg + 112 * b_avg + 128) >> 8) + 128)
-                    .clamp(16, 240) as u8;
-                uv_row[dx1] = (((112 * r_avg - 102 * g_avg - 10 * b_avg + 128) >> 8) + 128)
-                    .clamp(16, 240) as u8;
+                let (u, v) = Self::rgb_to_uv_bt709(r_avg, g_avg, b_avg, color_range_full);
+                uv_row[dx0] = u;
+                uv_row[dx1] = v;
             }
             if (dst_w & 1) != 0 {
                 let dx = dst_w - 1;
@@ -463,8 +504,8 @@ impl Nv12ScalerScratch {
                     self.wx_map[dx],
                     wy1,
                 );
-                y_top[dx] = (((47 * r0 + 157 * g0 + 16 * b0 + 128) >> 8) + 16).clamp(16, 235) as u8;
-                y_bot[dx] = (((47 * r1 + 157 * g1 + 16 * b1 + 128) >> 8) + 16).clamp(16, 235) as u8;
+                y_top[dx] = Self::rgb_to_y_bt709(r0, g0, b0, color_range_full);
+                y_bot[dx] = Self::rgb_to_y_bt709(r1, g1, b1, color_range_full);
             }
         }
         if (dst_h & 1) != 0 {
@@ -482,7 +523,7 @@ impl Nv12ScalerScratch {
                     self.wx_map[dx],
                     wy,
                 );
-                y_row[dx] = (((47 * r + 157 * g + 16 * b + 128) >> 8) + 16).clamp(16, 235) as u8;
+                y_row[dx] = Self::rgb_to_y_bt709(r, g, b, color_range_full);
             }
         }
     }
@@ -777,10 +818,12 @@ pub fn normalize_encoded_frame_with_headers(
 }
 
 /// Live Windows Media Foundation Video Encoder session (`IMFTransform`, supporting both Async
-/// hardware MFTs such as AMD AMF / NVIDIA NVENC / Intel QSV and synchronous fallback MFTs).
+/// hardware MFTs such as AMD AMF / NVIDIA NVENC / Intel QSV with optional D3D11 zero-copy
+/// `IMFDXGIDeviceManager` and synchronous fallback MFTs).
 pub struct MftHardwareEncoder {
     config: EncoderConfig,
     friendly_name: String,
+    is_hardware: bool,
     #[cfg(windows)]
     inner: windows_impl::MftEncoderInner,
 }
@@ -789,7 +832,7 @@ impl MftHardwareEncoder {
     pub fn open(config: EncoderConfig) -> Result<Self, EncoderError> {
         #[cfg(windows)]
         {
-            windows_impl::open_mft_encoder(config)
+            windows_impl::open_mft_encoder(config, None)
         }
         #[cfg(not(windows))]
         {
@@ -798,8 +841,33 @@ impl MftHardwareEncoder {
         }
     }
 
+    /// Opens an MFT encoder optionally bound to a shared D3D11 device via `IMFDXGIDeviceManager`
+    /// (`MFT_MESSAGE_SET_D3D_MANAGER`) for true zero-copy GPU NV12 texture encoding.
+    #[cfg(windows)]
+    pub fn open_with_d3d11(
+        config: EncoderConfig,
+        d3d11_device: Option<&windows::Win32::Graphics::Direct3D11::ID3D11Device>,
+    ) -> Result<Self, EncoderError> {
+        windows_impl::open_mft_encoder(config, d3d11_device)
+    }
+
     pub fn friendly_name(&self) -> &str {
         &self.friendly_name
+    }
+
+    pub fn is_hardware(&self) -> bool {
+        self.is_hardware
+    }
+
+    pub fn is_d3d11_zero_copy(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.inner.d3d_manager.is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
     }
 
     pub fn config(&self) -> &EncoderConfig {
@@ -817,6 +885,15 @@ impl MftHardwareEncoder {
         }
     }
 
+    /// Re-binds the `IMFDXGIDeviceManager` to a recreated D3D11 device after `DXGI_ERROR_ACCESS_LOST`.
+    #[cfg(windows)]
+    pub fn rebind_d3d11_device(
+        &mut self,
+        d3d11_device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+    ) -> bool {
+        windows_impl::rebind_d3d11_manager(&mut self.inner, d3d11_device)
+    }
+
     /// Requests an immediate on-demand IDR keyframe on the next encoded frame using
     /// `ICodecAPI::SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT(1))`.
     /// Gracefully returns `Ok(false)` if this MFT does not expose `ICodecAPI`.
@@ -828,6 +905,24 @@ impl MftHardwareEncoder {
         #[cfg(not(windows))]
         {
             Ok(false)
+        }
+    }
+
+    /// Dynamically updates encoder target bitrate (and tight VBV size) on the live MFT without
+    /// tearing down the session (used for loss/congestion adaptation).
+    pub fn update_bitrate_kbps(&mut self, bitrate_kbps: u32) -> bool {
+        let clamped = bitrate_kbps.clamp(1_000, 150_000);
+        if self.config.bitrate_kbps == clamped {
+            return true;
+        }
+        self.config.bitrate_kbps = clamped;
+        #[cfg(windows)]
+        {
+            windows_impl::update_mft_bitrate(&self.inner.transform, &self.config)
+        }
+        #[cfg(not(windows))]
+        {
+            false
         }
     }
 
@@ -853,7 +948,7 @@ impl MftHardwareEncoder {
         }
     }
 
-    /// Feeds one NV12 frame into the `IMFTransform` and drains ALL ready Annex-B frames
+    /// Feeds one CPU NV12 frame into the `IMFTransform` and drains ALL ready Annex-B frames
     /// (with VPS/SPS/PPS guaranteed on every IDR) so async MFT output queues never lag behind.
     pub fn encode_nv12_all(
         &mut self,
@@ -875,6 +970,51 @@ impl MftHardwareEncoder {
             Err(EncoderError::NoHardwareEncoder)
         }
     }
+
+    /// Zero-copy GPU path: feeds a D3D11 NV12 `ID3D11Texture2D` directly into the `IMFTransform`
+    /// via `MFCreateDXGISurfaceBuffer` and drains all ready Annex-B frames.
+    #[cfg(windows)]
+    pub fn encode_d3d11_nv12_all(
+        &mut self,
+        nv12_tex: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+        sample_time_100ns: i64,
+    ) -> Result<Vec<Vec<u8>>, EncoderError> {
+        windows_impl::encode_d3d11_nv12_all_samples(
+            &mut self.inner,
+            &self.config,
+            nv12_tex,
+            sample_time_100ns,
+        )
+    }
+
+    /// Drains any in-flight encoded frames already queued inside the async MFT (up to `max_wait`)
+    /// without feeding new input — prevents the last frame after minimizing an app from sitting
+    /// stuck in the MFT pipeline when the desktop turns static.
+    pub fn drain_ready_outputs(
+        &mut self,
+        max_wait: std::time::Duration,
+    ) -> Result<Vec<Vec<u8>>, EncoderError> {
+        #[cfg(windows)]
+        {
+            windows_impl::drain_ready_mft_outputs(&mut self.inner, &self.config, max_wait)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = max_wait;
+            Ok(Vec::new())
+        }
+    }
+
+    pub fn in_flight_frames(&self) -> usize {
+        #[cfg(windows)]
+        {
+            self.inner.in_flight
+        }
+        #[cfg(not(windows))]
+        {
+            0
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -886,25 +1026,29 @@ mod windows_impl {
     use std::sync::Once;
     use std::time::{Duration, Instant};
     use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
     use windows::Win32::Media::MediaFoundation::{
         CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate,
         CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQualityVsSpeed,
         CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
-        CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
-        ICodecAPI, IMFActivate, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform,
-        METransformHaveOutput, METransformNeedInput, MFCreateMediaType, MFCreateMemoryBuffer,
-        MFCreateSample, MFMediaType_Video, MFStartup, MFTEnumEx, MFVideoFormat_H264,
-        MFVideoFormat_HEVC, MFVideoFormat_NV12, MF_EVENT_FLAG_NO_WAIT, MF_E_NOTACCEPTING,
-        MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
-        MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-        MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER,
+        CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame,
+        CODECAPI_AVEncVideoMaxNumRefFrame, CODECAPI_AVEncVideoMaxQP, CODECAPI_AVEncVideoMinQP,
+        CODECAPI_AVLowLatencyMode, ICodecAPI, IMF2DBuffer, IMFActivate, IMFDXGIDeviceManager,
+        IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform, METransformHaveOutput,
+        METransformNeedInput, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer,
+        MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFStartup,
+        MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+        MF_EVENT_FLAG_NO_WAIT, MF_E_NOTACCEPTING, MF_E_NO_EVENTS_AVAILABLE,
+        MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
+        MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
+        MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER,
         MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
         MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC,
         MF_TRANSFORM_ASYNC_UNLOCK, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG,
         MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
         MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
         MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
-        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
+        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
         MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
         MFT_REGISTER_TYPE_INFO, MFSTARTUP_LITE, MF_VERSION,
     };
@@ -916,13 +1060,19 @@ mod windows_impl {
     const MFT_OUTPUT_STREAM_PROVIDES_SAMPLES_FLAG: u32 = MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32;
     const MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES_FLAG: u32 =
         MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32;
+    /// Maximum frames allowed in flight inside an async hardware MFT before waiting to drain,
+    /// preventing multi-frame internal buffering on AMF/NVENC/QSV.
+    const MAX_ASYNC_MFT_IN_FLIGHT: usize = 2;
 
     static MF_INIT: Once = Once::new();
 
     pub struct MftEncoderInner {
         pub transform: IMFTransform,
         pub event_gen: Option<IMFMediaEventGenerator>,
+        pub d3d_manager: Option<IMFDXGIDeviceManager>,
+        pub d3d_reset_token: u32,
         pub need_input_count: usize,
+        pub in_flight: usize,
         pub pending_outputs: VecDeque<Vec<u8>>,
         pub cached_param_sets: Option<Vec<u8>>,
         pub pending_header_prefix: Vec<u8>,
@@ -1126,9 +1276,11 @@ mod windows_impl {
             .SetUINT32(&MF_MT_INTERLACE_MODE, 2) // MFVideoInterlace_Progressive
             .map_err(|e| EncoderError::MediaFoundation(e.to_string()))?;
         let _ = out_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1));
-        // Tag explicit BT.709 limited-range colorimetry so VUI headers match our NV12 conversion
+        // Tag explicit BT.709 colorimetry (Full 0..255 or Limited 16..235) so VUI headers match
+        // our GPU VideoProcessor / CPU NV12 conversion 1:1.
+        let nominal_range: u32 = if config.color_range_full { 1 } else { 2 }; // 1=0_255, 2=16_235
         let _ = out_type.SetUINT32(&MF_MT_YUV_MATRIX, 1); // MFVideoTransferMatrix_BT709
-        let _ = out_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, 2); // MFNominalRange_16_235
+        let _ = out_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, nominal_range);
         let _ = out_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, 2); // MFVideoPrimaries_BT709
         let _ = out_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, 5); // MFVideoTransFunc_709
         if with_profile {
@@ -1147,6 +1299,7 @@ mod windows_impl {
         transform: &IMFTransform,
         config: &EncoderConfig,
     ) -> Result<(), EncoderError> {
+        let nominal_range: u32 = if config.color_range_full { 1 } else { 2 };
         // First try iterating MFT-advertised input types to find NV12 template.
         for idx in 0..32u32 {
             let Ok(avail) = transform.GetInputAvailableType(0, idx) else {
@@ -1159,7 +1312,7 @@ mod windows_impl {
                 let _ = avail.SetUINT32(&MF_MT_INTERLACE_MODE, 2);
                 let _ = avail.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1));
                 let _ = avail.SetUINT32(&MF_MT_YUV_MATRIX, 1); // BT.709
-                let _ = avail.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, 2); // 16-235
+                let _ = avail.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, nominal_range);
                 let _ = avail.SetUINT32(&MF_MT_VIDEO_PRIMARIES, 2); // BT.709
                 let _ = avail.SetUINT32(&MF_MT_TRANSFER_FUNCTION, 5); // 709
                 if transform.SetInputType(0, &avail, 0).is_ok() {
@@ -1188,7 +1341,7 @@ mod windows_impl {
             .map_err(|e| EncoderError::MediaFoundation(e.to_string()))?;
         let _ = in_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1));
         let _ = in_type.SetUINT32(&MF_MT_YUV_MATRIX, 1); // BT.709
-        let _ = in_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, 2); // 16-235
+        let _ = in_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, nominal_range);
         let _ = in_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, 2); // BT.709
         let _ = in_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, 5); // 709
 
@@ -1196,6 +1349,14 @@ mod windows_impl {
             .SetInputType(0, &in_type, 0)
             .map_err(|e| EncoderError::MediaFoundation(format!("SetInputType(NV12): {e}")))?;
         Ok(())
+    }
+
+    fn compute_tight_vbv_bytes(config: &EncoderConfig) -> u32 {
+        let mean_bps = config.bitrate_kbps.saturating_mul(1000).max(500_000);
+        let bytes_per_frame = mean_bps / 8 / config.fps.max(1);
+        // Tight 2-frame VBV (clamped 96 KB..512 KB) keeps scene-change IDRs sharp without
+        // emitting multi-megabyte UDP bursts that cause packet drops / bufferbloat.
+        bytes_per_frame.saturating_mul(2).clamp(96 * 1024, 512 * 1024)
     }
 
     unsafe fn apply_codec_api_tuning(transform: &IMFTransform, config: &EncoderConfig) {
@@ -1207,20 +1368,52 @@ mod windows_impl {
             let mean_bps = config.bitrate_kbps.saturating_mul(1000).max(500_000);
             let bitrate = VARIANT::from(mean_bps);
             let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &bitrate);
-            // Keep VBV tight (0.125s, clamped 128 KB..1 MB) so IDR frames stay sharp without
-            // emitting multi-megabyte bursts that inflate UDP transmission latency.
-            let max_bps = VARIANT::from(mean_bps.saturating_add(mean_bps / 4));
+            let max_bps = VARIANT::from(mean_bps.saturating_add(mean_bps / 5));
             let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &max_bps);
-            let vbv_bytes = VARIANT::from((mean_bps / 64).clamp(128 * 1024, 1024 * 1024));
+            let vbv_bytes = VARIANT::from(compute_tight_vbv_bytes(config));
             let _ = codec_api.SetValue(&CODECAPI_AVEncCommonBufferSize, &vbv_bytes);
-            // Balanced quality/speed (50/100) preserves crisp 2K text at high bitrate while
-            // avoiding AMD AMF Quality-preset lookahead and extra encode latency.
-            let qvs = VARIANT::from(50u32);
+            // Speed-biased low-latency preset (25/100) avoids NVENC/AMF/QSV lookahead and
+            // multi-frame reordering while keeping 2K/4K coding text razor-sharp at high bitrate.
+            let qvs = VARIANT::from(25u32);
             let _ = codec_api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &qvs);
-            let gop = VARIANT::from(config.fps.max(1).saturating_mul(2));
+            // Long GOP (300s): eliminate unsolicited 2-second IDR latency spikes and rely on
+            // explicit on-demand debounced ForceKeyFrame on connect / loss recovery.
+            let gop = VARIANT::from(config.fps.max(1).saturating_mul(300));
             let _ = codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &gop);
             let b_frames = VARIANT::from(0u32);
             let _ = codec_api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &b_frames);
+            let max_refs = VARIANT::from(config.max_ref_frames.clamp(1, 4));
+            let _ = codec_api.SetValue(&CODECAPI_AVEncVideoMaxNumRefFrame, &max_refs);
+            let min_qp = VARIANT::from(16u32);
+            let _ = codec_api.SetValue(&CODECAPI_AVEncVideoMinQP, &min_qp);
+            let max_qp = VARIANT::from(42u32);
+            let _ = codec_api.SetValue(&CODECAPI_AVEncVideoMaxQP, &max_qp);
+        }
+    }
+
+    pub fn update_mft_bitrate(transform: &IMFTransform, config: &EncoderConfig) -> bool {
+        unsafe {
+            let Ok(codec_api) = transform.cast::<ICodecAPI>() else {
+                return false;
+            };
+            let mean_bps = config.bitrate_kbps.saturating_mul(1000).max(500_000);
+            let max_bps = mean_bps.saturating_add(mean_bps / 5);
+            let vbv_bytes = compute_tight_vbv_bytes(config);
+            let ok1 = codec_api
+                .SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(mean_bps))
+                .is_ok();
+            let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(max_bps));
+            let _ = codec_api.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(vbv_bytes));
+            ok1
+        }
+    }
+
+    pub fn rebind_d3d11_manager(inner: &mut MftEncoderInner, dev: &ID3D11Device) -> bool {
+        unsafe {
+            let Some(ref mgr) = inner.d3d_manager else {
+                return false;
+            };
+            mgr.ResetDevice(dev, inner.d3d_reset_token).is_ok()
         }
     }
 
@@ -1243,6 +1436,7 @@ mod windows_impl {
     unsafe fn try_activate_and_configure(
         activate: &IMFActivate,
         config: &EncoderConfig,
+        d3d11_device: Option<&ID3D11Device>,
     ) -> Result<MftEncoderInner, EncoderError> {
         let transform: IMFTransform = activate
             .ActivateObject()
@@ -1271,6 +1465,26 @@ mod windows_impl {
             None
         };
 
+        // Optional D3D11 zero-copy binding via IMFDXGIDeviceManager (must be set before media types).
+        let mut d3d_manager: Option<IMFDXGIDeviceManager> = None;
+        let mut d3d_reset_token: u32 = 0;
+        if let Some(dev) = d3d11_device {
+            let mut mgr_opt: Option<IMFDXGIDeviceManager> = None;
+            let mut token = 0u32;
+            if MFCreateDXGIDeviceManager(&mut token, &mut mgr_opt).is_ok() {
+                if let Some(mgr) = mgr_opt {
+                    if mgr.ResetDevice(dev, token).is_ok()
+                        && transform
+                            .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr.as_raw() as usize)
+                            .is_ok()
+                    {
+                        d3d_manager = Some(mgr);
+                        d3d_reset_token = token;
+                    }
+                }
+            }
+        }
+
         // Best-effort low-latency codec tuning BEFORE media type negotiation (required by some MFTs).
         apply_codec_api_tuning(&transform, config);
 
@@ -1297,7 +1511,10 @@ mod windows_impl {
         Ok(MftEncoderInner {
             transform,
             event_gen,
+            d3d_manager,
+            d3d_reset_token,
             need_input_count: 0,
+            in_flight: 0,
             pending_outputs: VecDeque::new(),
             cached_param_sets,
             pending_header_prefix: Vec::new(),
@@ -1305,7 +1522,10 @@ mod windows_impl {
         })
     }
 
-    pub fn open_mft_encoder(config: EncoderConfig) -> Result<MftHardwareEncoder, EncoderError> {
+    pub fn open_mft_encoder(
+        config: EncoderConfig,
+        d3d11_device: Option<&ID3D11Device>,
+    ) -> Result<MftHardwareEncoder, EncoderError> {
         unsafe {
             let activates = enum_codec_activates(config.codec)?;
             if activates.is_empty() {
@@ -1313,14 +1533,31 @@ mod windows_impl {
             }
 
             let mut last_err: Option<EncoderError> = None;
-            for (friendly_name, activate, _is_hw) in activates {
-                match try_activate_and_configure(&activate, &config) {
+            for (friendly_name, activate, is_hw) in activates {
+                // On hardware MFTs with a capture D3D11 device, try zero-copy D3D11 first,
+                // then cleanly retry system-memory NV12 if the driver rejects D3D manager.
+                let dev_for_try = if is_hw { d3d11_device } else { None };
+                match try_activate_and_configure(&activate, &config, dev_for_try) {
                     Ok(inner) => {
                         return Ok(MftHardwareEncoder {
                             config,
                             friendly_name,
+                            is_hardware: is_hw,
                             inner,
                         });
+                    }
+                    Err(e) if dev_for_try.is_some() => {
+                        if let Ok(inner) = try_activate_and_configure(&activate, &config, None) {
+                            return Ok(MftHardwareEncoder {
+                                config,
+                                friendly_name,
+                                is_hardware: is_hw,
+                                inner,
+                            });
+                        }
+                        last_err = Some(EncoderError::MediaFoundation(format!(
+                            "{friendly_name}: {e}"
+                        )));
                     }
                     Err(e) => {
                         last_err = Some(EncoderError::MediaFoundation(format!(
@@ -1344,6 +1581,32 @@ mod windows_impl {
                 .SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &force_idr)
                 .is_ok()
         }
+    }
+
+    unsafe fn build_d3d11_input_sample(
+        config: &EncoderConfig,
+        nv12_tex: &ID3D11Texture2D,
+        sample_time_100ns: i64,
+    ) -> Result<IMFSample, EncoderError> {
+        let sample: IMFSample = MFCreateSample()
+            .map_err(|e| EncoderError::MediaFoundation(format!("MFCreateSample(D3D11): {e}")))?;
+        let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, nv12_tex, 0, false)
+            .map_err(|e| EncoderError::MediaFoundation(format!("MFCreateDXGISurfaceBuffer: {e}")))?;
+        // Set CurrentLength via IMF2DBuffer::GetContiguousLength so AMD AMF / Intel QSV accept it.
+        if let Ok(buf2d) = buffer.cast::<IMF2DBuffer>() {
+            if let Ok(contig_len) = buf2d.GetContiguousLength() {
+                let _ = buffer.SetCurrentLength(contig_len);
+            }
+        }
+        sample
+            .AddBuffer(&buffer)
+            .map_err(|e| EncoderError::MediaFoundation(format!("AddBuffer(D3D11): {e}")))?;
+        sample
+            .SetSampleTime(sample_time_100ns)
+            .map_err(|e| EncoderError::MediaFoundation(format!("SetSampleTime(D3D11): {e}")))?;
+        let duration = 10_000_000i64 / (config.fps.max(1) as i64);
+        let _ = sample.SetSampleDuration(duration);
+        Ok(sample)
     }
 
     unsafe fn build_input_sample(
@@ -1479,6 +1742,7 @@ mod windows_impl {
                         }
                         ME_TRANSFORM_HAVE_OUTPUT => {
                             if let Some(bytes) = pull_output_sample(&inner.transform)? {
+                                inner.in_flight = inner.in_flight.saturating_sub(1);
                                 inner.pending_outputs.push_back(bytes);
                             }
                         }
@@ -1515,6 +1779,74 @@ mod windows_impl {
         )
     }
 
+    unsafe fn submit_and_drain_sample(
+        inner: &mut MftEncoderInner,
+        config: &EncoderConfig,
+        sample: &IMFSample,
+    ) -> Result<Vec<Vec<u8>>, EncoderError> {
+        if inner.event_gen.is_some() {
+            // Async MFT path with bounded in-flight depth (<= MAX_ASYNC_MFT_IN_FLIGHT = 2):
+            // 1. Drain any already-ready events first without waiting.
+            drain_async_events(inner, Duration::ZERO, false, false)?;
+
+            // 2. If pipeline is full or MFT hasn't requested input yet, wait briefly (<= 12ms)
+            //    for output/need-input rather than stalling 50ms or piling up 4..6 frames inside MFT.
+            if inner.in_flight >= MAX_ASYNC_MFT_IN_FLIGHT {
+                drain_async_events(inner, Duration::from_millis(12), false, true)?;
+            }
+            if inner.need_input_count == 0 {
+                drain_async_events(inner, Duration::from_millis(12), true, false)?;
+            }
+
+            // 3. Feed input sample only if MFT requested input and pipeline has headroom.
+            if inner.need_input_count > 0 && inner.in_flight < MAX_ASYNC_MFT_IN_FLIGHT {
+                inner.need_input_count -= 1;
+                inner
+                    .transform
+                    .ProcessInput(0, sample, 0)
+                    .map_err(|e| EncoderError::MediaFoundation(format!("ProcessInput: {e}")))?;
+                inner.in_flight += 1;
+            }
+
+            // 4. Drain ALL ready outputs (waiting briefly <= 12ms if none ready yet).
+            if inner.pending_outputs.is_empty() && inner.in_flight > 0 {
+                drain_async_events(inner, Duration::from_millis(12), false, true)?;
+            } else {
+                drain_async_events(inner, Duration::ZERO, false, false)?;
+            }
+        } else {
+            // Sync MFT path:
+            if let Err(e) = inner.transform.ProcessInput(0, sample, 0) {
+                if e.code() == MF_E_NOTACCEPTING {
+                    if let Some(bytes) = pull_output_sample(&inner.transform)? {
+                        inner.in_flight = inner.in_flight.saturating_sub(1);
+                        inner.pending_outputs.push_back(bytes);
+                    }
+                    inner.transform.ProcessInput(0, sample, 0).map_err(|e2| {
+                        EncoderError::MediaFoundation(format!("ProcessInput(retry): {e2}"))
+                    })?;
+                    inner.in_flight += 1;
+                } else {
+                    return Err(EncoderError::MediaFoundation(format!("ProcessInput: {e}")));
+                }
+            } else {
+                inner.in_flight += 1;
+            }
+            while let Some(bytes) = pull_output_sample(&inner.transform)? {
+                inner.in_flight = inner.in_flight.saturating_sub(1);
+                inner.pending_outputs.push_back(bytes);
+            }
+        }
+
+        let mut results = Vec::new();
+        while let Some(raw) = inner.pending_outputs.pop_front() {
+            if let Some(norm) = normalize_queued_output(inner, config.codec, raw) {
+                results.push(norm);
+            }
+        }
+        Ok(results)
+    }
+
     pub fn encode_nv12_all_samples(
         inner: &mut MftEncoderInner,
         config: &EncoderConfig,
@@ -1523,50 +1855,36 @@ mod windows_impl {
     ) -> Result<Vec<Vec<u8>>, EncoderError> {
         unsafe {
             let sample = build_input_sample(config, nv12, sample_time_100ns)?;
+            submit_and_drain_sample(inner, config, &sample)
+        }
+    }
 
+    pub fn encode_d3d11_nv12_all_samples(
+        inner: &mut MftEncoderInner,
+        config: &EncoderConfig,
+        nv12_tex: &ID3D11Texture2D,
+        sample_time_100ns: i64,
+    ) -> Result<Vec<Vec<u8>>, EncoderError> {
+        unsafe {
+            let sample = build_d3d11_input_sample(config, nv12_tex, sample_time_100ns)?;
+            submit_and_drain_sample(inner, config, &sample)
+        }
+    }
+
+    pub fn drain_ready_mft_outputs(
+        inner: &mut MftEncoderInner,
+        config: &EncoderConfig,
+        max_wait: Duration,
+    ) -> Result<Vec<Vec<u8>>, EncoderError> {
+        unsafe {
             if inner.event_gen.is_some() {
-                // Async MFT path:
-                // 1. Wait/poll for METransformNeedInput while draining any pending METransformHaveOutput.
-                if inner.need_input_count == 0 {
-                    drain_async_events(inner, Duration::from_millis(50), true, false)?;
-                } else {
-                    drain_async_events(inner, Duration::ZERO, false, false)?;
-                }
-
-                // 2. Feed input sample once the MFT requested input.
-                if inner.need_input_count > 0 {
-                    inner.need_input_count -= 1;
-                    inner
-                        .transform
-                        .ProcessInput(0, &sample, 0)
-                        .map_err(|e| EncoderError::MediaFoundation(format!("ProcessInput: {e}")))?;
-                }
-
-                // 3. Drain ALL ready output events (briefly waiting if no output queued yet).
-                if inner.pending_outputs.is_empty() {
-                    drain_async_events(inner, Duration::from_millis(25), false, true)?;
-                } else {
-                    drain_async_events(inner, Duration::ZERO, false, false)?;
-                }
+                drain_async_events(inner, max_wait, false, true)?;
             } else {
-                // Sync MFT path:
-                if let Err(e) = inner.transform.ProcessInput(0, &sample, 0) {
-                    if e.code() == MF_E_NOTACCEPTING {
-                        if let Some(bytes) = pull_output_sample(&inner.transform)? {
-                            inner.pending_outputs.push_back(bytes);
-                        }
-                        inner.transform.ProcessInput(0, &sample, 0).map_err(|e2| {
-                            EncoderError::MediaFoundation(format!("ProcessInput(retry): {e2}"))
-                        })?;
-                    } else {
-                        return Err(EncoderError::MediaFoundation(format!("ProcessInput: {e}")));
-                    }
-                }
                 while let Some(bytes) = pull_output_sample(&inner.transform)? {
+                    inner.in_flight = inner.in_flight.saturating_sub(1);
                     inner.pending_outputs.push_back(bytes);
                 }
             }
-
             let mut results = Vec::new();
             while let Some(raw) = inner.pending_outputs.pop_front() {
                 if let Some(norm) = normalize_queued_output(inner, config.codec, raw) {
@@ -1798,6 +2116,67 @@ mod tests {
     }
 
     #[test]
+    fn bt709_limited_and_full_range_color_matrix_invariants_hold() {
+        let mut scratch = Nv12ScalerScratch::new();
+        let mut nv12_lim = Vec::new();
+        let mut nv12_full = Vec::new();
+
+        // Helper: 4x4 uniform BGRA patch -> returns (Y, U, V)
+        let eval = |r: u8, g: u8, b: u8, full: bool, sc: &mut Nv12ScalerScratch, out: &mut Vec<u8>| -> (u8, u8, u8) {
+            let mut bgra = vec![0u8; 4 * 4 * 4];
+            for px in bgra.chunks_exact_mut(4) {
+                px[0] = b;
+                px[1] = g;
+                px[2] = r;
+                px[3] = 255;
+            }
+            sc.convert_into_with_range(&bgra, 4, 4, 4, 4, full, out);
+            (out[0], out[16], out[17])
+        };
+
+        // Pure black (0, 0, 0)
+        assert_eq!(eval(0, 0, 0, false, &mut scratch, &mut nv12_lim), (16, 128, 128));
+        assert_eq!(eval(0, 0, 0, true, &mut scratch, &mut nv12_full), (0, 128, 128));
+
+        // Pure white (255, 255, 255)
+        assert_eq!(eval(255, 255, 255, false, &mut scratch, &mut nv12_lim), (235, 128, 128));
+        assert_eq!(eval(255, 255, 255, true, &mut scratch, &mut nv12_full), (255, 128, 128));
+
+        // Primary Red (255, 0, 0): BT.709 Limited Y≈63, U≈102, V≈240; Full Y≈54, U≈99, V≈255
+        let (yr_l, ur_l, vr_l) = eval(255, 0, 0, false, &mut scratch, &mut nv12_lim);
+        assert!((yr_l as i32 - 63).abs() <= 1, "Limited red Y={yr_l}");
+        assert!((ur_l as i32 - 102).abs() <= 1, "Limited red U={ur_l}");
+        assert!((vr_l as i32 - 240).abs() <= 1, "Limited red V={vr_l}");
+
+        let (yr_f, ur_f, vr_f) = eval(255, 0, 0, true, &mut scratch, &mut nv12_full);
+        assert!((yr_f as i32 - 54).abs() <= 1, "Full red Y={yr_f}");
+        assert!((ur_f as i32 - 99).abs() <= 1, "Full red U={ur_f}");
+        assert!((vr_f as i32 - 255).abs() <= 1, "Full red V={vr_f}");
+
+        // Primary Green (0, 255, 0): BT.709 Limited Y≈173, U≈42, V≈26; Full Y≈182, U≈30, V≈12
+        let (yg_l, ug_l, vg_l) = eval(0, 255, 0, false, &mut scratch, &mut nv12_lim);
+        assert!((yg_l as i32 - 173).abs() <= 1, "Limited green Y={yg_l}");
+        assert!((ug_l as i32 - 42).abs() <= 1, "Limited green U={ug_l}");
+        assert!((vg_l as i32 - 26).abs() <= 1, "Limited green V={vg_l}");
+
+        let (yg_f, ug_f, vg_f) = eval(0, 255, 0, true, &mut scratch, &mut nv12_full);
+        assert!((yg_f as i32 - 182).abs() <= 1, "Full green Y={yg_f}");
+        assert!((ug_f as i32 - 30).abs() <= 1, "Full green U={ug_f}");
+        assert!((vg_f as i32 - 12).abs() <= 1, "Full green V={vg_f}");
+
+        // Primary Blue (0, 0, 255): BT.709 Limited Y≈32, U≈240, V≈118; Full Y≈18, U≈255, V≈116
+        let (yb_l, ub_l, vb_l) = eval(0, 0, 255, false, &mut scratch, &mut nv12_lim);
+        assert!((yb_l as i32 - 32).abs() <= 1, "Limited blue Y={yb_l}");
+        assert!((ub_l as i32 - 240).abs() <= 1, "Limited blue U={ub_l}");
+        assert!((vb_l as i32 - 118).abs() <= 1, "Limited blue V={vb_l}");
+
+        let (yb_f, ub_f, vb_f) = eval(0, 0, 255, true, &mut scratch, &mut nv12_full);
+        assert!((yb_f as i32 - 18).abs() <= 1, "Full blue Y={yb_f}");
+        assert!((ub_f as i32 - 255).abs() <= 1, "Full blue U={ub_f}");
+        assert!((vb_f as i32 - 116).abs() <= 1, "Full blue V={vb_f}");
+    }
+
+    #[test]
     fn live_windows_mft_hardware_encoder_enumeration_succeeds() {
         let mfts = enumerate_hardware_encoders().unwrap();
         let caps = probe_host_encoder_capabilities();
@@ -1842,6 +2221,8 @@ mod tests {
                 fps: 60,
                 bitrate_kbps: 8_000,
                 hdr_10bit: false,
+                color_range_full: false,
+                max_ref_frames: 1,
             };
             let mut enc = MftHardwareEncoder::open(cfg)
                 .unwrap_or_else(|e| panic!("MftHardwareEncoder::open({codec:?}) failed: {e}"));

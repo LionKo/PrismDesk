@@ -75,7 +75,7 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
         }
     }
     if ([string]::IsNullOrWhiteSpace($Version)) {
-        $Version = '0.1.6'
+        $Version = '0.1.7'
     }
 }
 $distDir = Join-Path $installerRoot 'dist'
@@ -354,6 +354,16 @@ Copy-Item -LiteralPath $serviceExe -Destination (Join-Path $stagingDir 'PrismDes
 if ($null -ne $netExe) {
     Write-Host "  Network engine : $netExe"
     Copy-Item -LiteralPath $netExe -Destination (Join-Path $stagingDir 'prismdesk-net.exe') -Force
+    $wintunCandidates = @(
+        (Join-Path (Split-Path -Parent $netExe) 'wintun.dll'),
+        (Join-Path $repoRoot 'core-net\wintun.dll'),
+        (Join-Path $repoRoot 'target\x86_64-pc-windows-gnullvm\release\wintun.dll')
+    )
+    $wintunDll = Select-NewestExistingBinary -Candidates $wintunCandidates
+    if ($null -ne $wintunDll) {
+        Write-Host "  Wintun driver  : $wintunDll"
+        Copy-Item -LiteralPath $wintunDll -Destination (Join-Path $stagingDir 'wintun.dll') -Force
+    }
 } else {
     Write-Host '  Network engine : not found (embedded tsnet login will require system Tailscale fallback)' -ForegroundColor Yellow
 }
@@ -460,6 +470,11 @@ $stagedNetExe = Join-Path $stagingDir 'prismdesk-net.exe'
 if (Test-Path -LiteralPath $stagedNetExe -PathType Leaf) {
     $netHash = (Get-FileHash -LiteralPath $stagedNetExe -Algorithm SHA256).Hash.ToLowerInvariant()
     $sumsArray += "$netHash  prismdesk-net.exe"
+}
+$stagedWintunDll = Join-Path $stagingDir 'wintun.dll'
+if (Test-Path -LiteralPath $stagedWintunDll -PathType Leaf) {
+    $wintunHash = (Get-FileHash -LiteralPath $stagedWintunDll -Algorithm SHA256).Hash.ToLowerInvariant()
+    $sumsArray += "$wintunHash  wintun.dll"
 }
 $sumsLines = $sumsArray -join "`n"
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)

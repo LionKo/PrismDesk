@@ -2,12 +2,17 @@ pub mod audio;
 pub mod audio_privacy;
 pub mod capture;
 pub mod cert;
+pub mod clipboard;
+pub mod cursor;
 pub mod encoder;
 pub mod enet_server;
+pub mod fec;
+pub mod files;
 pub mod input;
 pub mod input_guard;
 pub mod ipc;
 pub mod log_ring;
+pub mod net_tun;
 pub mod nvhttp;
 pub mod power;
 pub mod privacy;
@@ -20,10 +25,13 @@ pub mod vda;
 
 use crate::audio_privacy::AudioPrivacyManager;
 use crate::cert::{load_host_settings, HostIdentity, PairingManager};
+use crate::clipboard::HostClipboardManager;
 use crate::encoder::{probe_host_encoder_capabilities, HostEncoderCapabilities};
+use crate::files::SharedDownloadRegistry;
 use crate::input_guard::LocalInputGuard;
 use crate::ipc::{HostStatusSnapshot, DEFAULT_PIPE_NAME};
 use crate::log_ring::HostLogRing;
+use crate::net_tun::EmbeddedTunSupervisor;
 use crate::nvhttp::{
     build_tls_acceptor, default_tailscale_verifier, serve_http, serve_https, NvHttpState,
 };
@@ -95,7 +103,10 @@ pub struct HostEngine {
     pub vda: Arc<VirtualDisplayManager>,
     pub privacy: Arc<HostPrivacyCoordinator>,
     pub sessions: StreamingSessionManager,
+    pub clipboard: HostClipboardManager,
+    pub downloads: SharedDownloadRegistry,
     pub logs: HostLogRing,
+    pub tun_supervisor: Arc<EmbeddedTunSupervisor>,
     auto_pair_same_tailnet: Arc<AtomicBool>,
     listeners: Mutex<Option<StreamingListenersHandle>>,
 }
@@ -177,6 +188,11 @@ impl HostEngine {
             ),
         );
 
+        let tun_supervisor = Arc::new(EmbeddedTunSupervisor::new(
+            config.data_dir.clone(),
+            logs.clone(),
+        ));
+
         Ok(Self {
             config,
             hostname,
@@ -186,7 +202,10 @@ impl HostEngine {
             vda,
             privacy,
             sessions,
+            clipboard: HostClipboardManager::new(),
+            downloads: SharedDownloadRegistry::new(),
             logs,
+            tun_supervisor,
             auto_pair_same_tailnet: Arc::new(AtomicBool::new(
                 initial_settings.auto_pair_same_tailnet,
             )),
@@ -287,6 +306,8 @@ impl HostEngine {
             vda: self.vda.clone(),
             privacy: self.privacy.clone(),
             sessions: self.sessions.clone(),
+            clipboard: self.clipboard.clone(),
+            downloads: self.downloads.clone(),
             logs: self.logs.clone(),
             pair_wait_timeout_secs: self.config.pair_wait_timeout_secs,
             auto_pair_same_tailnet: self.auto_pair_same_tailnet.clone(),
@@ -402,6 +423,7 @@ impl HostEngine {
             encoder_caps: self.encoder_caps.clone(),
             paired_clients: self.pairing.list_paired_clients(),
             pending_pair_requests: self.pairing.list_pending_requests(),
+            stream_telemetry: self.sessions.stream_telemetry_snapshot(),
         }
     }
 }

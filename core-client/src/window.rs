@@ -10,16 +10,21 @@
 //! - Closing the streaming window disconnects ONLY the local session (`LiStopConnection`),
 //!   leaving both the remote host app and `PrismDesk.exe` (in tray/dashboard) alive.
 
+use crate::cursor::RemoteCursorSnapshot;
 use crate::decoder::{compute_aspect_fit_rect, DecoderMetrics};
 use crate::ffi;
+use crate::gamestream::RemoteDisplayInfo;
 use crate::hud::{HudButton, HudLayout, HudState, HudVisibilityMode, HudVisualState};
 use crate::input::{InputState, LocalShortcutAction};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
+#[cfg(windows)]
+use crate::cursor::win32_cursor::RemoteCursorCache;
 #[cfg(windows)]
 use windows::core::PCWSTR;
 #[cfg(windows)]
@@ -27,9 +32,9 @@ use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, W
 #[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
-    FillRect, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromWindow, SelectObject,
-    SetBkMode, SetTextColor, DT_CENTER, DT_SINGLELINE, DT_VCENTER, FW_MEDIUM, HBRUSH, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT, TRANSPARENT,
+    FillRect, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromWindow, ScreenToClient,
+    SelectObject, SetBkMode, SetTextColor, DT_CENTER, DT_SINGLELINE, DT_VCENTER, FW_MEDIUM, HBRUSH,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT, TRANSPARENT,
 };
 #[cfg(windows)]
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -39,21 +44,24 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TRACKMOUSEEVENT, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_RCONTROL, VK_RMENU, VK_RSHIFT,
 };
 #[cfg(windows)]
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetParent,
     GetWindowLongPtrW, GetWindowRect, KillTimer, LoadCursorW, MessageBoxW, PostMessageW,
     PostQuitMessage, RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, GWLP_USERDATA, GWL_STYLE, HWND_TOP,
-    IDC_ARROW, IDC_HAND, IDYES, MA_NOACTIVATE, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MF_CHECKED,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SC_KEYMENU, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOOWNERZORDER, SW_SHOW, SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TPM_TOPALIGN, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WINDOW_EX_STYLE, WS_CHILD,
-    WS_CLIPCHILDREN, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, GWLP_USERDATA, GWL_STYLE, HCURSOR,
+    HWND_TOP, IDC_ARROW, IDC_HAND, IDYES, MA_NOACTIVATE, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO,
+    MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SC_KEYMENU, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SW_SHOW, SW_SHOWNOACTIVATE, TPM_LEFTALIGN,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WM_CAPTURECHANGED, WM_CLOSE,
+    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSCOMMAND,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW,
+    WINDOW_EX_STYLE, WS_CHILD, WS_CLIPCHILDREN, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    WS_VISIBLE,
 };
 
 /// Context menu command IDs for the HUD `···` / right-click menu.
@@ -67,10 +75,66 @@ const HUD_MENU_PIN: u32 = 4003;
 const HUD_MENU_CAPTURE_SYS_KEYS: u32 = 4004;
 #[cfg(windows)]
 const HUD_MENU_DISCONNECT: u32 = 4005;
+#[cfg(windows)]
+const HUD_MENU_SAS: u32 = 4006;
+#[cfg(windows)]
+const HUD_MENU_UPLOAD_FILES: u32 = 4007;
+#[cfg(windows)]
+const HUD_MENU_DOWNLOAD_COPIED: u32 = 4008;
+#[cfg(windows)]
+const HUD_MENU_CLIPBOARD_SYNC: u32 = 4009;
+#[cfg(windows)]
+const HUD_MENU_LOCAL_IME: u32 = 4010;
+#[cfg(windows)]
+const HUD_MENU_PERF_HUD: u32 = 4011;
+#[cfg(windows)]
+const HUD_MENU_DISPLAY_BASE: u32 = 4100;
+#[cfg(windows)]
+const HUD_MENU_DISPLAY_MAX: u32 = 4132;
 
-/// Win32 `WM_MOUSELEAVE` message ID (`0x02A3`).
+/// Win32 message IDs not exported in all windows crate versions.
 #[cfg(windows)]
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+#[cfg(windows)]
+const WM_IME_COMPOSITION_MSG: u32 = 0x010F;
+#[cfg(windows)]
+const WM_DROPFILES_MSG: u32 = 0x0233;
+#[cfg(windows)]
+const WM_DPICHANGED_MSG: u32 = 0x02E0;
+#[cfg(windows)]
+const WM_APP_CURSOR_UPDATE: u32 = 0x8001;
+#[cfg(windows)]
+const HTCLIENT_CODE: u16 = 1;
+#[cfg(windows)]
+const GCS_RESULTSTR: u32 = 0x0800;
+
+#[cfg(windows)]
+#[link(name = "imm32")]
+extern "system" {
+    fn ImmAssociateContext(hwnd: *mut std::ffi::c_void, himc: isize) -> isize;
+    fn ImmGetContext(hwnd: *mut std::ffi::c_void) -> isize;
+    fn ImmReleaseContext(hwnd: *mut std::ffi::c_void, himc: isize) -> i32;
+    fn ImmGetCompositionStringW(
+        himc: isize,
+        index: u32,
+        lpbuf: *mut std::ffi::c_void,
+        dwbuflen: u32,
+    ) -> i32;
+}
+
+/// Callback bundle wired by `session.rs` into the native Win32 streaming window.
+pub struct StreamWindowCallbacks {
+    pub on_resize: Arc<dyn Fn(u32, u32) + Send + Sync>,
+    pub on_disconnect: Arc<dyn Fn() + Send + Sync>,
+    pub on_toggle_privacy: Arc<dyn Fn(bool) + Send + Sync>,
+    pub on_remote_lock: Arc<dyn Fn() + Send + Sync>,
+    pub on_remote_shutdown: Arc<dyn Fn() + Send + Sync>,
+    pub on_remote_sas: Arc<dyn Fn() + Send + Sync>,
+    pub on_select_display: Arc<dyn Fn(String) + Send + Sync>,
+    pub on_upload_files: Arc<dyn Fn(Vec<PathBuf>) + Send + Sync>,
+    pub on_download_copied_files: Arc<dyn Fn() + Send + Sync>,
+    pub log_fn: Arc<dyn Fn(&str) + Send + Sync>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -90,6 +154,8 @@ pub struct StreamWindowConfig {
     pub fps: u32,
     pub window_mode: StreamWindowMode,
     pub capture_sys_keys: bool,
+    pub show_perf_hud: bool,
+    pub absolute_mouse: bool,
 }
 
 pub struct StreamWindowHandle {
@@ -97,8 +163,13 @@ pub struct StreamWindowHandle {
     hud_hwnd_raw: Arc<AtomicIsize>,
     closed: Arc<AtomicBool>,
     first_frame_presented: Arc<AtomicBool>,
+    cached_vid_w: Arc<AtomicU32>,
+    cached_vid_h: Arc<AtomicU32>,
     created_at: Instant,
     hud_state: Arc<Mutex<HudState>>,
+    pending_cursor: Arc<Mutex<Option<RemoteCursorSnapshot>>>,
+    remote_displays: Arc<Mutex<(Option<String>, Vec<RemoteDisplayInfo>)>>,
+    clipboard_sync_enabled: Arc<AtomicBool>,
     join_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -140,8 +211,21 @@ impl StreamWindowHandle {
         if metrics.frames_rendered > 0 {
             self.mark_frame_presented();
         }
+        if metrics.decoded_width >= 16 && metrics.decoded_height >= 16 {
+            self.cached_vid_w
+                .store(metrics.decoded_width, Ordering::Relaxed);
+            self.cached_vid_h
+                .store(metrics.decoded_height, Ordering::Relaxed);
+        }
         if let Ok(mut h) = self.hud_state.lock() {
             h.live_fps = metrics.current_fps;
+            h.host_processing_ms = metrics.host_processing_ms;
+            h.queue_ms = metrics.queue_ms;
+            h.decode_ms = metrics.decode_ms;
+            h.render_ms = metrics.render_ms;
+            h.pending_frames = metrics.pending_frames;
+            h.received_bitrate_kbps = metrics.received_bitrate_kbps;
+            h.frames_dropped = metrics.frames_dropped;
             if metrics.decoded_width >= 16 && metrics.decoded_height >= 16 {
                 h.width = metrics.decoded_width;
                 h.height = metrics.decoded_height;
@@ -186,6 +270,53 @@ impl StreamWindowHandle {
             }
         }
         self.invalidate_hud();
+    }
+
+    /// Displays a transient action feedback badge on the HUD (e.g. `"已切屏"`, `"传文件中"`, `"已发送CAD"`).
+    pub fn show_action_feedback(&self, label: &str, is_error: bool) {
+        let now_ms = self.created_at.elapsed().as_millis() as u64;
+        if let Ok(mut h) = self.hud_state.lock() {
+            h.set_action_feedback(label, is_error, now_ms);
+            h.peek_for_feedback(now_ms);
+        }
+        self.invalidate_hud();
+    }
+
+    /// Pushes a newly received remote cursor shape snapshot to the native Win32 window thread.
+    pub fn update_remote_cursor(&self, snap: RemoteCursorSnapshot) {
+        if let Ok(mut slot) = self.pending_cursor.lock() {
+            *slot = Some(snap);
+        }
+        #[cfg(windows)]
+        {
+            let raw = self.hwnd_raw.load(Ordering::Acquire);
+            if raw != 0 {
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(raw as *mut _),
+                        WM_APP_CURSOR_UPDATE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Updates the cached list of remote displays shown in the HUD `切换显示器` submenu.
+    pub fn update_remote_displays(
+        &self,
+        active_output: Option<String>,
+        displays: Vec<RemoteDisplayInfo>,
+    ) {
+        if let Ok(mut slot) = self.remote_displays.lock() {
+            *slot = (active_output, displays);
+        }
+    }
+
+    /// Returns the shared toggle controlling bidirectional clipboard synchronization.
+    pub fn clipboard_sync_flag(&self) -> Arc<AtomicBool> {
+        self.clipboard_sync_enabled.clone()
     }
 
     /// Updates HUD privacy state and displays brief badge feedback after a live privacy toggle RPC.
@@ -248,18 +379,24 @@ struct WindowContext {
     dpi_scale: f32,
     hud_tracking_mouse: bool,
     last_hud_visual: HudVisualState,
+    last_hud_show_perf: bool,
     last_hud_parent_w: i32,
     last_rtt_poll_ms: u64,
     is_fullscreen: bool,
     saved_windowed_rect: RECT,
     buttons_held_mask: u8,
+    absolute_mouse: bool,
+    last_mouse_xy: Option<(i32, i32)>,
+    cached_vid_w: Arc<AtomicU32>,
+    cached_vid_h: Arc<AtomicU32>,
     first_frame_presented: Arc<AtomicBool>,
-    on_resize: Arc<dyn Fn(u32, u32) + Send + Sync>,
-    on_disconnect: Arc<dyn Fn() + Send + Sync>,
-    on_toggle_privacy: Arc<dyn Fn(bool) + Send + Sync>,
-    on_remote_lock: Arc<dyn Fn() + Send + Sync>,
-    on_remote_shutdown: Arc<dyn Fn() + Send + Sync>,
-    log_fn: Arc<dyn Fn(&str) + Send + Sync>,
+    pending_cursor: Arc<Mutex<Option<RemoteCursorSnapshot>>>,
+    cursor_cache: RemoteCursorCache,
+    remote_displays: Arc<Mutex<(Option<String>, Vec<RemoteDisplayInfo>)>>,
+    clipboard_sync_enabled: Arc<AtomicBool>,
+    saved_himc: isize,
+    local_ime_mode: bool,
+    callbacks: StreamWindowCallbacks,
     forward_input: Arc<AtomicBool>,
 }
 
@@ -278,27 +415,26 @@ const HUD_TIMER_INTERVAL_MS: u32 = 100;
 const HUD_RTT_POLL_INTERVAL_MS: u64 = 500;
 
 /// Spawns a dedicated Win32 message-loop thread creating the native streaming window + HUD child bar.
-#[allow(clippy::too_many_arguments)]
 pub fn spawn_stream_window(
     config: StreamWindowConfig,
     forward_input: Arc<AtomicBool>,
-    on_resize: Arc<dyn Fn(u32, u32) + Send + Sync>,
-    on_disconnect: Arc<dyn Fn() + Send + Sync>,
-    on_toggle_privacy: Arc<dyn Fn(bool) + Send + Sync>,
-    on_remote_lock: Arc<dyn Fn() + Send + Sync>,
-    on_remote_shutdown: Arc<dyn Fn() + Send + Sync>,
-    log_fn: Arc<dyn Fn(&str) + Send + Sync>,
+    callbacks: StreamWindowCallbacks,
 ) -> Result<StreamWindowHandle, String> {
     let hwnd_raw = Arc::new(AtomicIsize::new(0));
     let hud_hwnd_raw = Arc::new(AtomicIsize::new(0));
     let closed = Arc::new(AtomicBool::new(false));
     let first_frame_presented = Arc::new(AtomicBool::new(false));
+    let cached_vid_w = Arc::new(AtomicU32::new(config.width.max(16)));
+    let cached_vid_h = Arc::new(AtomicU32::new(config.height.max(16)));
+    let pending_cursor = Arc::new(Mutex::new(None));
+    let remote_displays = Arc::new(Mutex::new((None, Vec::new())));
+    let clipboard_sync_enabled = Arc::new(AtomicBool::new(true));
     let created_at = Instant::now();
     let is_fs = matches!(
         config.window_mode,
         StreamWindowMode::Borderless | StreamWindowMode::Fullscreen
     );
-    let hud_state = Arc::new(Mutex::new(HudState::new(
+    let mut initial_hud = HudState::new(
         config.host_name.clone(),
         config.codec_label.clone(),
         config.width,
@@ -306,7 +442,9 @@ pub fn spawn_stream_window(
         config.fps,
         is_fs,
         config.capture_sys_keys,
-    )));
+    );
+    initial_hud.show_perf_hud = config.show_perf_hud;
+    let hud_state = Arc::new(Mutex::new(initial_hud));
 
     #[cfg(windows)]
     {
@@ -315,7 +453,12 @@ pub fn spawn_stream_window(
         let hud_hwnd_raw_bg = hud_hwnd_raw.clone();
         let closed_bg = closed.clone();
         let first_frame_bg = first_frame_presented.clone();
+        let cached_w_bg = cached_vid_w.clone();
+        let cached_h_bg = cached_vid_h.clone();
         let hud_bg = hud_state.clone();
+        let pending_cursor_bg = pending_cursor.clone();
+        let remote_displays_bg = remote_displays.clone();
+        let clipboard_sync_bg = clipboard_sync_enabled.clone();
 
         let join_handle = thread::Builder::new()
             .name("prismdesk-stream-window".to_string())
@@ -326,12 +469,12 @@ pub fn spawn_stream_window(
                     created_at,
                     forward_input,
                     first_frame_bg,
-                    on_resize,
-                    on_disconnect,
-                    on_toggle_privacy,
-                    on_remote_lock,
-                    on_remote_shutdown,
-                    log_fn,
+                    cached_w_bg,
+                    cached_h_bg,
+                    pending_cursor_bg,
+                    remote_displays_bg,
+                    clipboard_sync_bg,
+                    callbacks,
                     hwnd_raw_bg,
                     hud_hwnd_raw_bg,
                     closed_bg,
@@ -350,30 +493,32 @@ pub fn spawn_stream_window(
             hud_hwnd_raw,
             closed,
             first_frame_presented,
+            cached_vid_w,
+            cached_vid_h,
             created_at,
             hud_state,
+            pending_cursor,
+            remote_displays,
+            clipboard_sync_enabled,
             join_handle: Mutex::new(Some(join_handle)),
         })
     }
 
     #[cfg(not(windows))]
     {
-        let _ = (
-            forward_input,
-            on_resize,
-            on_disconnect,
-            on_toggle_privacy,
-            on_remote_lock,
-            on_remote_shutdown,
-            log_fn,
-        );
+        let _ = (forward_input, callbacks);
         Ok(StreamWindowHandle {
             hwnd_raw,
             hud_hwnd_raw,
             closed,
             first_frame_presented,
+            cached_vid_w,
+            cached_vid_h,
             created_at,
             hud_state,
+            pending_cursor,
+            remote_displays,
+            clipboard_sync_enabled,
             join_handle: Mutex::new(None),
         })
     }
@@ -387,12 +532,12 @@ fn run_win32_window_loop(
     created_at: Instant,
     forward_input: Arc<AtomicBool>,
     first_frame_presented: Arc<AtomicBool>,
-    on_resize: Arc<dyn Fn(u32, u32) + Send + Sync>,
-    on_disconnect: Arc<dyn Fn() + Send + Sync>,
-    on_toggle_privacy: Arc<dyn Fn(bool) + Send + Sync>,
-    on_remote_lock: Arc<dyn Fn() + Send + Sync>,
-    on_remote_shutdown: Arc<dyn Fn() + Send + Sync>,
-    log_fn: Arc<dyn Fn(&str) + Send + Sync>,
+    cached_vid_w: Arc<AtomicU32>,
+    cached_vid_h: Arc<AtomicU32>,
+    pending_cursor: Arc<Mutex<Option<RemoteCursorSnapshot>>>,
+    remote_displays: Arc<Mutex<(Option<String>, Vec<RemoteDisplayInfo>)>>,
+    clipboard_sync_enabled: Arc<AtomicBool>,
+    callbacks: StreamWindowCallbacks,
     hwnd_raw_slot: Arc<AtomicIsize>,
     hud_hwnd_raw_slot: Arc<AtomicIsize>,
     closed_flag: Arc<AtomicBool>,
@@ -450,14 +595,31 @@ fn run_win32_window_loop(
             }
         }
 
-        // Measure non-client chrome overhead so we size the exact client rect cleanly
+        // Measure non-client chrome overhead using per-monitor DPI so client rect is 1:1 physical pixels
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetDpiForSystem() -> u32;
+            fn AdjustWindowRectExForDpi(
+                lp_rect: *mut RECT,
+                dw_style: u32,
+                b_menu: i32,
+                dw_ex_style: u32,
+                dpi: u32,
+            ) -> i32;
+        }
+        let init_dpi = {
+            let d = GetDpiForSystem();
+            if d >= 48 { d } else { 96 }
+        };
         let mut chrome_rc = RECT {
             left: 0,
             top: 0,
             right: 0,
             bottom: 0,
         };
-        let _ = AdjustWindowRectEx(&mut chrome_rc, style, false, WINDOW_EX_STYLE(0));
+        if AdjustWindowRectExForDpi(&mut chrome_rc, style.0, 0, 0, init_dpi) == 0 {
+            let _ = AdjustWindowRectEx(&mut chrome_rc, style, false, WINDOW_EX_STYLE(0));
+        }
         let chrome_w = chrome_rc.right - chrome_rc.left;
         let chrome_h = chrome_rc.bottom - chrome_rc.top;
         let max_client_w = (work_w - chrome_w - 16).max(640) as u32;
@@ -481,7 +643,9 @@ fn run_win32_window_loop(
             right: desired_cw as i32,
             bottom: desired_ch as i32,
         };
-        let _ = AdjustWindowRectEx(&mut win_rc, style, false, WINDOW_EX_STYLE(0));
+        if AdjustWindowRectExForDpi(&mut win_rc, style.0, 0, 0, init_dpi) == 0 {
+            let _ = AdjustWindowRectEx(&mut win_rc, style, false, WINDOW_EX_STYLE(0));
+        }
         let init_w = (win_rc.right - win_rc.left).max(640);
         let init_h = (win_rc.bottom - win_rc.top).max(400);
         let init_x = work_left + ((work_w - init_w) / 2).max(0);
@@ -513,7 +677,7 @@ fn run_win32_window_loop(
         let mut client_rect = RECT::default();
         let _ = GetClientRect(hwnd, &mut client_rect);
         let client_w = client_rect.right - client_rect.left;
-        let layout = HudLayout::compute_scaled(client_w, dpi_scale);
+        let layout = HudLayout::compute_scaled_with_perf(client_w, dpi_scale, config.show_perf_hud);
         let hud_w = layout.pill_right - layout.pill_left;
         let hud_h = layout.pill_bottom - layout.pill_top;
 
@@ -548,6 +712,12 @@ fn run_win32_window_loop(
         let mut saved_rect = RECT::default();
         let _ = GetWindowRect(hwnd, &mut saved_rect);
 
+        // Detach local Windows IME from the streaming window by default so Chinese/English
+        // input is handled cleanly by the remote host without conflicting local candidate popups.
+        let saved_himc = ImmAssociateContext(hwnd.0, 0);
+        // Enable drag-and-drop file uploads directly onto the streaming window.
+        DragAcceptFiles(hwnd, true);
+
         let ctx = Box::new(WindowContext {
             input: InputState::new(config.capture_sys_keys),
             hud: hud.clone(),
@@ -556,18 +726,24 @@ fn run_win32_window_loop(
             dpi_scale,
             hud_tracking_mouse: false,
             last_hud_visual: HudVisualState::Expanded,
+            last_hud_show_perf: config.show_perf_hud,
             last_hud_parent_w: client_w,
             last_rtt_poll_ms: 0,
             is_fullscreen: false,
             saved_windowed_rect: saved_rect,
             buttons_held_mask: 0,
+            absolute_mouse: config.absolute_mouse,
+            last_mouse_xy: None,
+            cached_vid_w,
+            cached_vid_h,
             first_frame_presented,
-            on_resize,
-            on_disconnect,
-            on_toggle_privacy,
-            on_remote_lock,
-            on_remote_shutdown,
-            log_fn,
+            pending_cursor,
+            cursor_cache: RemoteCursorCache::new(),
+            remote_displays,
+            clipboard_sync_enabled,
+            saved_himc,
+            local_ime_mode: false,
+            callbacks,
             forward_input,
         });
         let ctx_ptr = Box::into_raw(ctx);
@@ -666,20 +842,23 @@ unsafe fn sync_hud_window(parent: HWND, ctx: &mut WindowContext, force_geometry:
     if ctx.hud_hwnd.0.is_null() {
         return;
     }
-    let visual = ctx
+    let (visual, show_perf) = ctx
         .hud
         .lock()
-        .map(|h| h.visual_state())
-        .unwrap_or(HudVisualState::Expanded);
+        .map(|h| (h.visual_state(), h.show_perf_hud))
+        .unwrap_or((HudVisualState::Expanded, false));
 
     let mut rc = RECT::default();
     let _ = GetClientRect(parent, &mut rc);
     let client_w = (rc.right - rc.left).max(1);
     let prev_visual = ctx.last_hud_visual;
-    let geometry_changed =
-        force_geometry || visual != prev_visual || client_w != ctx.last_hud_parent_w;
+    let geometry_changed = force_geometry
+        || visual != prev_visual
+        || show_perf != ctx.last_hud_show_perf
+        || client_w != ctx.last_hud_parent_w;
 
     ctx.last_hud_visual = visual;
+    ctx.last_hud_show_perf = show_perf;
     ctx.last_hud_parent_w = client_w;
 
     match visual {
@@ -714,7 +893,7 @@ unsafe fn sync_hud_window(parent: HWND, ctx: &mut WindowContext, force_geometry:
         }
         HudVisualState::Expanded => {
             if geometry_changed {
-                let layout = HudLayout::compute_scaled(client_w, ctx.dpi_scale);
+                let layout = HudLayout::compute_scaled_with_perf(client_w, ctx.dpi_scale, show_perf);
                 let w = (layout.pill_right - layout.pill_left).max(120);
                 let h = (layout.pill_bottom - layout.pill_top).max(24);
                 let _ = SetWindowPos(
@@ -757,12 +936,12 @@ unsafe fn sync_input_modifiers_from_os(input: &mut InputState) {
 unsafe fn apply_shortcut(hwnd: HWND, ctx: &mut WindowContext, action: LocalShortcutAction) {
     match action {
         LocalShortcutAction::DisconnectLocal => {
-            (ctx.log_fn)("快捷键 Ctrl+Alt+Shift+Q 触发本地安全断开（不关闭远端应用）");
+            (ctx.callbacks.log_fn)("快捷键 Ctrl+Alt+Shift+Q 触发本地安全断开（不关闭远端应用）");
             let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
         }
         LocalShortcutAction::ToggleFullscreen => {
             toggle_borderless_fullscreen(hwnd, ctx);
-            (ctx.log_fn)(&format!(
+            (ctx.callbacks.log_fn)(&format!(
                 "切换串流窗口模式: fullscreen={}",
                 ctx.is_fullscreen
             ));
@@ -772,7 +951,7 @@ unsafe fn apply_shortcut(hwnd: HWND, ctx: &mut WindowContext, action: LocalShort
             if let Ok(mut h) = ctx.hud.lock() {
                 h.capture_sys_keys = ctx.input.capture_sys_keys;
             }
-            (ctx.log_fn)(&format!(
+            (ctx.callbacks.log_fn)(&format!(
                 "系统键捕获 (Alt+Tab/Win): {}",
                 if ctx.input.capture_sys_keys {
                     "已开启"
@@ -783,6 +962,20 @@ unsafe fn apply_shortcut(hwnd: HWND, ctx: &mut WindowContext, action: LocalShort
         }
         LocalShortcutAction::TogglePrivacy => {
             trigger_privacy_toggle(hwnd, ctx);
+        }
+        LocalShortcutAction::TogglePerfHud => {
+            let now_ms = ctx.now_ms();
+            let enabled = ctx
+                .hud
+                .lock()
+                .map(|mut h| h.toggle_perf_hud(now_ms))
+                .unwrap_or(false);
+            sync_hud_window(hwnd, ctx, true);
+            (ctx.callbacks.log_fn)(if enabled {
+                "实时性能监控 HUD 已开启 (Ctrl+Alt+Shift+D)"
+            } else {
+                "实时性能监控 HUD 已关闭"
+            });
         }
     }
 }
@@ -812,15 +1005,15 @@ unsafe fn trigger_privacy_toggle(parent: HWND, ctx: &mut WindowContext) {
 
     match toggle_target {
         Some(enable) => {
-            (ctx.log_fn)(if enable {
+            (ctx.callbacks.log_fn)(if enable {
                 "正在开启远端隐私防窥模式..."
             } else {
                 "正在关闭远端隐私防窥模式..."
             });
-            (ctx.on_toggle_privacy)(enable);
+            (ctx.callbacks.on_toggle_privacy)(enable);
         }
         None => {
-            (ctx.log_fn)("当前远端主机不支持 /privacy 隐私控制接口（旧版主机）");
+            (ctx.callbacks.log_fn)("当前远端主机不支持 /privacy 隐私控制接口（旧版主机）");
         }
     }
 }
@@ -883,15 +1076,22 @@ unsafe fn send_abs_mouse_pos_from_lparam(
 ) {
     let x = (lparam.0 & 0xFFFF) as i16 as i32;
     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+    if !ctx.absolute_mouse {
+        if let Some((lx, ly)) = ctx.last_mouse_xy {
+            ctx.input
+                .handle_mouse_move_relative(x - lx, y - ly, forward);
+        }
+        ctx.last_mouse_xy = Some((x, y));
+        return;
+    }
+    ctx.last_mouse_xy = Some((x, y));
     let mut rc = RECT::default();
     let _ = GetClientRect(hwnd, &mut rc);
     let client_w = (rc.right - rc.left).max(1) as u32;
     let client_h = (rc.bottom - rc.top).max(1) as u32;
-    let (vid_w, vid_h) = ctx
-        .hud
-        .lock()
-        .map(|h| (h.width.max(1), h.height.max(1)))
-        .unwrap_or((client_w, client_h));
+    // Lock-free atomic read of decoded video dimensions (avoids locking hud mutex on 1000Hz WM_MOUSEMOVE)
+    let vid_w = ctx.cached_vid_w.load(Ordering::Relaxed).max(1);
+    let vid_h = ctx.cached_vid_h.load(Ordering::Relaxed).max(1);
     let (fl, ft, fr, fb) = compute_aspect_fit_rect(vid_w, vid_h, client_w, client_h);
     let fit_w = (fr - fl).max(1);
     let fit_h = (fb - ft).max(1);
@@ -934,6 +1134,140 @@ unsafe fn handle_mouse_button_release(
 }
 
 #[cfg(windows)]
+unsafe fn release_all_held_mouse_buttons(ctx: &mut WindowContext, forward: bool) {
+    let mask = ctx.buttons_held_mask;
+    if mask == 0 {
+        return;
+    }
+    ctx.buttons_held_mask = 0;
+    let pairs: &[(u8, i32)] = &[
+        (0x01, ffi::BUTTON_LEFT),
+        (0x02, ffi::BUTTON_RIGHT),
+        (0x04, ffi::BUTTON_MIDDLE),
+        (0x08, ffi::BUTTON_X1),
+        (0x10, ffi::BUTTON_X2),
+    ];
+    for &(bit, btn) in pairs {
+        if (mask & bit) != 0 {
+            ctx.input.handle_mouse_button(btn, false, forward);
+        }
+    }
+}
+
+/// Applies the latest synchronized remote hardware cursor (`HCURSOR`) or hides the cursor
+/// when the remote OS has hidden it. Returns `true` if handled.
+#[cfg(windows)]
+unsafe fn apply_active_remote_cursor(ctx: &WindowContext) -> bool {
+    if !ctx.cursor_cache.visible {
+        SetCursor(HCURSOR(std::ptr::null_mut()));
+        return true;
+    }
+    if let Some(hcur) = ctx.cursor_cache.current {
+        SetCursor(hcur);
+        return true;
+    }
+    false
+}
+
+/// Opens a native Win32 multi-file picker dialog (`comdlg32!GetOpenFileNameW`) off-thread
+/// and invokes `on_selected` with any chosen files.
+#[cfg(windows)]
+fn pick_local_files_async(on_selected: Arc<dyn Fn(Vec<PathBuf>) + Send + Sync>) {
+    #[repr(C)]
+    struct OpenFileNameW {
+        l_struct_size: u32,
+        hwnd_owner: *mut std::ffi::c_void,
+        h_instance: *mut std::ffi::c_void,
+        lpstr_filter: *const u16,
+        lpstr_custom_filter: *mut u16,
+        n_max_cust_filter: u32,
+        n_filter_index: u32,
+        lpstr_file: *mut u16,
+        n_max_file: u32,
+        lpstr_file_title: *mut u16,
+        n_max_file_title: u32,
+        lpstr_initial_dir: *const u16,
+        lpstr_title: *const u16,
+        flags: u32,
+        n_file_offset: u16,
+        n_file_extension: u16,
+        lpstr_def_ext: *const u16,
+        l_cust_data: isize,
+        lpfn_hook: *const std::ffi::c_void,
+        lp_template_name: *const u16,
+        pv_reserved: *mut std::ffi::c_void,
+        dw_reserved: u32,
+        flags_ex: u32,
+    }
+
+    #[link(name = "comdlg32")]
+    extern "system" {
+        fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
+    }
+
+    const OFN_ALLOWMULTISELECT: u32 = 0x0000_0200;
+    const OFN_EXPLORER: u32 = 0x0008_0000;
+    const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+    const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+
+    thread::Builder::new()
+        .name("prismdesk-file-picker".to_string())
+        .spawn(move || {
+            let mut file_buf = vec![0u16; 32_768];
+            let filter: Vec<u16> = "所有文件 (*.*)\0*.*\0\0".encode_utf16().collect();
+            let title = to_wide_null("选择要发送到远端主机的文件");
+
+            let mut ofn = OpenFileNameW {
+                l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+                hwnd_owner: std::ptr::null_mut(),
+                h_instance: std::ptr::null_mut(),
+                lpstr_filter: filter.as_ptr(),
+                lpstr_custom_filter: std::ptr::null_mut(),
+                n_max_cust_filter: 0,
+                n_filter_index: 1,
+                lpstr_file: file_buf.as_mut_ptr(),
+                n_max_file: file_buf.len() as u32,
+                lpstr_file_title: std::ptr::null_mut(),
+                n_max_file_title: 0,
+                lpstr_initial_dir: std::ptr::null(),
+                lpstr_title: title.as_ptr(),
+                flags: OFN_ALLOWMULTISELECT | OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR,
+                n_file_offset: 0,
+                n_file_extension: 0,
+                lpstr_def_ext: std::ptr::null(),
+                l_cust_data: 0,
+                lpfn_hook: std::ptr::null(),
+                lp_template_name: std::ptr::null(),
+                pv_reserved: std::ptr::null_mut(),
+                dw_reserved: 0,
+                flags_ex: 0,
+            };
+
+            let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+            if ok == 0 {
+                return;
+            }
+            let parts: Vec<String> = file_buf
+                .split(|&c| c == 0)
+                .take_while(|s| !s.is_empty())
+                .map(String::from_utf16_lossy)
+                .collect();
+            let paths = if parts.len() == 1 {
+                vec![PathBuf::from(&parts[0])]
+            } else if parts.len() > 1 {
+                let dir = PathBuf::from(&parts[0]);
+                parts[1..].iter().map(|f| dir.join(f)).collect()
+            } else {
+                Vec::new()
+            };
+            if !paths.is_empty() {
+                (on_selected)(paths);
+            }
+        })
+        .ok();
+}
+
+#[cfg(windows)]
 unsafe fn is_cursor_over_hud(ctx: &WindowContext) -> bool {
     if ctx.hud_hwnd.0.is_null() {
         return false;
@@ -957,7 +1291,8 @@ fn to_wide_null(s: &str) -> Vec<u16> {
     w
 }
 
-/// Shows the native Win32 context menu for secondary HUD actions (`远程锁屏`, `远程关机`,
+/// Shows the native Win32 context menu for secondary HUD actions (`切换显示器`, `发送 Ctrl+Alt+Del`,
+/// `远程锁屏`, `远程关机`, `发送文件`, `接收远端复制的文件`, `剪贴板同步`, `本地输入法上屏`,
 /// `固定状态栏`, `捕获系统键`, `断开连接`) at screen coordinates `(screen_x, screen_y)`.
 #[cfg(windows)]
 unsafe fn show_hud_context_menu(
@@ -968,22 +1303,81 @@ unsafe fn show_hud_context_menu(
     screen_y: i32,
 ) {
     let now_ms = ctx.now_ms();
-    let (is_pinned, capture_sys_keys) = if let Ok(mut s) = ctx.hud.lock() {
+    let (is_pinned, capture_sys_keys, show_perf_hud) = if let Ok(mut s) = ctx.hud.lock() {
         s.set_menu_open(true, now_ms);
-        (s.mode == HudVisibilityMode::Pinned, s.capture_sys_keys)
+        (
+            s.mode == HudVisibilityMode::Pinned,
+            s.capture_sys_keys,
+            s.show_perf_hud,
+        )
     } else {
-        (false, ctx.input.capture_sys_keys)
+        (false, ctx.input.capture_sys_keys, false)
     };
+    let clipboard_on = ctx.clipboard_sync_enabled.load(Ordering::Acquire);
+    let local_ime_on = ctx.local_ime_mode;
+    let (active_display, displays_snapshot) = ctx
+        .remote_displays
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| (None, Vec::new()));
+
     sync_hud_window(parent, ctx, false);
     let _ = InvalidateRect(hud_hwnd, None, false);
 
     let selected_cmd = if let Ok(hmenu) = CreatePopupMenu() {
+        // Multi-display submenu (shown when host advertises attached outputs)
+        if !displays_snapshot.is_empty() {
+            if let Ok(sub) = CreatePopupMenu() {
+                for (i, d) in displays_snapshot.iter().take(32).enumerate() {
+                    let kind = if d.is_virtual_display {
+                        "虚拟屏"
+                    } else if d.is_primary {
+                        "主显示器"
+                    } else {
+                        "扩展显示器"
+                    };
+                    let label = to_wide_null(&format!(
+                        "{kind} {} ({}×{})",
+                        d.index, d.width, d.height
+                    ));
+                    let is_active = active_display
+                        .as_deref()
+                        .is_some_and(|a| a.eq_ignore_ascii_case(&d.output_name));
+                    let _ = AppendMenuW(
+                        sub,
+                        MF_STRING | if is_active { MF_CHECKED } else { MF_UNCHECKED },
+                        (HUD_MENU_DISPLAY_BASE + i as u32) as usize,
+                        PCWSTR(label.as_ptr()),
+                    );
+                }
+                let lbl_displays = to_wide_null("切换显示器");
+                let _ = AppendMenuW(
+                    hmenu,
+                    MF_POPUP,
+                    sub.0 as usize,
+                    PCWSTR(lbl_displays.as_ptr()),
+                );
+            }
+        }
+
+        let lbl_sas = to_wide_null("发送 Ctrl+Alt+Del");
         let lbl_lock = to_wide_null("远程锁屏");
         let lbl_shutdown = to_wide_null("远程关机...");
+        let lbl_upload = to_wide_null("发送文件...");
+        let lbl_download = to_wide_null("接收远端复制的文件");
+        let lbl_clipboard = to_wide_null("剪贴板双向同步");
+        let lbl_local_ime = to_wide_null("本地输入法上屏 (默认用远端)");
         let lbl_pin = to_wide_null("固定状态栏");
+        let lbl_perf_hud = to_wide_null("性能监控面板 (Ctrl+Alt+Shift+D)");
         let lbl_sys_keys = to_wide_null("捕获系统键 (Alt+Tab / Win)");
         let lbl_disconnect = to_wide_null("断开连接  (Ctrl+Alt+Shift+Q)");
 
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING,
+            HUD_MENU_SAS as usize,
+            PCWSTR(lbl_sas.as_ptr()),
+        );
         let _ = AppendMenuW(
             hmenu,
             MF_STRING,
@@ -999,9 +1393,40 @@ unsafe fn show_hud_context_menu(
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(
             hmenu,
+            MF_STRING,
+            HUD_MENU_UPLOAD_FILES as usize,
+            PCWSTR(lbl_upload.as_ptr()),
+        );
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING,
+            HUD_MENU_DOWNLOAD_COPIED as usize,
+            PCWSTR(lbl_download.as_ptr()),
+        );
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING | if clipboard_on { MF_CHECKED } else { MF_UNCHECKED },
+            HUD_MENU_CLIPBOARD_SYNC as usize,
+            PCWSTR(lbl_clipboard.as_ptr()),
+        );
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING | if local_ime_on { MF_CHECKED } else { MF_UNCHECKED },
+            HUD_MENU_LOCAL_IME as usize,
+            PCWSTR(lbl_local_ime.as_ptr()),
+        );
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(
+            hmenu,
             MF_STRING | if is_pinned { MF_CHECKED } else { MF_UNCHECKED },
             HUD_MENU_PIN as usize,
             PCWSTR(lbl_pin.as_ptr()),
+        );
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING | if show_perf_hud { MF_CHECKED } else { MF_UNCHECKED },
+            HUD_MENU_PERF_HUD as usize,
+            PCWSTR(lbl_perf_hud.as_ptr()),
         );
         let _ = AppendMenuW(
             hmenu,
@@ -1039,6 +1464,32 @@ unsafe fn show_hud_context_menu(
     }
 
     match selected_cmd {
+        cmd if (HUD_MENU_DISPLAY_BASE..HUD_MENU_DISPLAY_MAX).contains(&cmd) => {
+            let idx = (cmd - HUD_MENU_DISPLAY_BASE) as usize;
+            if let Some(d) = displays_snapshot.get(idx) {
+                if let Ok(mut s) = ctx.hud.lock() {
+                    s.set_action_feedback("切屏中", false, after_ms);
+                    s.peek_for_feedback(after_ms);
+                }
+                sync_hud_window(parent, ctx, false);
+                let _ = InvalidateRect(hud_hwnd, None, false);
+                (ctx.callbacks.log_fn)(&format!(
+                    "正在切换远端显示器至 {} ({}x{})...",
+                    d.output_name, d.width, d.height
+                ));
+                (ctx.callbacks.on_select_display)(d.output_name.clone());
+            }
+        }
+        HUD_MENU_SAS => {
+            if let Ok(mut s) = ctx.hud.lock() {
+                s.set_action_feedback("发送CAD", false, after_ms);
+                s.peek_for_feedback(after_ms);
+            }
+            sync_hud_window(parent, ctx, false);
+            let _ = InvalidateRect(hud_hwnd, None, false);
+            (ctx.callbacks.log_fn)("正在发送 Ctrl+Alt+Del (SAS)...");
+            (ctx.callbacks.on_remote_sas)();
+        }
         HUD_MENU_LOCK => {
             if let Ok(mut s) = ctx.hud.lock() {
                 s.set_action_feedback("锁屏中", false, after_ms);
@@ -1046,8 +1497,8 @@ unsafe fn show_hud_context_menu(
             }
             sync_hud_window(parent, ctx, false);
             let _ = InvalidateRect(hud_hwnd, None, false);
-            (ctx.log_fn)("正在发送远端锁屏指令...");
-            (ctx.on_remote_lock)();
+            (ctx.callbacks.log_fn)("正在发送远端锁屏指令...");
+            (ctx.callbacks.on_remote_lock)();
         }
         HUD_MENU_SHUTDOWN => {
             let title = to_wide_null("确认远程关机");
@@ -1066,9 +1517,59 @@ unsafe fn show_hud_context_menu(
                 }
                 sync_hud_window(parent, ctx, false);
                 let _ = InvalidateRect(hud_hwnd, None, false);
-                (ctx.log_fn)("远程关机已确认，正在发送远程关机指令...");
-                (ctx.on_remote_shutdown)();
+                (ctx.callbacks.log_fn)("远程关机已确认，正在发送远程关机指令...");
+                (ctx.callbacks.on_remote_shutdown)();
             }
+        }
+        HUD_MENU_UPLOAD_FILES => {
+            pick_local_files_async(ctx.callbacks.on_upload_files.clone());
+        }
+        HUD_MENU_DOWNLOAD_COPIED => {
+            if let Ok(mut s) = ctx.hud.lock() {
+                s.set_action_feedback("拉取中", false, after_ms);
+                s.peek_for_feedback(after_ms);
+            }
+            sync_hud_window(parent, ctx, false);
+            let _ = InvalidateRect(hud_hwnd, None, false);
+            (ctx.callbacks.on_download_copied_files)();
+        }
+        HUD_MENU_CLIPBOARD_SYNC => {
+            let next = !ctx.clipboard_sync_enabled.load(Ordering::Acquire);
+            ctx.clipboard_sync_enabled.store(next, Ordering::Release);
+            if let Ok(mut s) = ctx.hud.lock() {
+                s.set_action_feedback(if next { "剪贴板开" } else { "剪贴板关" }, false, after_ms);
+                s.peek_for_feedback(after_ms);
+            }
+            sync_hud_window(parent, ctx, false);
+            let _ = InvalidateRect(hud_hwnd, None, false);
+            (ctx.callbacks.log_fn)(if next {
+                "剪贴板双向同步已开启"
+            } else {
+                "剪贴板双向同步已暂停"
+            });
+        }
+        HUD_MENU_LOCAL_IME => {
+            ctx.local_ime_mode = !ctx.local_ime_mode;
+            if ctx.local_ime_mode {
+                let _ = ImmAssociateContext(parent.0, ctx.saved_himc);
+            } else {
+                let _ = ImmAssociateContext(parent.0, 0);
+            }
+            if let Ok(mut s) = ctx.hud.lock() {
+                s.set_action_feedback(
+                    if ctx.local_ime_mode { "本地IME" } else { "远端IME" },
+                    false,
+                    after_ms,
+                );
+                s.peek_for_feedback(after_ms);
+            }
+            sync_hud_window(parent, ctx, false);
+            let _ = InvalidateRect(hud_hwnd, None, false);
+            (ctx.callbacks.log_fn)(if ctx.local_ime_mode {
+                "已切换为本地输入法上屏（通过 Unicode 文本直发远端）"
+            } else {
+                "已切换为远端输入法直通（禁用本机 IME 冲突弹窗）"
+            });
         }
         HUD_MENU_PIN => {
             let new_mode = ctx
@@ -1078,11 +1579,14 @@ unsafe fn show_hud_context_menu(
                 .unwrap_or(HudVisibilityMode::AutoHide);
             sync_hud_window(parent, ctx, false);
             let _ = InvalidateRect(hud_hwnd, None, false);
-            (ctx.log_fn)(if new_mode == HudVisibilityMode::Pinned {
+            (ctx.callbacks.log_fn)(if new_mode == HudVisibilityMode::Pinned {
                 "顶部状态栏已固定显示"
             } else {
                 "顶部状态栏已切换为自动收起"
             });
+        }
+        HUD_MENU_PERF_HUD => {
+            apply_shortcut(parent, ctx, LocalShortcutAction::TogglePerfHud);
         }
         HUD_MENU_CAPTURE_SYS_KEYS => {
             apply_shortcut(parent, ctx, LocalShortcutAction::ToggleCaptureSysKeys);
@@ -1330,11 +1834,125 @@ unsafe extern "system" fn stream_wnd_proc(
             return LRESULT(0);
         }
         WM_SIZE => {
-            let new_w = (lparam.0 & 0xFFFF) as u32;
-            let new_h = ((lparam.0 >> 16) & 0xFFFF) as u32;
+            // SIZE_MINIMIZED == 1 -> pass (0, 0) so renderer skips Present while minimized
+            let is_minimized = wparam.0 == 1;
+            let new_w = if is_minimized { 0 } else { (lparam.0 & 0xFFFF) as u32 };
+            let new_h = if is_minimized { 0 } else { ((lparam.0 >> 16) & 0xFFFF) as u32 };
             ctx.dpi_scale = crate::hud::get_window_dpi_scale(hwnd);
-            (ctx.on_resize)(new_w, new_h);
+            (ctx.callbacks.on_resize)(new_w, new_h);
+            if !is_minimized {
+                sync_hud_window(hwnd, ctx, true);
+            }
+            return LRESULT(0);
+        }
+        WM_DPICHANGED_MSG => {
+            let new_dpi = (wparam.0 & 0xFFFF) as u32;
+            if new_dpi >= 48 {
+                ctx.dpi_scale = (new_dpi as f32 / 96.0).clamp(1.0, 4.0);
+            }
+            if !ctx.is_fullscreen && lparam.0 != 0 {
+                let suggested = *(lparam.0 as *const RECT);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    suggested.left,
+                    suggested.top,
+                    (suggested.right - suggested.left).max(640),
+                    (suggested.bottom - suggested.top).max(400),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
             sync_hud_window(hwnd, ctx, true);
+            return LRESULT(0);
+        }
+        WM_APP_CURSOR_UPDATE => {
+            let next = ctx
+                .pending_cursor
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take());
+            if let Some(snap) = next {
+                ctx.cursor_cache.apply_snapshot(&snap);
+                // Immediately refresh the visible hardware cursor if pointer is inside client rect
+                if !is_cursor_over_hud(ctx) {
+                    let mut pt = POINT::default();
+                    let mut rc = RECT::default();
+                    if GetCursorPos(&mut pt).is_ok()
+                        && ScreenToClient(hwnd, &mut pt).as_bool()
+                        && GetClientRect(hwnd, &mut rc).is_ok()
+                        && pt.x >= rc.left
+                        && pt.x < rc.right
+                        && pt.y >= rc.top
+                        && pt.y < rc.bottom
+                    {
+                        let _ = apply_active_remote_cursor(ctx);
+                    }
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_SETCURSOR => {
+            let hit_test = (lparam.0 & 0xFFFF) as u16;
+            if hit_test == HTCLIENT_CODE && apply_active_remote_cursor(ctx) {
+                return LRESULT(1);
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        WM_IME_COMPOSITION_MSG => {
+            if ctx.local_ime_mode && ((lparam.0 as u32) & GCS_RESULTSTR) != 0 {
+                let himc = ImmGetContext(hwnd.0);
+                if himc != 0 {
+                    let byte_len =
+                        ImmGetCompositionStringW(himc, GCS_RESULTSTR, std::ptr::null_mut(), 0);
+                    if byte_len > 0 && byte_len <= 4096 {
+                        let mut buf = vec![0u16; (byte_len as usize) / 2];
+                        let copied = ImmGetCompositionStringW(
+                            himc,
+                            GCS_RESULTSTR,
+                            buf.as_mut_ptr() as *mut std::ffi::c_void,
+                            byte_len as u32,
+                        );
+                        if copied > 0 {
+                            let units = ((copied as usize) / 2).min(buf.len());
+                            let text = String::from_utf16_lossy(&buf[..units]);
+                            ctx.input.send_utf8_text(&text, forward);
+                        }
+                    }
+                    let _ = ImmReleaseContext(hwnd.0, himc);
+                }
+                return LRESULT(0);
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        WM_DROPFILES_MSG => {
+            let hdrop = HDROP(wparam.0 as *mut std::ffi::c_void);
+            let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
+            let mut files = Vec::new();
+            for i in 0..count.min(64) {
+                let len = DragQueryFileW(hdrop, i, None);
+                if len == 0 || len > 4096 {
+                    continue;
+                }
+                let mut buf = vec![0u16; (len as usize) + 1];
+                let copied = DragQueryFileW(hdrop, i, Some(&mut buf));
+                if copied > 0 {
+                    let s = String::from_utf16_lossy(&buf[..copied as usize]);
+                    let p = PathBuf::from(s);
+                    if p.is_file() {
+                        files.push(p);
+                    }
+                }
+            }
+            DragFinish(hdrop);
+            if !files.is_empty() {
+                let now_ms = ctx.now_ms();
+                if let Ok(mut s) = ctx.hud.lock() {
+                    s.set_action_feedback("传文件中", false, now_ms);
+                    s.peek_for_feedback(now_ms);
+                }
+                sync_hud_window(hwnd, ctx, false);
+                (ctx.callbacks.on_upload_files)(files);
+            }
             return LRESULT(0);
         }
         WM_TIMER => {
@@ -1398,22 +2016,24 @@ unsafe extern "system" fn stream_wnd_proc(
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
             let client_w = rc.right - rc.left;
-            let client_h = rc.bottom - rc.top;
 
-            // Check top-center hotzone for auto-hide reveal
+            // Check top-center hotzone for auto-hide reveal (skip hud mutex in the common collapsed case)
             let in_hotzone = HudLayout::is_in_top_hotzone(x, y, client_w, ctx.dpi_scale);
-            let now_ms = ctx.now_ms();
-            let vis_changed = ctx
-                .hud
-                .lock()
-                .map(|mut h| h.on_parent_mouse_move(in_hotzone, now_ms))
-                .unwrap_or(false);
-            if vis_changed {
-                sync_hud_window(hwnd, ctx, false);
+            if in_hotzone || ctx.last_hud_visual != HudVisualState::CollapsedTab {
+                let now_ms = ctx.now_ms();
+                let vis_changed = ctx
+                    .hud
+                    .lock()
+                    .map(|mut h| h.on_parent_mouse_move(in_hotzone, now_ms))
+                    .unwrap_or(false);
+                if vis_changed {
+                    sync_hud_window(hwnd, ctx, false);
+                }
             }
 
-            ctx.input
-                .handle_mouse_move(x, y, client_w, client_h, forward);
+            // Use aspect-fit viewport mapping (identical to mouse clicks) so hover & clicks
+            // align 1:1 even when letterbox/pillarbox bars are present.
+            send_abs_mouse_pos_from_lparam(hwnd, ctx, lparam, forward);
             return LRESULT(0);
         }
         WM_LBUTTONDOWN => {
@@ -1471,19 +2091,24 @@ unsafe extern "system" fn stream_wnd_proc(
             return LRESULT(0);
         }
         WM_CAPTURECHANGED => {
-            ctx.buttons_held_mask = 0;
+            release_all_held_mouse_buttons(ctx, forward);
             return LRESULT(0);
         }
         WM_KILLFOCUS => {
             if ctx.buttons_held_mask != 0 {
-                ctx.buttons_held_mask = 0;
+                release_all_held_mouse_buttons(ctx, forward);
                 let _ = ReleaseCapture();
             }
-            ctx.input.reset_modifiers();
+            let _ = ctx.input.release_all_pressed_keys(forward);
             return LRESULT(0);
         }
         WM_CLOSE => {
-            (ctx.on_disconnect)();
+            if ctx.buttons_held_mask != 0 {
+                release_all_held_mouse_buttons(ctx, forward);
+                let _ = ReleaseCapture();
+            }
+            let _ = ctx.input.release_all_pressed_keys(forward);
+            (ctx.callbacks.on_disconnect)();
             let _ = DestroyWindow(hwnd);
             return LRESULT(0);
         }

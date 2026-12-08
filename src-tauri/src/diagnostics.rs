@@ -756,7 +756,13 @@ fn build_tailscale_diagnostic_items(ts: &TailscaleStatus) -> Vec<DiagnosticItem>
             .filter(|s| !s.is_empty())
             .unwrap_or("未知 IP");
         let provider_label = match ts.active_provider {
-            NetworkProviderMode::EmbeddedTsnet => "内置 Tailscale 引擎（tsnet）运行正常",
+            NetworkProviderMode::EmbeddedTsnet if ts.tun_active => {
+                "内置 Tailscale 整机虚拟网卡（Wintun）运行正常"
+            }
+            NetworkProviderMode::EmbeddedTsnet => "内置 Tailscale 引擎（应用隔离模式）运行正常",
+            NetworkProviderMode::Headscale if ts.tun_active => {
+                "内置 Headscale 整机虚拟网卡（Wintun）运行正常"
+            }
             NetworkProviderMode::Headscale => "内置 Headscale 引擎运行正常",
             NetworkProviderMode::DirectLan => "局域网直连模式就绪",
             NetworkProviderMode::SystemTailscale | NetworkProviderMode::Auto => {
@@ -764,8 +770,14 @@ fn build_tailscale_diagnostic_items(ts: &TailscaleStatus) -> Vec<DiagnosticItem>
             }
         };
         let provider_detail = match ts.active_provider {
+            NetworkProviderMode::EmbeddedTsnet if ts.tun_active => {
+                "已启用 PrismDesk 内置 Wintun 整机虚拟网卡（PrismDesk），全系统原生直连 100.64.0.0/10 与 MagicDNS，可直接访问 NAS/SMB/浏览器/SSH，无需安装官方 Tailscale。"
+            }
             NetworkProviderMode::EmbeddedTsnet => {
-                "正在使用 PrismDesk 内置用户态 Tailscale 引擎（prismdesk-net），无需安装外部 Tailscale 客户端，天然绕过 Clash Fake-IP 污染。"
+                "正在使用 PrismDesk 内置用户态 Tailscale 引擎（prismdesk-net），无需安装外部 Tailscale 客户端；如需直接访问 NAS/SMB，可在登录弹窗开启「整机虚拟网卡模式」。"
+            }
+            NetworkProviderMode::Headscale if ts.tun_active => {
+                "已启用 PrismDesk 内置 Wintun 整机虚拟网卡连接自定义 Headscale 控制面，支持全系统原生访问。"
             }
             NetworkProviderMode::Headscale => {
                 "正在使用 PrismDesk 内置引擎连接自定义 Headscale 控制面。"
@@ -868,10 +880,12 @@ fn build_clash_diagnostic_item(
         .unwrap_or_else(|| Ipv4Addr::new(100, 100, 100, 100));
 
     let route_verdict = if ts.running
-        && matches!(
-            ts.active_provider,
-            NetworkProviderMode::SystemTailscale | NetworkProviderMode::Auto
-        ) {
+        && (ts.tun_active
+            || matches!(
+                ts.active_provider,
+                NetworkProviderMode::SystemTailscale | NetworkProviderMode::Auto
+            ))
+    {
         probe_tailscale_route_egress(route_probe_ip)
     } else {
         RouteEgressVerdict::Unknown

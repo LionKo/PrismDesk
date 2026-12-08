@@ -3,18 +3,27 @@ use crate::models::{LogComponent, LogLevel, UnifiedLogEntry, UnifiedLogExport};
 use chrono::Utc;
 use regex::Regex;
 use std::collections::VecDeque;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 const MAX_RING_ENTRIES: usize = 1000;
+const LOG_WRITER_QUEUE_CAPACITY: usize = 2048;
 
 static LOG_SEQ: AtomicU64 = AtomicU64::new(1);
+static DROPPED_FILE_LOG_LINES: AtomicU64 = AtomicU64::new(0);
 static LOG_RING: OnceLock<Mutex<VecDeque<UnifiedLogEntry>>> = OnceLock::new();
-static LOG_FILE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static LOG_WRITER_TX: OnceLock<SyncSender<LogWriterMsg>> = OnceLock::new();
 static REDACT_PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
+
+enum LogWriterMsg {
+    Line { path: PathBuf, line: String },
+    Flush(mpsc::Sender<()>),
+}
 
 pub fn log_file_path() -> PathBuf {
     config::prismdesk_data_dir()
@@ -22,8 +31,101 @@ pub fn log_file_path() -> PathBuf {
         .join("prismdesk.log")
 }
 
+pub fn dropped_file_log_lines() -> u64 {
+    DROPPED_FILE_LOG_LINES.load(Ordering::Relaxed)
+}
+
 fn ring() -> &'static Mutex<VecDeque<UnifiedLogEntry>> {
     LOG_RING.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_RING_ENTRIES)))
+}
+
+fn writer_tx() -> &'static SyncSender<LogWriterMsg> {
+    LOG_WRITER_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<LogWriterMsg>(LOG_WRITER_QUEUE_CAPACITY);
+        let _ = std::thread::Builder::new()
+            .name("prismdesk-log-writer".to_string())
+            .spawn(move || {
+                let mut current_path: Option<PathBuf> = None;
+                let mut writer: Option<BufWriter<File>> = None;
+
+                let write_one = |path: PathBuf,
+                                 line: String,
+                                 current_path: &mut Option<PathBuf>,
+                                 writer: &mut Option<BufWriter<File>>| {
+                    if current_path.as_ref() != Some(&path) {
+                        if let Some(ref mut w) = writer {
+                            let _ = w.flush();
+                        }
+                        *writer = None;
+                        if let Some(parent) = path.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        if let Ok(file) = OpenOptions::new().create(true).append(true).open(&path) {
+                            *writer = Some(BufWriter::with_capacity(16 * 1024, file));
+                            *current_path = Some(path);
+                        }
+                    }
+                    if let Some(ref mut w) = writer {
+                        if writeln!(w, "{}", line).is_err() {
+                            *writer = None;
+                            *current_path = None;
+                        }
+                    }
+                };
+
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        LogWriterMsg::Line { path, line } => {
+                            write_one(path, line, &mut current_path, &mut writer);
+                            // Drain any burst immediately before flushing once
+                            let mut drained = 0usize;
+                            while drained < 256 {
+                                match rx.try_recv() {
+                                    Ok(LogWriterMsg::Line { path, line }) => {
+                                        write_one(path, line, &mut current_path, &mut writer);
+                                        drained += 1;
+                                    }
+                                    Ok(LogWriterMsg::Flush(ack)) => {
+                                        if let Some(ref mut w) = writer {
+                                            let _ = w.flush();
+                                        }
+                                        let _ = ack.send(());
+                                        break;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            if let Some(ref mut w) = writer {
+                                let _ = w.flush();
+                            }
+                        }
+                        LogWriterMsg::Flush(ack) => {
+                            if let Some(ref mut w) = writer {
+                                let _ = w.flush();
+                            }
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+                if let Some(ref mut w) = writer {
+                    let _ = w.flush();
+                }
+            });
+        tx
+    })
+}
+
+pub fn flush_log_writer(timeout: Duration) {
+    #[cfg(test)]
+    if std::env::var_os("PRISMDESK_DATA_DIR").is_none() {
+        let _ = timeout;
+        return;
+    }
+
+    let (ack_tx, ack_rx) = mpsc::channel();
+    if writer_tx().try_send(LogWriterMsg::Flush(ack_tx)).is_ok() {
+        let _ = ack_rx.recv_timeout(timeout);
+    }
 }
 
 fn redact_patterns() -> &'static [Regex] {
@@ -89,15 +191,12 @@ fn append_line_to_file(path: &Path, line: &str) {
         return;
     }
 
-    let _guard = LOG_FILE_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(file, "{}", line);
+    let msg = LogWriterMsg::Line {
+        path: path.to_path_buf(),
+        line: line.to_string(),
+    };
+    if let Err(TrySendError::Full(_)) = writer_tx().try_send(msg) {
+        DROPPED_FILE_LOG_LINES.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -184,6 +283,7 @@ pub fn export_unified_logs() -> Result<UnifiedLogExport, String> {
             ingest_external_entries(host_logs);
         }
     }
+    flush_log_writer(Duration::from_millis(250));
     let path = log_file_path();
     let raw = if path.exists() {
         fs::read_to_string(&path)
@@ -241,5 +341,41 @@ mod tests {
         assert!(client_only
             .iter()
             .any(|e| e.message.contains("connected native session")));
+    }
+
+    #[test]
+    fn non_blocking_logger_handles_high_volume_burst_without_stalling() {
+        // Test bounded queue overflow behavior directly via a tiny sync_channel
+        let (tx, _rx) = mpsc::sync_channel::<LogWriterMsg>(4);
+        let mut dropped = 0u64;
+        for i in 0..32 {
+            let msg = LogWriterMsg::Line {
+                path: PathBuf::from("test.log"),
+                line: format!("line-{i}"),
+            };
+            if let Err(TrySendError::Full(_)) = tx.try_send(msg) {
+                dropped += 1;
+            }
+        }
+        assert_eq!(dropped, 28, "bounded channel must drop overflow without blocking");
+
+        // Flood log_entry with 5,000 entries and verify caller returns promptly and ring stays bounded
+        let start = std::time::Instant::now();
+        for i in 0..5_000 {
+            log_entry(
+                LogLevel::Debug,
+                LogComponent::Client,
+                "test::burst",
+                format!("limelight frame burst event #{i}"),
+            );
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "5,000 log_entry calls should not block on synchronous disk I/O (took {:?})",
+            elapsed
+        );
+        let entries = list_entries(None, Some(MAX_RING_ENTRIES));
+        assert!(entries.len() <= MAX_RING_ENTRIES);
     }
 }

@@ -1,8 +1,16 @@
-# PrismDesk 一体化远程桌面产品与技术设计方案（终版）
+# PrismDesk 一体化远程桌面产品与技术设计方案（早期设计档案）
 
-> **项目定位**：面向个人多机（家/公司/笔记本）的开源（**GPL-3.0**）现代远程桌面整合方案。  
-> **设计目标**：用一个极简、高审美、零广告的现代桌面壳（Tauri v2）与单文件 Windows 安装器，封装 **Apollo + SudoVDA + Moonlight** 的复杂配置，并与 **系统级 Tailscale** 深度协同，在保持准局域网画质与低延迟的同时，把多机部署与日常操作门槛降到主流商业软件水平。  
-> **联合评审状态**：本文档已完成与 `Codex gpt-6.2-sol (high)` 基于 Apollo `v0.4.6` / Moonlight `v6.2.0` 上游源码的架构、安全与 Windows 系统级联合评审，所有技术承诺均已对照源码能力收敛。
+> [!NOTE]
+> **文档状态：早期阶段架构评审档案（v0.1.0 规划前）**  
+> 本文档完整保留项目初期围绕「封装外部 Apollo 0.4.6 + Moonlight 6.2.0 + 系统 Tailscale」的联合评审与安全红线推导过程。后续实际落地中，PrismDesk 已全面演进为**原生一体化架构（当前 `v0.1.6`）**，最新架构与实现请以 [`UNIFIED_ARCHITECTURE.md`](UNIFIED_ARCHITECTURE.md) 与 [`CHANGELOG.md`](../CHANGELOG.md) 为准。
+>
+> **主要架构演进对照**：
+> - **核心引擎**：由「编排外部 Apollo + Moonlight 独立进程」演进为 **原生内嵌 `core-client`（静态链接 `moonlight-common-c`）+ 原生共享 `core-opus`（`libopus 1.5.2`）+ 原生统一无头宿主 `core-host`（`PrismDeskService.exe`，Session 0→1 `SYSTEM` Worker）**，彻底消除外部 WebUI 后台、外部 `Moonlight.ini` / `sunshine.conf` 与外部 FFmpeg/Qt 依赖。
+> - **网络底座**：在完整保留「零侵入复用系统 Tailscale」的基础上，经 [`poc/tsnet-relay`](../poc/tsnet-relay/README.md) 实测（80 Mbps 双跳转发 p50 延迟仅增 +0.16 ms、0% 丢包），于 `v0.1.6` 以**独立隔离用户态子进程 `core-net`（`prismdesk-net.exe`）** 落地了内置 Tailscale OAuth 登录、自建 Headscale 与局域网直连（Direct LAN）多通道模式。
+> - **配对、隐私与控制**：已通过原生引擎直接落地应用内原子 PIN 审批、Tailscale 同账号零 PIN mTLS 自动配对、远程隐私防窥套件（物理屏黑屏 + WHQL 虚拟音频黑洞静音 + 低级本地键鼠拦截 + 断连延时锁屏）、mTLS 远程电源控制与原生极简自动隐藏 HUD。
+> - **持续生效的设计红线**：根证书安全红线、所有权清单防“幽灵屏”、100% 只读 Clash 诊断、本地断连不误杀远端应用、硬件能力诚实协商（SDR 8-bit vs HDR 10-bit / AV1）与 GPL-3.0 BOM 合规均在当前版本完整保留并由自动化测试守护。
+
+> **原始评审背景**：面向个人多机（家/公司/笔记本）的开源（**GPL-3.0**）现代远程桌面整合方案初期设计记录。
 
 ---
 

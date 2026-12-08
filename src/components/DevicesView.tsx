@@ -20,6 +20,7 @@ import type {
   QualityPreset,
   QualityPresetId,
   StreamLaunchOptions,
+  StreamTelemetrySnapshot,
   TailscalePeer,
   TailscaleStatus,
   UnifiedHostStatus,
@@ -36,6 +37,7 @@ interface DevicesViewProps {
   appConfig: AppConfig | null;
   presets: QualityPreset[];
   activeSessions: ActiveSession[];
+  sessionTelemetry: StreamTelemetrySnapshot | null;
   getOptionsForPeer: (peer: TailscalePeer) => StreamLaunchOptions;
   isPeerCustomized: (peer: TailscalePeer) => boolean;
   pingingIps: Record<string, boolean>;
@@ -68,6 +70,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   appConfig,
   presets,
   activeSessions,
+  sessionTelemetry,
   getOptionsForPeer,
   isPeerCustomized,
   pingingIps,
@@ -269,43 +272,66 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
               <span>正在连接</span>
             </div>
 
-            {activeSessions.map((session) => (
-              <div
-                key={session.session_id}
-                className="flex flex-wrap items-center gap-2 rounded-xl border border-blue-200/80 bg-white px-3 py-1.5 shadow-sm shadow-blue-900/[0.03] dark:border-white/[0.08] dark:bg-[#171A21]"
-              >
-                <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                  {session.host_name}
-                </span>
-                <span className="tabular-metric rounded-md bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-600 dark:bg-white/[0.07] dark:text-slate-300">
-                  {session.height}p · {session.fps}fps
-                </span>
-
-                <button
-                  type="button"
-                  disabled={Boolean(disconnectingIps[session.host_ip])}
-                  onClick={() => onDisconnectPeer(session.host_ip)}
-                  className="ml-1 inline-flex items-center gap-1 rounded-lg bg-slate-100 px-2.5 py-1 text-[11px] font-medium text-slate-700 transition hover:bg-slate-200 disabled:opacity-50 dark:bg-white/[0.07] dark:text-slate-200 dark:hover:bg-white/[0.14]"
+            {activeSessions.map((session) => {
+              const live =
+                sessionTelemetry &&
+                sessionTelemetry.host_ip === session.host_ip
+                  ? sessionTelemetry
+                  : null;
+              const transportLabel =
+                (live?.transport_mode ?? session.transport_mode) ===
+                "embedded_tunnel"
+                  ? "内置隧道"
+                  : "直连";
+              return (
+                <div
+                  key={session.session_id}
+                  className="flex flex-wrap items-center gap-2 rounded-xl border border-blue-200/80 bg-white px-3 py-1.5 shadow-sm shadow-blue-900/[0.03] dark:border-white/[0.08] dark:bg-[#171A21]"
                 >
-                  <span>断开连接</span>
-                </button>
+                  <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                    {session.host_name}
+                  </span>
+                  <span className="tabular-metric rounded-md bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-600 dark:bg-white/[0.07] dark:text-slate-300">
+                    {session.width}×{session.height} ·{" "}
+                    {live ? `${Math.round(live.live_fps)}` : session.fps}fps
+                  </span>
+                  {live && (
+                    <span className="tabular-metric rounded-md bg-emerald-50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">
+                      RTT {live.rtt_ms.toFixed(0)}ms · Dec{" "}
+                      {live.decode_ms.toFixed(1)}ms · Q{live.pending_frames} ·{" "}
+                      {(live.received_bitrate_kbps / 1000).toFixed(1)}M
+                    </span>
+                  )}
+                  <span className="rounded-md bg-blue-50 px-1.5 py-0.5 text-[10px] font-medium text-blue-700 dark:bg-blue-500/15 dark:text-blue-300">
+                    {transportLabel}
+                  </span>
 
-                <button
-                  type="button"
-                  onClick={() =>
-                    onOpenRemotePower(
-                      session.host_ip,
-                      session.host_name,
-                      "shutdown"
-                    )
-                  }
-                  className="inline-flex items-center gap-1 rounded-lg bg-rose-50 px-2.5 py-1 text-[11px] font-medium text-rose-600 transition hover:bg-rose-100 dark:bg-rose-500/15 dark:text-rose-300 dark:hover:bg-rose-500/25"
-                >
-                  <Power className="h-3 w-3" />
-                  <span>远程关机</span>
-                </button>
-              </div>
-            ))}
+                  <button
+                    type="button"
+                    disabled={Boolean(disconnectingIps[session.host_ip])}
+                    onClick={() => onDisconnectPeer(session.host_ip)}
+                    className="ml-1 inline-flex items-center gap-1 rounded-lg bg-slate-100 px-2.5 py-1 text-[11px] font-medium text-slate-700 transition hover:bg-slate-200 disabled:opacity-50 dark:bg-white/[0.07] dark:text-slate-200 dark:hover:bg-white/[0.14]"
+                  >
+                    <span>断开连接</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onOpenRemotePower(
+                        session.host_ip,
+                        session.host_name,
+                        "shutdown"
+                      )
+                    }
+                    className="inline-flex items-center gap-1 rounded-lg bg-rose-50 px-2.5 py-1 text-[11px] font-medium text-rose-600 transition hover:bg-rose-100 dark:bg-rose-500/15 dark:text-rose-300 dark:hover:bg-rose-500/25"
+                  >
+                    <Power className="h-3 w-3" />
+                    <span>远程关机</span>
+                  </button>
+                </div>
+              );
+            })}
           </div>
 
           <button

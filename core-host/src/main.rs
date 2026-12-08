@@ -1,22 +1,35 @@
 use prismdesk_host::ipc::{serve_named_pipe, DEFAULT_PIPE_NAME};
+use prismdesk_host::session_broker::default_service_data_dir;
 use prismdesk_host::{HostConfig, HostEngine};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::watch;
 
-fn parse_cli_config() -> (HostConfig, bool) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchMode {
+    Foreground,
+    Service,
+    Worker,
+}
+
+fn parse_cli_config() -> (HostConfig, LaunchMode) {
     let mut cfg = HostConfig::default();
-    let mut run_as_service = false;
+    let mut mode = LaunchMode::Foreground;
+    let mut data_dir_explicit = false;
     let mut args = std::env::args().skip(1);
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--service" => {
-                run_as_service = true;
+                mode = LaunchMode::Service;
                 cfg.run_mode = "windows_service".to_string();
             }
+            "--worker" => {
+                mode = LaunchMode::Worker;
+                cfg.run_mode = "windows_service_worker".to_string();
+            }
             "--foreground" => {
-                run_as_service = false;
+                mode = LaunchMode::Foreground;
                 cfg.run_mode = "user_foreground".to_string();
             }
             "--no-autostart" => {
@@ -30,6 +43,7 @@ fn parse_cli_config() -> (HostConfig, bool) {
             "--data-dir" => {
                 if let Some(v) = args.next() {
                     cfg.data_dir = PathBuf::from(v);
+                    data_dir_explicit = true;
                 }
             }
             "--http-port" => {
@@ -50,7 +64,7 @@ fn parse_cli_config() -> (HostConfig, bool) {
             "--help" | "-h" => {
                 println!(
                     "PrismDeskService — Unified Headless Remote Host\n\
-                     Usage: prismdesk-service.exe [--service | --foreground] [--no-autostart]\n\
+                     Usage: prismdesk-service.exe [--service | --worker | --foreground] [--no-autostart]\n\
                      \t[--pipe-name {DEFAULT_PIPE_NAME}] [--data-dir <path>]\n\
                      \t[--http-port 47989] [--https-port 47984] [--rtsp-port 48010]"
                 );
@@ -60,7 +74,11 @@ fn parse_cli_config() -> (HostConfig, bool) {
         }
     }
 
-    (cfg, run_as_service)
+    if !data_dir_explicit && matches!(mode, LaunchMode::Service | LaunchMode::Worker) {
+        cfg.data_dir = default_service_data_dir();
+    }
+
+    (cfg, mode)
 }
 
 fn run_engine_blocking(cfg: HostConfig, external_stop: Option<watch::Receiver<bool>>) -> Result<(), String> {
@@ -118,10 +136,10 @@ fn run_engine_blocking(cfg: HostConfig, external_stop: Option<watch::Receiver<bo
 }
 
 fn main() {
-    let (cfg, run_as_service) = parse_cli_config();
+    let (cfg, mode) = parse_cli_config();
 
     #[cfg(windows)]
-    if run_as_service {
+    if mode == LaunchMode::Service {
         if let Err(e) = win_service::run_as_windows_service(cfg) {
             eprintln!("PrismDeskService SCM error: {e}");
             std::process::exit(1);
@@ -212,7 +230,7 @@ mod win_service {
         );
 
         let cfg = SERVICE_CFG.get().cloned().unwrap_or_default();
-        let _ = run_engine_blocking(cfg, Some(stop_rx));
+        let _ = prismdesk_host::session_broker::run_session_supervisor(&cfg, &stop_rx);
 
         set_state(handle, SERVICE_STOPPED, 0);
     }

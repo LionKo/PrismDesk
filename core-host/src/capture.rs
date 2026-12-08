@@ -93,6 +93,7 @@ impl DxgiDesktopCapturer {
     pub fn open(prefer_virtual: bool) -> Result<Self, CaptureError> {
         #[cfg(windows)]
         {
+            windows_impl::attach_thread_to_input_desktop();
             let inner = windows_impl::DxgiCapturerInner::create(prefer_virtual)?;
             Ok(Self {
                 inner,
@@ -174,15 +175,24 @@ mod windows_impl {
         CloseDesktop, OpenInputDesktop, SetThreadDesktop, DESKTOP_ACCESS_FLAGS,
     };
 
+    const DESKTOP_FULL_ACCESS: u32 = 0x01FF;
     const GENERIC_READ_DESKTOP: u32 = 0x0001_0000 | 0x0001 | 0x0040 | 0x0100;
 
     pub fn attach_thread_to_input_desktop() {
         unsafe {
-            if let Ok(desk) = OpenInputDesktop(
+            let desk = OpenInputDesktop(
                 Default::default(),
                 false,
-                DESKTOP_ACCESS_FLAGS(GENERIC_READ_DESKTOP),
-            ) {
+                DESKTOP_ACCESS_FLAGS(DESKTOP_FULL_ACCESS),
+            )
+            .or_else(|_| {
+                OpenInputDesktop(
+                    Default::default(),
+                    false,
+                    DESKTOP_ACCESS_FLAGS(GENERIC_READ_DESKTOP),
+                )
+            });
+            if let Ok(desk) = desk {
                 let _ = SetThreadDesktop(desk);
                 let _ = CloseDesktop(desk);
             }

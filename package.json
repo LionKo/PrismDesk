@@ -1,7 +1,7 @@
 {
   "name": "prismdesk",
   "private": true,
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "PrismDesk — Open-source (GPL-3.0) modern Tauri v2 desktop shell for Apollo + SudoVDA + Moonlight + system Tailscale",
   "license": "GPL-3.0-only",
   "type": "module",

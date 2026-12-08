@@ -1,6 +1,6 @@
 use crate::audio::WasapiLoopbackCapturer;
-use crate::capture::DxgiDesktopCapturer;
-use crate::encoder::{bgra_to_nv12, EncoderConfig, HostVideoCodec, MftHardwareEncoder};
+use crate::capture::{CaptureError, DxgiDesktopCapturer};
+use crate::encoder::{bgra_to_nv12_scaled, EncoderConfig, HostVideoCodec, MftHardwareEncoder};
 use crate::enet_server::{EnetEvent, EnetServer};
 use crate::input::{InputEvent, MouseButton, Win32InputInjector};
 use crate::log_ring::HostLogRing;
@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
 
@@ -417,7 +418,56 @@ pub fn packetize_video_frame_with_fec(
     )
 }
 
-/// Inspects an Annex-B bitstream to determine whether it starts with an H.264/HEVC IDR/SPS/VPS NALU.
+/// Scans all Annex-B NAL units (`0x00 0x00 0x01` or `0x00 0x00 0x00 0x01`) in `annex_b`
+/// and returns `true` if any NAL unit is an IDR / CRA / SPS / VPS keyframe unit for `codec`.
+///
+/// Correctly handles AUD/SEI prefix NALUs emitted by AMD AMF and NVIDIA NVENC, and avoids
+/// cross-codec false positives (e.g. H.264 P-frame `0x41` having HEVC bits == 32).
+pub fn annex_b_is_idr_for_codec(annex_b: &[u8], codec: HostVideoCodec) -> bool {
+    let len = annex_b.len();
+    let mut i = 0usize;
+    while i + 3 < len {
+        let sc_len = if annex_b[i] == 0 && annex_b[i + 1] == 0 {
+            if annex_b[i + 2] == 1 {
+                3
+            } else if i + 4 < len && annex_b[i + 2] == 0 && annex_b[i + 3] == 1 {
+                4
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+
+        if sc_len > 0 {
+            let nal_pos = i + sc_len;
+            if let Some(&nal_hdr) = annex_b.get(nal_pos) {
+                let is_key = match codec {
+                    HostVideoCodec::Hevc => {
+                        let hevc_type = (nal_hdr & 0x7E) >> 1;
+                        // HEVC IDR_W_RADL(19), IDR_N_LP(20), CRA_NUT(21), VPS(32)
+                        matches!(hevc_type, 19 | 20 | 21 | 32)
+                    }
+                    HostVideoCodec::H264 => {
+                        let h264_type = nal_hdr & 0x1F;
+                        // H.264 IDR slice(5), SPS(7)
+                        matches!(h264_type, 5 | 7)
+                    }
+                };
+                if is_key {
+                    return true;
+                }
+            }
+            i = nal_pos + 1;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// Inspects an Annex-B bitstream (codec-agnostic fallback) to determine whether it starts
+/// with an H.264/HEVC IDR/SPS/VPS NALU.
 pub fn annex_b_looks_like_idr(annex_b: &[u8]) -> bool {
     let offset = if annex_b.starts_with(&[0, 0, 0, 1]) {
         4
@@ -431,8 +481,19 @@ pub fn annex_b_looks_like_idr(annex_b: &[u8]) -> bool {
     };
     let h264_type = nal_hdr & 0x1F;
     let hevc_type = (nal_hdr & 0x7E) >> 1;
-    // H.264 SPS(7)/PPS(8)/IDR(5) or HEVC VPS(32)/SPS(33)/PPS(34)/IDR(19,20)
-    matches!(h264_type, 5 | 7 | 8) || matches!(hevc_type, 19 | 20 | 32 | 33 | 34)
+    // H.264 SPS(7)/PPS(8)/IDR(5) or HEVC VPS(32)/SPS(33)/PPS(34)/IDR(19,20,21)
+    matches!(h264_type, 5 | 7 | 8) || matches!(hevc_type, 19 | 20 | 21 | 32 | 33 | 34)
+}
+
+/// Builds a clean dark-obsidian placeholder NV12 frame (`Y=20`, neutral `U=128, V=128`) so
+/// `moonlight-common-c` stays alive even before the first DXGI desktop paint arrives.
+fn build_obsidian_placeholder_nv12(width: usize, height: usize) -> Vec<u8> {
+    let y_len = width * height;
+    let uv_len = (width / 2) * (height / 2) * 2;
+    let mut nv12 = vec![0u8; y_len + uv_len];
+    nv12[..y_len].fill(20);
+    nv12[y_len..].fill(128);
+    nv12
 }
 
 /// Checks whether a received UDP datagram on the video or audio socket is a valid Moonlight ping.
@@ -908,7 +969,7 @@ impl StreamingSessionManager {
 
         // 1. Spawn dedicated OS thread for real ENet Control/Input server
         let ctrl_running = running_flag.clone();
-        let ctrl_idr_requested = idr_requested_flag;
+        let ctrl_idr_requested = idr_requested_flag.clone();
         let ctrl_logs = self.logs.clone();
         let ctrl_telemetry = telemetry.clone();
         let ctrl_state_arc = self.inner.clone();
@@ -916,6 +977,8 @@ impl StreamingSessionManager {
             .name("prismdesk-enet-control".to_string())
             .spawn(move || {
                 let injector = Win32InputInjector::new();
+                let mut last_input_err_log: Option<Instant> = None;
+                let mut suppressed_input_errs: u64 = 0;
                 while ctrl_running.load(Ordering::Relaxed) {
                     let ev = match enet_control.service(10) {
                         Ok(Some(ev)) => ev,
@@ -1030,10 +1093,24 @@ impl StreamingSessionManager {
                                         }
                                         if inject_os {
                                             if let Err(e) = injector.inject(input_ev) {
-                                                ctrl_logs.debug(
-                                                    "input",
-                                                    format!("SendInput skipped: {e}"),
-                                                );
+                                                let should_log = last_input_err_log
+                                                    .map(|t| t.elapsed() >= Duration::from_secs(3))
+                                                    .unwrap_or(true);
+                                                if should_log {
+                                                    let suffix = if suppressed_input_errs > 0 {
+                                                        format!(" (+{suppressed_input_errs} suppressed)")
+                                                    } else {
+                                                        String::new()
+                                                    };
+                                                    ctrl_logs.warn(
+                                                        "input",
+                                                        format!("SendInput skipped: {e}{suffix}"),
+                                                    );
+                                                    last_input_err_log = Some(Instant::now());
+                                                    suppressed_input_errs = 0;
+                                                } else {
+                                                    suppressed_input_errs += 1;
+                                                }
                                             }
                                         }
                                     }
@@ -1056,6 +1133,8 @@ impl StreamingSessionManager {
         let mut vid_stop = stop_rx.clone();
         let vid_state_arc = self.inner.clone();
         let vid_telemetry = telemetry.clone();
+        let vid_peer_idr = idr_requested_flag;
+        let vid_peer_logs = self.logs.clone();
         tokio::spawn(async move {
             let mut peer = video_target;
             let mut ping_buf = [0u8; 64];
@@ -1075,8 +1154,16 @@ impl StreamingSessionManager {
                             .and_then(|g| g.active_config.as_ref().map(|c| c.video_ping_payload))
                             .unwrap_or([0u8; 16]);
                         if is_valid_udp_ping(&ping_buf[..n], &expected_ping) {
+                            let is_new_peer = peer != Some(from);
                             peer = Some(from);
                             vid_telemetry.video_peer_discovered.store(true, Ordering::Release);
+                            if is_new_peer {
+                                vid_peer_idr.store(true, Ordering::Release);
+                                vid_peer_logs.info(
+                                    "stream",
+                                    format!("Video UDP peer discovered: {from} (requested fresh IDR)"),
+                                );
+                            }
                         }
                     }
                     Some(frame) = vid_rx.recv() => {
@@ -1113,6 +1200,7 @@ impl StreamingSessionManager {
         let mut aud_stop = stop_rx;
         let aud_state_arc = self.inner.clone();
         let aud_telemetry = telemetry;
+        let aud_peer_logs = self.logs.clone();
         tokio::spawn(async move {
             let mut peer = audio_target;
             let mut ping_buf = [0u8; 64];
@@ -1131,8 +1219,15 @@ impl StreamingSessionManager {
                             .and_then(|g| g.active_config.as_ref().map(|c| c.audio_ping_payload))
                             .unwrap_or([0u8; 16]);
                         if is_valid_udp_ping(&ping_buf[..n], &expected_ping) {
+                            let is_new_peer = peer != Some(from);
                             peer = Some(from);
                             aud_telemetry.audio_peer_discovered.store(true, Ordering::Release);
+                            if is_new_peer {
+                                aud_peer_logs.info(
+                                    "audio",
+                                    format!("Audio UDP peer discovered: {from}"),
+                                );
+                            }
                         }
                     }
                     Some(audio_bytes) = aud_rx.recv() => {
@@ -1191,7 +1286,7 @@ impl StreamingSessionManager {
             let vid_thread_logs = self.logs.clone();
             let vid_thread_cfg = cfg.clone();
             let vid_telemetry = self.telemetry();
-            std::thread::Builder::new()
+            let spawn_res = std::thread::Builder::new()
                 .name("prismdesk-video-cap-enc".to_string())
                 .spawn(move || {
                     let enc_cfg = EncoderConfig {
@@ -1202,60 +1297,274 @@ impl StreamingSessionManager {
                         bitrate_kbps: vid_thread_cfg.bitrate_kbps,
                         hdr_10bit: vid_thread_cfg.hdr,
                     };
-                    let mut capturer =
-                        DxgiDesktopCapturer::open(vid_thread_cfg.use_virtual_display).ok();
-                    let mut encoder = MftHardwareEncoder::open(enc_cfg).ok();
-                    if let Some(ref enc) = encoder {
-                        vid_thread_logs.info(
-                            "encoder",
-                            format!("Activated hardware MFT: {}", enc.friendly_name()),
-                        );
-                    }
-                    let sleep_ms = (1000 / vid_thread_cfg.fps.max(1)).max(4) as u64;
-                    while vid_thread_stop.load(Ordering::Relaxed) {
-                        if let (Some(ref mut cap), Some(ref mut enc)) =
-                            (capturer.as_mut(), encoder.as_mut())
-                        {
-                            if let Ok(frame) = cap.acquire_frame(16) {
-                                let nv12 = bgra_to_nv12(
-                                    &frame.bgra_data,
-                                    frame.width as usize,
-                                    frame.height as usize,
+                    let dst_w = (enc_cfg.width as usize).max(2);
+                    let dst_h = (enc_cfg.height as usize).max(2);
+                    let placeholder_nv12 = build_obsidian_placeholder_nv12(dst_w, dst_h);
+
+                    let mut capturer: Option<DxgiDesktopCapturer> =
+                        match DxgiDesktopCapturer::open(vid_thread_cfg.use_virtual_display) {
+                            Ok(cap) => {
+                                let info = cap.active_output();
+                                vid_thread_logs.info(
+                                    "capture",
+                                    format!(
+                                        "DXGI Desktop Duplication opened: {} ({}x{} on {})",
+                                        info.output_name,
+                                        info.width,
+                                        info.height,
+                                        info.adapter_name
+                                    ),
                                 );
-                                let forced_idr =
-                                    vid_idr_requested.swap(false, Ordering::AcqRel)
-                                        || vid_telemetry
-                                            .idr_requested
-                                            .swap(false, Ordering::AcqRel);
-                                if forced_idr {
-                                    vid_telemetry.idr_requested.store(false, Ordering::Release);
-                                    let _ = enc.request_keyframe();
+                                Some(cap)
+                            }
+                            Err(e) => {
+                                vid_thread_logs.error(
+                                    "capture",
+                                    format!(
+                                        "DxgiDesktopCapturer::open failed (retrying every 500ms): {e}"
+                                    ),
+                                );
+                                None
+                            }
+                        };
+
+                    let mut encoder: Option<MftHardwareEncoder> =
+                        match MftHardwareEncoder::open(enc_cfg.clone()) {
+                            Ok(enc) => {
+                                vid_thread_logs.info(
+                                    "encoder",
+                                    format!(
+                                        "Activated MFT encoder: '{}' (async={}, {:?} {}x{}@{} {}kbps)",
+                                        enc.friendly_name(),
+                                        enc.is_async(),
+                                        enc_cfg.codec,
+                                        enc_cfg.width,
+                                        enc_cfg.height,
+                                        enc_cfg.fps,
+                                        enc_cfg.bitrate_kbps
+                                    ),
+                                );
+                                Some(enc)
+                            }
+                            Err(e) => {
+                                vid_thread_logs.error(
+                                    "encoder",
+                                    format!(
+                                        "MftHardwareEncoder::open failed ({:?} {}x{}@{}): {e}",
+                                        enc_cfg.codec, enc_cfg.width, enc_cfg.height, enc_cfg.fps
+                                    ),
+                                );
+                                None
+                            }
+                        };
+
+                    let stream_start = Instant::now();
+                    let mut last_nv12: Option<Vec<u8>> = None;
+                    let mut last_encoded_at: Option<Instant> = None;
+                    let mut last_cap_retry = Instant::now();
+                    let mut last_enc_retry = Instant::now();
+                    let mut last_enc_err_log: Option<Instant> = None;
+                    let mut peer_seen_live = false;
+                    let sleep_ms = (1000 / vid_thread_cfg.fps.max(1)).max(4) as u64;
+
+                    while vid_thread_stop.load(Ordering::Relaxed) {
+                        // Retry DXGI capture open every 500ms after desktop switch / mode change / startup failure
+                        if capturer.is_none()
+                            && last_cap_retry.elapsed() >= Duration::from_millis(500)
+                        {
+                            last_cap_retry = Instant::now();
+                            match DxgiDesktopCapturer::open(vid_thread_cfg.use_virtual_display) {
+                                Ok(cap) => {
+                                    let info = cap.active_output();
+                                    vid_thread_logs.info(
+                                        "capture",
+                                        format!(
+                                            "DXGI Desktop Duplication recovered: {} ({}x{} on {})",
+                                            info.output_name,
+                                            info.width,
+                                            info.height,
+                                            info.adapter_name
+                                        ),
+                                    );
+                                    capturer = Some(cap);
                                 }
-                                if let Ok(Some(nal)) = enc.encode_nv12(&nv12, frame.timestamp_100ns)
-                                {
-                                    let is_idr = forced_idr || annex_b_looks_like_idr(&nal);
+                                Err(e) => {
+                                    vid_thread_logs.error(
+                                        "capture",
+                                        format!("DxgiDesktopCapturer::open retry failed: {e}"),
+                                    );
+                                }
+                            }
+                        }
+
+                        // Retry MFT encoder open every 2s if initial open failed
+                        if encoder.is_none()
+                            && last_enc_retry.elapsed() >= Duration::from_secs(2)
+                        {
+                            last_enc_retry = Instant::now();
+                            match MftHardwareEncoder::open(enc_cfg.clone()) {
+                                Ok(enc) => {
+                                    vid_thread_logs.info(
+                                        "encoder",
+                                        format!(
+                                            "Activated MFT encoder on retry: '{}' (async={})",
+                                            enc.friendly_name(),
+                                            enc.is_async()
+                                        ),
+                                    );
+                                    encoder = Some(enc);
+                                }
+                                Err(e) => {
+                                    vid_thread_logs.error(
+                                        "encoder",
+                                        format!("MftHardwareEncoder::open retry failed: {e}"),
+                                    );
+                                }
+                            }
+                        }
+
+                        let peer_ready =
+                            vid_telemetry.video_peer_discovered.load(Ordering::Acquire);
+                        let idr_pending = vid_idr_requested.load(Ordering::Acquire)
+                            || vid_telemetry.idr_requested.load(Ordering::Acquire);
+                        let keepalive_due = last_encoded_at
+                            .map(|t| t.elapsed() >= Duration::from_millis(150))
+                            .unwrap_or(true);
+
+                        let mut should_encode = false;
+
+                        if let Some(ref mut cap) = capturer {
+                            match cap.acquire_frame(16) {
+                                Ok(frame) => {
+                                    let nv12 = bgra_to_nv12_scaled(
+                                        &frame.bgra_data,
+                                        frame.width as usize,
+                                        frame.height as usize,
+                                        dst_w,
+                                        dst_h,
+                                    );
+                                    last_nv12 = Some(nv12);
+                                    should_encode = true;
+                                }
+                                Err(CaptureError::Timeout) => {
+                                    // Static desktop / Lock Screen keepalive
+                                    if peer_ready && (idr_pending || keepalive_due) {
+                                        should_encode = true;
+                                    }
+                                }
+                                Err(e) => {
+                                    vid_thread_logs.warn(
+                                        "capture",
+                                        format!(
+                                            "DXGI capture error (will reopen in 500ms): {e}"
+                                        ),
+                                    );
+                                    capturer = None;
+                                    last_cap_retry = Instant::now();
+                                    if peer_ready && (idr_pending || keepalive_due) {
+                                        should_encode = true;
+                                    }
+                                }
+                            }
+                        } else {
+                            // Capture unavailable temporarily (e.g. UAC / desktop transition): keep stream alive
+                            if peer_ready && (idr_pending || keepalive_due) {
+                                should_encode = true;
+                            }
+                            std::thread::sleep(Duration::from_millis(sleep_ms));
+                        }
+
+                        // Wait until UDP video peer is discovered before clearing initial idr_requested
+                        // so the very first frame transmitted to the client is always a fresh IDR!
+                        if !peer_ready || !should_encode {
+                            continue;
+                        }
+
+                        if let Some(ref mut enc) = encoder {
+                            let first_after_peer = !peer_seen_live;
+                            peer_seen_live = true;
+
+                            let forced_idr = first_after_peer
+                                || vid_idr_requested.swap(false, Ordering::AcqRel)
+                                || vid_telemetry.idr_requested.swap(false, Ordering::AcqRel);
+                            if forced_idr {
+                                vid_telemetry.idr_requested.store(false, Ordering::Release);
+                                let _ = enc.request_keyframe();
+                            }
+
+                            let nv12_ref: &[u8] =
+                                last_nv12.as_deref().unwrap_or(&placeholder_nv12);
+                            let pts_100ns = (stream_start.elapsed().as_nanos() / 100) as i64;
+
+                            match enc.encode_nv12(nv12_ref, pts_100ns) {
+                                Ok(Some(nal)) => {
+                                    last_encoded_at = Some(Instant::now());
+                                    let is_idr =
+                                        annex_b_is_idr_for_codec(&nal, vid_thread_cfg.codec);
                                     let _ = vid_tx.try_send(VideoFrameUnit {
                                         annex_b: nal,
                                         is_idr,
                                     });
                                 }
+                                Ok(None) => {}
+                                Err(e) => {
+                                    let should_log = last_enc_err_log
+                                        .map(|t| t.elapsed() >= Duration::from_secs(2))
+                                        .unwrap_or(true);
+                                    if should_log {
+                                        vid_thread_logs.error(
+                                            "encoder",
+                                            format!("MFT encode_nv12 error: {e}"),
+                                        );
+                                        last_enc_err_log = Some(Instant::now());
+                                    }
+                                }
                             }
                         } else {
-                            std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+                            std::thread::sleep(Duration::from_millis(sleep_ms));
                         }
                     }
-                })
-                .ok();
+                });
+            if let Err(e) = spawn_res {
+                self.logs.error(
+                    "stream",
+                    format!("Failed to spawn video capture/encode thread: {e}"),
+                );
+            }
         }
 
         // Dedicated OS thread for WASAPI loopback capture + real 5ms Opus encoding
         if let Some(aud_tx) = aud_tx {
             let aud_thread_stop = running_flag;
             let aud_thread_logs = self.logs.clone();
-            std::thread::Builder::new()
+            let spawn_res = std::thread::Builder::new()
                 .name("prismdesk-wasapi-loopback".to_string())
                 .spawn(move || {
-                    let capturer = WasapiLoopbackCapturer::open().ok();
+                    let mut capturer: Option<WasapiLoopbackCapturer> =
+                        match WasapiLoopbackCapturer::open() {
+                            Ok(cap) => {
+                                aud_thread_logs.info(
+                                    "audio",
+                                    format!(
+                                        "WASAPI loopback opened ({}Hz, {}ch, {}bit, float={})",
+                                        cap.format.sample_rate,
+                                        cap.format.channels,
+                                        cap.format.bits_per_sample,
+                                        cap.format.is_float
+                                    ),
+                                );
+                                Some(cap)
+                            }
+                            Err(e) => {
+                                aud_thread_logs.error(
+                                    "audio",
+                                    format!(
+                                        "WasapiLoopbackCapturer::open failed (retrying every 1s): {e}"
+                                    ),
+                                );
+                                None
+                            }
+                        };
                     let mut opus_framer = match OpusAudioFramer::new_48khz_stereo(128_000) {
                         Ok(f) => {
                             aud_thread_logs.info(
@@ -1268,29 +1577,79 @@ impl StreamingSessionManager {
                             Some(f)
                         }
                         Err(err) => {
-                            aud_thread_logs.warn(
+                            aud_thread_logs.error(
                                 "audio",
                                 format!("Failed to initialize Opus encoder: {err}"),
                             );
                             None
                         }
                     };
+                    let mut last_audio_retry = Instant::now();
                     while aud_thread_stop.load(Ordering::Relaxed) {
-                        if let (Some(ref cap), Some(ref mut framer)) =
-                            (capturer.as_ref(), opus_framer.as_mut())
+                        if capturer.is_none()
+                            && last_audio_retry.elapsed() >= Duration::from_secs(1)
                         {
-                            while let Ok(Some(pkt)) = cap.read_pcm_i16() {
-                                for opus_frame in
-                                    framer.push_pcm_and_encode(&pkt.pcm_i16, pkt.channels)
-                                {
-                                    let _ = aud_tx.try_send(opus_frame);
+                            last_audio_retry = Instant::now();
+                            match WasapiLoopbackCapturer::open() {
+                                Ok(cap) => {
+                                    aud_thread_logs.info(
+                                        "audio",
+                                        format!(
+                                            "WASAPI loopback recovered ({}Hz, {}ch)",
+                                            cap.format.sample_rate, cap.format.channels
+                                        ),
+                                    );
+                                    capturer = Some(cap);
+                                }
+                                Err(e) => {
+                                    aud_thread_logs.error(
+                                        "audio",
+                                        format!("WasapiLoopbackCapturer::open retry failed: {e}"),
+                                    );
                                 }
                             }
                         }
-                        std::thread::sleep(std::time::Duration::from_millis(4));
+
+                        if let (Some(ref cap), Some(ref mut framer)) =
+                            (capturer.as_ref(), opus_framer.as_mut())
+                        {
+                            let mut failed = false;
+                            loop {
+                                match cap.read_pcm_i16() {
+                                    Ok(Some(pkt)) => {
+                                        for opus_frame in
+                                            framer.push_pcm_and_encode(&pkt.pcm_i16, pkt.channels)
+                                        {
+                                            let _ = aud_tx.try_send(opus_frame);
+                                        }
+                                    }
+                                    Ok(None) => break,
+                                    Err(e) => {
+                                        aud_thread_logs.warn(
+                                            "audio",
+                                            format!(
+                                                "WASAPI read_pcm_i16 error (reopening in 1s): {e}"
+                                            ),
+                                        );
+                                        failed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if failed {
+                                capturer = None;
+                                last_audio_retry = Instant::now();
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(4));
                     }
-                })
-                .ok();
+                });
+            if let Err(e) = spawn_res {
+                self.logs.error(
+                    "audio",
+                    format!("Failed to spawn WASAPI audio thread: {e}"),
+                );
+            }
         }
 
         Ok(ports)
@@ -1533,5 +1892,40 @@ mod tests {
             let body_len = rtp.len() - FIXED_RTP_HEADER_SIZE;
             assert!(body_len >= 16 && body_len % 16 == 0);
         }
+    }
+
+    #[test]
+    fn detects_codec_specific_idr_nalus_including_aud_prefixed_frames() {
+        // HEVC AUD (type 35 = 0x46) followed by VPS (type 32 = 0x40) + IDR_W_RADL (type 19 = 0x26)
+        let hevc_aud_idr = [
+            0x00, 0x00, 0x00, 0x01, 0x46, 0x01, 0x10, 0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C,
+            0x00, 0x00, 0x01, 0x26, 0x01, 0xAA,
+        ];
+        assert!(annex_b_is_idr_for_codec(&hevc_aud_idr, HostVideoCodec::Hevc));
+
+        // HEVC CRA_NUT (type 21 = 0x2A)
+        let hevc_cra = [0x00, 0x00, 0x00, 0x01, 0x2A, 0x01, 0xBB];
+        assert!(annex_b_is_idr_for_codec(&hevc_cra, HostVideoCodec::Hevc));
+
+        // HEVC TRAIL_R P-frame (type 1 = 0x02) must NOT be IDR
+        let hevc_p = [0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0xCC];
+        assert!(!annex_b_is_idr_for_codec(&hevc_p, HostVideoCodec::Hevc));
+
+        // H.264 non-IDR P-frame (0x41: h264 type=1, though HEVC bits would be 32!) must NOT be IDR
+        let h264_p = [0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x24];
+        assert!(!annex_b_is_idr_for_codec(&h264_p, HostVideoCodec::H264));
+
+        // H.264 AUD (type 9 = 0x09) followed by SPS (0x67) + IDR (0x65) MUST be IDR
+        let h264_aud_idr = [
+            0x00, 0x00, 0x00, 0x01, 0x09, 0x10, 0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x00,
+            0x01, 0x65, 0x88,
+        ];
+        assert!(annex_b_is_idr_for_codec(&h264_aud_idr, HostVideoCodec::H264));
+
+        // Obsidian placeholder NV12 has exact 4:2:0 dimensions
+        let ph = build_obsidian_placeholder_nv12(1280, 720);
+        assert_eq!(ph.len(), 1280 * 720 * 3 / 2);
+        assert_eq!(ph[0], 20);
+        assert_eq!(ph[1280 * 720], 128);
     }
 }

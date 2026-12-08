@@ -97,6 +97,9 @@ impl Win32InputInjector {
 #[cfg(windows)]
 mod windows_impl {
     use super::*;
+    use windows::Win32::System::StationsAndDesktops::{
+        CloseDesktop, OpenInputDesktop, SetThreadDesktop, DESKTOP_ACCESS_FLAGS,
+    };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
         KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE,
@@ -229,11 +232,45 @@ mod windows_impl {
         }
     }
 
+    const DESKTOP_FULL_ACCESS: u32 = 0x01FF;
+    const DESKTOP_INPUT_FALLBACK_ACCESS: u32 = 0x0001 | 0x0040 | 0x0080 | 0x0100;
+
+    fn attach_thread_to_input_desktop() {
+        unsafe {
+            let desk = OpenInputDesktop(
+                Default::default(),
+                false,
+                DESKTOP_ACCESS_FLAGS(DESKTOP_FULL_ACCESS),
+            )
+            .or_else(|_| {
+                OpenInputDesktop(
+                    Default::default(),
+                    false,
+                    DESKTOP_ACCESS_FLAGS(DESKTOP_INPUT_FALLBACK_ACCESS),
+                )
+            });
+            if let Ok(desk) = desk {
+                let _ = SetThreadDesktop(desk);
+                let _ = CloseDesktop(desk);
+            }
+        }
+    }
+
     pub fn inject_win32(event: InputEvent) -> Result<(), InputError> {
         let input = build_win32_input(event);
         let sent = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
-        if sent != 1 {
-            return Err(InputError::SendInputFailed { sent, expected: 1 });
+        if sent == 1 {
+            return Ok(());
+        }
+        // Active input desktop may have switched to Winlogon (Lock Screen) or Secure Desktop (UAC).
+        // Re-attach the control thread to the active input desktop and retry SendInput once.
+        attach_thread_to_input_desktop();
+        let retry_sent = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
+        if retry_sent != 1 {
+            return Err(InputError::SendInputFailed {
+                sent: retry_sent,
+                expected: 1,
+            });
         }
         Ok(())
     }

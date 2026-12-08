@@ -8,6 +8,7 @@ pub mod ipc;
 pub mod log_ring;
 pub mod nvhttp;
 pub mod rtsp;
+pub mod session_broker;
 pub mod stream;
 pub mod stream_crypto;
 pub mod tailscale_whois;

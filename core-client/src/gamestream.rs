@@ -1,0 +1,827 @@
+//! Native Moonlight / GameStream HTTP + mTLS HTTPS protocol client.
+//!
+//! Compatible with BOTH PrismDesk's fused `PrismDeskService` (`core-host`) AND existing
+//! Apollo / Sunshine hosts. Uses pure Rust `rustls` mTLS with server certificate pinning
+//! (TOFU during pairing, strict pinned cert check thereafter).
+//!
+//! CRITICAL SAFETY INVARIANT:
+//! - Normal local disconnect NEVER calls `/cancel` on the remote host.
+//! - `/cancel` is exposed only as an explicit `cancel_remote_app()` action.
+
+use crate::certs::{
+    aes_128_ecb_decrypt, aes_128_ecb_encrypt, derive_pairing_aes_key,
+    extract_cert_signature_from_der, parse_pem_certificate, random_bytes, sha256_concat, sha256_hex,
+    verify_server_rsa_sha256_signature, CertError, ClientIdentity,
+};
+use crate::ffi;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, Error as TlsError, SignatureScheme, StreamOwned};
+use serde::{Deserialize, Serialize};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use thiserror::Error;
+
+pub const DEFAULT_HTTP_PORT: u16 = 47989;
+pub const DEFAULT_HTTPS_PORT: u16 = 47984;
+
+#[derive(Debug, Error)]
+pub enum GameStreamError {
+    #[error("invalid host address '{0}'")]
+    InvalidHost(String),
+    #[error("network/socket error: {0}")]
+    Network(String),
+    #[error("TLS error: {0}")]
+    Tls(String),
+    #[error("HTTP protocol error (status {status}): {message}")]
+    Http { status: u16, message: String },
+    #[error("GameStream XML error: {0}")]
+    Xml(String),
+    #[error("pairing failed at {stage}: {reason}")]
+    Pairing { stage: &'static str, reason: String },
+    #[error("certificate/crypto error: {0}")]
+    Cert(#[from] CertError),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerInfo {
+    pub hostname: String,
+    pub unique_id: String,
+    pub app_version: String,
+    pub gfe_version: String,
+    pub https_port: u16,
+    pub server_codec_mode_support: i32,
+    pub pair_status: bool,
+    pub state: String,
+    pub current_game: u32,
+}
+
+impl ServerInfo {
+    /// Returns the major version integer of `app_version` (e.g., `7` for `"7.1.431.0"`).
+    pub fn app_version_major(&self) -> u32 {
+        self.app_version
+            .split('.')
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(7)
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.current_game != 0 || self.state.ends_with("_SERVER_BUSY")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteApp {
+    pub id: u32,
+    pub title: String,
+    pub hdr_supported: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingResult {
+    pub host_ip: String,
+    pub host_name: String,
+    pub host_uuid: String,
+    pub server_cert_pem: String,
+    pub server_cert_fingerprint_sha256: String,
+    pub https_port: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchParameters {
+    pub app_id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+    pub hdr: bool,
+    pub local_audio: bool,
+    pub audio_configuration: i32,
+    pub rikey: [u8; 16],
+    pub rikey_id: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchResponse {
+    pub session_url: String,
+    pub resumed: bool,
+}
+
+#[allow(deprecated)]
+fn ring_crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
+/// Custom TLS server verifier that pins the host's self-signed X.509 certificate
+/// (or captures it during initial pairing verification).
+#[derive(Debug)]
+struct PinnedServerCertVerifier {
+    expected_der: Option<Vec<u8>>,
+    observed_der: Arc<Mutex<Option<Vec<u8>>>>,
+}
+
+impl ServerCertVerifier for PinnedServerCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        let actual = end_entity.as_ref();
+        if let Ok(mut guard) = self.observed_der.lock() {
+            *guard = Some(actual.to_vec());
+        }
+        if let Some(expected) = &self.expected_der {
+            if expected.as_slice() != actual {
+                return Err(TlsError::InvalidCertificate(
+                    rustls::CertificateError::ApplicationVerificationFailure,
+                ));
+            }
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &ring_crypto_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &ring_crypto_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        ring_crypto_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// Native GameStream HTTP/HTTPS client bound to a specific host and client identity.
+pub struct GameStreamClient {
+    pub host: String,
+    pub http_port: u16,
+    pub https_port: u16,
+    pub identity: ClientIdentity,
+    pub pinned_server_cert_der: Option<Vec<u8>>,
+    pub connect_timeout: Duration,
+    pub io_timeout: Duration,
+}
+
+impl GameStreamClient {
+    pub fn new(
+        host: impl Into<String>,
+        http_port: u16,
+        https_port: u16,
+        identity: ClientIdentity,
+        pinned_server_cert_pem: Option<&str>,
+    ) -> Result<Self, GameStreamError> {
+        let host = validate_host(&host.into())?;
+        let pinned_server_cert_der = match pinned_server_cert_pem {
+            Some(pem) if !pem.trim().is_empty() => {
+                let (_cert, der) = parse_pem_certificate(pem)?;
+                Some(der)
+            }
+            _ => None,
+        };
+
+        Ok(Self {
+            host,
+            http_port,
+            https_port,
+            identity,
+            pinned_server_cert_der,
+            connect_timeout: Duration::from_secs(6),
+            io_timeout: Duration::from_secs(12),
+        })
+    }
+
+    /// Queries `/serverinfo` over HTTP (always available, unauthenticated).
+    pub fn get_server_info_http(&self) -> Result<ServerInfo, GameStreamError> {
+        let uuid = random_uuid_v4();
+        let path = format!(
+            "/serverinfo?uniqueid={}&uuid={}",
+            self.identity.unique_id, uuid
+        );
+        let body = self.http_get(&path, self.io_timeout)?;
+        parse_server_info_xml(&body, self.https_port)
+    }
+
+    /// Queries `/serverinfo` over mTLS HTTPS (returns accurate `PairStatus=1` when paired).
+    pub fn get_server_info_https(&self) -> Result<ServerInfo, GameStreamError> {
+        let uuid = random_uuid_v4();
+        let path = format!(
+            "/serverinfo?uniqueid={}&uuid={}",
+            self.identity.unique_id, uuid
+        );
+        let body = self.https_get(&path, self.io_timeout)?;
+        parse_server_info_xml(&body, self.https_port)
+    }
+
+    /// Executes the full Gen7 5-step GameStream pairing handshake using the 4-digit `pin`.
+    ///
+    /// Step 1 blocks (up to `pin_wait_timeout`) while the host user approves the PIN
+    /// (in PrismDesk's in-app pairing modal for `PrismDeskService`, or on Apollo/Sunshine).
+    pub fn pair_with_pin(
+        &mut self,
+        pin: &str,
+        pin_wait_timeout: Duration,
+    ) -> Result<PairingResult, GameStreamError> {
+        if pin.len() != 4 || !pin.chars().all(|c| c.is_ascii_digit()) {
+            return Err(GameStreamError::Pairing {
+                stage: "validate_pin",
+                reason: "PIN must be exactly 4 ASCII digits".to_string(),
+            });
+        }
+
+        // Step 0: Fetch serverinfo to verify reachability, version & HTTPS port
+        let info = self.get_server_info_http()?;
+        self.https_port = info.https_port;
+
+        // Step 1: getservercert (sends random 16B salt + hex-encoded client PEM)
+        let salt: [u8; 16] = random_bytes();
+        let salt_hex = hex::encode(salt);
+        let client_cert_hex = hex::encode(self.identity.cert_pem.as_bytes());
+        let aes_key = derive_pairing_aes_key(&salt, pin);
+
+        let step1_path = format!(
+            "/pair?uniqueid={}&devicename=roth&updateState=1&phrase=getservercert&salt={}&clientcert={}",
+            self.identity.unique_id, salt_hex, client_cert_hex
+        );
+        let step1_xml = self.http_get(&step1_path, pin_wait_timeout)?;
+        ensure_paired_flag(&step1_xml, "getservercert")?;
+
+        let plaincert_hex = extract_xml_tag(&step1_xml, "plaincert").ok_or_else(|| {
+            GameStreamError::Pairing {
+                stage: "getservercert",
+                reason: "missing <plaincert> in host response".to_string(),
+            }
+        })?;
+        let server_cert_pem_bytes =
+            hex::decode(plaincert_hex.trim()).map_err(|e| GameStreamError::Pairing {
+                stage: "getservercert",
+                reason: format!("invalid <plaincert> hex: {e}"),
+            })?;
+        let server_cert_pem =
+            String::from_utf8(server_cert_pem_bytes).map_err(|e| GameStreamError::Pairing {
+                stage: "getservercert",
+                reason: format!("invalid UTF-8 in server cert PEM: {e}"),
+            })?;
+        let (_server_cert, server_cert_der) = parse_pem_certificate(&server_cert_pem)?;
+        let server_cert_sig = extract_cert_signature_from_der(&server_cert_der)?;
+        let server_cert_fp = sha256_hex(&server_cert_der);
+
+        // Step 2: clientchallenge
+        let client_challenge: [u8; 16] = random_bytes();
+        let enc_challenge = aes_128_ecb_encrypt(&aes_key, &client_challenge)?;
+        let step2_path = format!(
+            "/pair?uniqueid={}&devicename=roth&updateState=1&clientchallenge={}",
+            self.identity.unique_id,
+            hex::encode(&enc_challenge)
+        );
+        let step2_xml = self.http_get(&step2_path, self.io_timeout)?;
+        ensure_paired_flag(&step2_xml, "clientchallenge")?;
+
+        let challenge_resp_hex =
+            extract_xml_tag(&step2_xml, "challengeresponse").ok_or_else(|| {
+                GameStreamError::Pairing {
+                    stage: "clientchallenge",
+                    reason: "missing <challengeresponse>".to_string(),
+                }
+            })?;
+        let challenge_resp_enc =
+            hex::decode(challenge_resp_hex.trim()).map_err(|e| GameStreamError::Pairing {
+                stage: "clientchallenge",
+                reason: format!("invalid <challengeresponse> hex: {e}"),
+            })?;
+        let challenge_resp_plain = aes_128_ecb_decrypt(&aes_key, &challenge_resp_enc)?;
+        // Gen7 SHA-256: 32B server hash + 16B server challenge = 48B
+        if challenge_resp_plain.len() < 48 {
+            return Err(GameStreamError::Pairing {
+                stage: "clientchallenge",
+                reason: format!(
+                    "decrypted challengeresponse too short ({} bytes, expected >= 48)",
+                    challenge_resp_plain.len()
+                ),
+            });
+        }
+        let server_response_hash = &challenge_resp_plain[..32];
+        let server_challenge = &challenge_resp_plain[32..48];
+
+        // Step 3: serverchallengeresp
+        let client_secret: [u8; 16] = random_bytes();
+        let client_cert_sig = self.identity.cert_signature_bytes()?;
+        let client_hash = sha256_concat(&[server_challenge, &client_cert_sig, &client_secret]);
+        let enc_client_hash = aes_128_ecb_encrypt(&aes_key, &client_hash)?;
+
+        let step3_path = format!(
+            "/pair?uniqueid={}&devicename=roth&updateState=1&serverchallengeresp={}",
+            self.identity.unique_id,
+            hex::encode(&enc_client_hash)
+        );
+        let step3_xml = self.http_get(&step3_path, self.io_timeout)?;
+        ensure_paired_flag(&step3_xml, "serverchallengeresp")?;
+
+        let pairing_secret_hex =
+            extract_xml_tag(&step3_xml, "pairingsecret").ok_or_else(|| {
+                GameStreamError::Pairing {
+                    stage: "serverchallengeresp",
+                    reason: "missing <pairingsecret>".to_string(),
+                }
+            })?;
+        let pairing_secret =
+            hex::decode(pairing_secret_hex.trim()).map_err(|e| GameStreamError::Pairing {
+                stage: "serverchallengeresp",
+                reason: format!("invalid <pairingsecret> hex: {e}"),
+            })?;
+        if pairing_secret.len() <= 16 {
+            return Err(GameStreamError::Pairing {
+                stage: "serverchallengeresp",
+                reason: "pairingsecret missing server signature".to_string(),
+            });
+        }
+        let server_secret = &pairing_secret[..16];
+        let server_sig = &pairing_secret[16..];
+
+        // Verify server_response_hash == SHA256(client_challenge || server_cert_sig || server_secret)
+        let expected_server_hash =
+            sha256_concat(&[&client_challenge, &server_cert_sig, server_secret]);
+        if expected_server_hash.as_slice() != server_response_hash {
+            return Err(GameStreamError::Pairing {
+                stage: "verify_server_hash",
+                reason: "PIN mismatch or MITM detected: server challenge hash verification failed"
+                    .to_string(),
+            });
+        }
+
+        // Verify server RSA signature over server_secret
+        verify_server_rsa_sha256_signature(&server_cert_der, server_secret, server_sig).map_err(
+            |e| GameStreamError::Pairing {
+                stage: "verify_server_signature",
+                reason: e.to_string(),
+            },
+        )?;
+
+        // Step 4: clientpairingsecret (client_secret || RSA-SHA256-Sign(client_secret))
+        let client_sig = self.identity.sign_sha256(&client_secret);
+        let mut client_pairing_secret = Vec::with_capacity(16 + client_sig.len());
+        client_pairing_secret.extend_from_slice(&client_secret);
+        client_pairing_secret.extend_from_slice(&client_sig);
+
+        let step4_path = format!(
+            "/pair?uniqueid={}&devicename=roth&updateState=1&clientpairingsecret={}",
+            self.identity.unique_id,
+            hex::encode(&client_pairing_secret)
+        );
+        let step4_xml = self.http_get(&step4_path, self.io_timeout)?;
+        ensure_paired_flag(&step4_xml, "clientpairingsecret")?;
+
+        // Pin server cert before Step 5 mTLS verification
+        self.pinned_server_cert_der = Some(server_cert_der);
+
+        // Step 5: HTTPS mTLS pairchallenge
+        let step5_path = format!(
+            "/pair?uniqueid={}&devicename=roth&updateState=1&phrase=pairchallenge",
+            self.identity.unique_id
+        );
+        let step5_xml = self.https_get(&step5_path, self.io_timeout)?;
+        ensure_paired_flag(&step5_xml, "pairchallenge_https")?;
+
+        Ok(PairingResult {
+            host_ip: self.host.clone(),
+            host_name: info.hostname,
+            host_uuid: info.unique_id,
+            server_cert_pem,
+            server_cert_fingerprint_sha256: server_cert_fp,
+            https_port: self.https_port,
+        })
+    }
+
+    /// Requests `/unpair` on the host over HTTP (best-effort cleanup on pairing cancellation).
+    pub fn unpair_best_effort(&self) {
+        let path = format!("/unpair?uniqueid={}", self.identity.unique_id);
+        let _ = self.http_get(&path, Duration::from_secs(3));
+    }
+
+    /// Fetches `/applist` over mTLS HTTPS.
+    pub fn get_app_list(&self) -> Result<Vec<RemoteApp>, GameStreamError> {
+        let uuid = random_uuid_v4();
+        let path = format!(
+            "/applist?uniqueid={}&uuid={}",
+            self.identity.unique_id, uuid
+        );
+        let body = self.https_get(&path, self.io_timeout)?;
+        parse_app_list_xml(&body)
+    }
+
+    /// Calls `/launch` (or `/resume` when the target `app_id` is already running on the host).
+    pub fn launch_or_resume(
+        &self,
+        server_info: &ServerInfo,
+        params: &LaunchParameters,
+    ) -> Result<LaunchResponse, GameStreamError> {
+        let uuid = random_uuid_v4();
+        let rikey_hex = hex::encode(params.rikey);
+        let surround_info = ffi::surround_audio_info_from_config(params.audio_configuration);
+        let extra_query = ffi::launch_url_query_parameters();
+        let resuming = server_info.current_game == params.app_id && params.app_id != 0;
+
+        let path = if resuming {
+            format!(
+                "/resume?uniqueid={}&uuid={}&rikey={}&rikeyid={}&surroundAudioInfo={}{}",
+                self.identity.unique_id,
+                uuid,
+                rikey_hex,
+                params.rikey_id,
+                surround_info,
+                extra_query
+            )
+        } else {
+            let local_audio = if params.local_audio { 1 } else { 0 };
+            let hdr_flag = if params.hdr { 1 } else { 0 };
+            format!(
+                "/launch?uniqueid={}&uuid={}&appid={}&mode={}x{}x{}&additionalStates=1&sops=0&rikey={}&rikeyid={}&localAudioPlayMode={}&surroundAudioInfo={}&remoteControllersBitmap=0&gcmap=0&gcpersist=0&hdrMode={}{}",
+                self.identity.unique_id,
+                uuid,
+                params.app_id,
+                params.width,
+                params.height,
+                params.fps,
+                rikey_hex,
+                params.rikey_id,
+                local_audio,
+                surround_info,
+                hdr_flag,
+                extra_query
+            )
+        };
+
+        let xml = self.https_get(&path, Duration::from_secs(20))?;
+        check_xml_status_ok(&xml)?;
+
+        let session_url = extract_xml_tag(&xml, "sessionUrl0")
+            .unwrap_or_else(|| format!("rtsp://{}:48010", self.host));
+
+        Ok(LaunchResponse {
+            session_url,
+            resumed: resuming,
+        })
+    }
+
+    /// Explicitly terminates the running remote application via `/cancel`.
+    /// NEVER called by local Disconnect — only invoked when the user explicitly requests remote quit.
+    pub fn cancel_remote_app(&self) -> Result<(), GameStreamError> {
+        let uuid = random_uuid_v4();
+        let path = format!(
+            "/cancel?uniqueid={}&uuid={}",
+            self.identity.unique_id, uuid
+        );
+        let xml = self.https_get(&path, self.io_timeout)?;
+        check_xml_status_ok(&xml)
+    }
+
+    fn connect_tcp(&self, port: u16, io_timeout: Duration) -> Result<TcpStream, GameStreamError> {
+        let addr_str = format!("{}:{}", self.host, port);
+        let addrs: Vec<SocketAddr> = addr_str
+            .to_socket_addrs()
+            .map_err(|e| GameStreamError::Network(format!("resolve {addr_str}: {e}")))?
+            .collect();
+        let addr = addrs
+            .first()
+            .copied()
+            .ok_or_else(|| GameStreamError::Network(format!("no addresses resolved for {addr_str}")))?;
+
+        let stream = TcpStream::connect_timeout(&addr, self.connect_timeout)
+            .map_err(|e| GameStreamError::Network(format!("connect {addr}: {e}")))?;
+        let _ = stream.set_read_timeout(Some(io_timeout));
+        let _ = stream.set_write_timeout(Some(io_timeout));
+        let _ = stream.set_nodelay(true);
+        Ok(stream)
+    }
+
+    fn http_get(&self, path: &str, timeout: Duration) -> Result<String, GameStreamError> {
+        let mut stream = self.connect_tcp(self.http_port, timeout)?;
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {}:{}\r\nUser-Agent: PrismDesk/0.1\r\nConnection: close\r\n\r\n",
+            self.host, self.http_port
+        );
+        stream
+            .write_all(req.as_bytes())
+            .map_err(|e| GameStreamError::Network(format!("HTTP write: {e}")))?;
+        stream
+            .flush()
+            .map_err(|e| GameStreamError::Network(format!("HTTP flush: {e}")))?;
+
+        read_http_response_body(&mut stream)
+    }
+
+    fn https_get(&self, path: &str, timeout: Duration) -> Result<String, GameStreamError> {
+        let tcp = self.connect_tcp(self.https_port, timeout)?;
+
+        let verifier = Arc::new(PinnedServerCertVerifier {
+            expected_der: self.pinned_server_cert_der.clone(),
+            observed_der: Arc::new(Mutex::new(None)),
+        });
+
+        let client_cert = CertificateDer::from(self.identity.cert_der.clone());
+        let client_key =
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.identity.key_der.clone()));
+
+        let provider = Arc::new(ring_crypto_provider());
+        let tls_config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| GameStreamError::Tls(format!("TLS protocol config: {e}")))?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_client_auth_cert(vec![client_cert], client_key)
+            .map_err(|e| GameStreamError::Tls(format!("client mTLS cert setup: {e}")))?;
+
+        let server_name = ServerName::try_from(self.host.clone())
+            .or_else(|_| ServerName::try_from("prismdesk.local"))
+            .map_err(|e| GameStreamError::Tls(format!("server name: {e}")))?;
+
+        let conn = ClientConnection::new(Arc::new(tls_config), server_name)
+            .map_err(|e| GameStreamError::Tls(format!("TLS connection init: {e}")))?;
+        let mut tls_stream = StreamOwned::new(conn, tcp);
+
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {}:{}\r\nUser-Agent: PrismDesk/0.1\r\nConnection: close\r\n\r\n",
+            self.host, self.https_port
+        );
+        tls_stream
+            .write_all(req.as_bytes())
+            .map_err(|e| GameStreamError::Tls(format!("HTTPS write: {e}")))?;
+        tls_stream
+            .flush()
+            .map_err(|e| GameStreamError::Tls(format!("HTTPS flush: {e}")))?;
+
+        read_http_response_body(&mut tls_stream)
+    }
+}
+
+/// Validates host IP or DNS hostname to prevent injection / malformed requests.
+pub fn validate_host(raw: &str) -> Result<String, GameStreamError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 253
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '/' | '\\' | '?' | '#' | '@' | ':' | ';' | '&' | '|')
+        })
+    {
+        return Err(GameStreamError::InvalidHost(raw.to_string()));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn read_http_response_body<R: Read>(reader: &mut R) -> Result<String, GameStreamError> {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&buf[..n]);
+                if raw.len() > 4 * 1024 * 1024 {
+                    return Err(GameStreamError::Http {
+                        status: 500,
+                        message: "HTTP response exceeded 4 MiB safety limit".to_string(),
+                    });
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                if !raw.is_empty() {
+                    break;
+                }
+                return Err(GameStreamError::Network(format!("HTTP read: {e}")));
+            }
+        }
+    }
+
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| GameStreamError::Http {
+            status: 0,
+            message: "malformed HTTP response (missing header separator)".to_string(),
+        })?;
+
+    let headers_str = String::from_utf8_lossy(&raw[..split]);
+    let status = headers_str
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(0);
+
+    let is_chunked = headers_str.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
+
+    let body_bytes = &raw[split + 4..];
+    let decoded_body = if is_chunked {
+        decode_chunked_body(body_bytes)
+    } else {
+        body_bytes.to_vec()
+    };
+
+    let body = String::from_utf8_lossy(&decoded_body).into_owned();
+    if !(200..300).contains(&status) {
+        return Err(GameStreamError::Http {
+            status,
+            message: body.chars().take(240).collect(),
+        });
+    }
+
+    Ok(body)
+}
+
+fn decode_chunked_body(mut input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    while !input.is_empty() {
+        let Some(crlf) = input.windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_str = String::from_utf8_lossy(&input[..crlf]);
+        let size_hex = size_str.split(';').next().unwrap_or("").trim();
+        let Ok(chunk_size) = usize::from_str_radix(size_hex, 16) else {
+            break;
+        };
+        input = &input[crlf + 2..];
+        if chunk_size == 0 {
+            break;
+        }
+        let take = chunk_size.min(input.len());
+        out.extend_from_slice(&input[..take]);
+        input = &input[take..];
+        if input.starts_with(b"\r\n") {
+            input = &input[2..];
+        }
+    }
+    out
+}
+
+fn random_uuid_v4() -> String {
+    let mut b: [u8; 16] = random_bytes();
+    b[6] = (b[6] & 0x0F) | 0x40;
+    b[8] = (b[8] & 0x3F) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
+/// Parses `<root status_code="200" ...>` status attribute.
+pub fn check_xml_status_ok(xml: &str) -> Result<(), GameStreamError> {
+    if let Some(code_str) = extract_xml_attr(xml, "status_code") {
+        if let Ok(code) = code_str.parse::<i32>() {
+            if code != 200 {
+                let msg = extract_xml_attr(xml, "status_message")
+                    .unwrap_or_else(|| "host rejected GameStream request".to_string());
+                return Err(GameStreamError::Xml(format!(
+                    "status_code={code}: {msg}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_paired_flag(xml: &str, stage: &'static str) -> Result<(), GameStreamError> {
+    check_xml_status_ok(xml)?;
+    let paired = extract_xml_tag(xml, "paired").unwrap_or_default();
+    if paired.trim() != "1" {
+        let msg = extract_xml_attr(xml, "status_message")
+            .unwrap_or_else(|| format!("host returned <paired>{paired}</paired>"));
+        return Err(GameStreamError::Pairing { stage, reason: msg });
+    }
+    Ok(())
+}
+
+/// Parses GameStream `/serverinfo` XML response.
+pub fn parse_server_info_xml(
+    xml: &str,
+    fallback_https_port: u16,
+) -> Result<ServerInfo, GameStreamError> {
+    check_xml_status_ok(xml)?;
+
+    let hostname = extract_xml_tag(xml, "hostname").unwrap_or_else(|| "PrismDesk Host".to_string());
+    let unique_id = extract_xml_tag(xml, "uniqueid").unwrap_or_default();
+    let app_version =
+        extract_xml_tag(xml, "appversion").unwrap_or_else(|| "7.1.431.0".to_string());
+    let gfe_version =
+        extract_xml_tag(xml, "GfeVersion").unwrap_or_else(|| "3.23.0.74".to_string());
+    let https_port = extract_xml_tag(xml, "HttpsPort")
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(fallback_https_port);
+    let server_codec_mode_support = extract_xml_tag(xml, "ServerCodecModeSupport")
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .unwrap_or(ffi::VIDEO_FORMAT_H264 | ffi::VIDEO_FORMAT_H265);
+    let pair_status = extract_xml_tag(xml, "PairStatus")
+        .map(|s| s.trim() == "1")
+        .unwrap_or(false);
+    let state = extract_xml_tag(xml, "state").unwrap_or_else(|| "PRISMDESK_SERVER_FREE".to_string());
+    let current_game = extract_xml_tag(xml, "currentgame")
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+
+    Ok(ServerInfo {
+        hostname,
+        unique_id,
+        app_version,
+        gfe_version,
+        https_port,
+        server_codec_mode_support,
+        pair_status,
+        state,
+        current_game,
+    })
+}
+
+/// Parses GameStream `/applist` XML response.
+pub fn parse_app_list_xml(xml: &str) -> Result<Vec<RemoteApp>, GameStreamError> {
+    check_xml_status_ok(xml)?;
+    let mut apps = Vec::new();
+    let mut cursor = xml;
+    while let Some(start) = cursor.find("<App>") {
+        let rest = &cursor[start + 5..];
+        let Some(end) = rest.find("</App>") else {
+            break;
+        };
+        let block = &rest[..end];
+        if let (Some(id_str), Some(title)) =
+            (extract_xml_tag(block, "ID"), extract_xml_tag(block, "AppTitle"))
+        {
+            if let Ok(id) = id_str.trim().parse::<u32>() {
+                let hdr_supported = extract_xml_tag(block, "IsHdrSupported")
+                    .map(|v| v.trim() == "1")
+                    .unwrap_or(false);
+                apps.push(RemoteApp {
+                    id,
+                    title: decode_xml_entities(title.trim()),
+                    hdr_supported,
+                });
+            }
+        }
+        cursor = &rest[end + 6..];
+    }
+    Ok(apps)
+}
+
+/// Extracts the inner text of the first `<tag>...</tag>` occurrence.
+pub fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let rest = &xml[start..];
+    let end = rest.find(&close)?;
+    Some(rest[..end].to_string())
+}
+
+/// Extracts an XML attribute value `attr="..."` from the root element.
+pub fn extract_xml_attr(xml: &str, attr: &str) -> Option<String> {
+    let pattern = format!("{attr}=\"");
+    let start = xml.find(&pattern)? + pattern.len();
+    let rest = &xml[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+fn decode_xml_entities(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}

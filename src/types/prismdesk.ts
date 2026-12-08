@@ -1,0 +1,258 @@
+export type AppRole = "client" | "host";
+
+export type ConnectionType = "direct" | "peer_relay" | "derp" | "unknown";
+
+export interface TailscalePeer {
+  id: string;
+  hostname: string;
+  dns_name: string;
+  tailscale_ip: string;
+  os: string;
+  online: boolean;
+  connection_type: ConnectionType;
+  relay: string | null;
+  tailscale_rtt_ms: number | null;
+  is_self: boolean;
+  taildrop_capable: boolean;
+  paired: boolean;
+  last_seen: string | null;
+}
+
+export interface TailscaleStatus {
+  installed: boolean;
+  running: boolean;
+  logged_in: boolean;
+  needs_approval: boolean;
+  unattended_enabled: boolean | null;
+  tailnet_name: string | null;
+  self_node: TailscalePeer | null;
+  peers: TailscalePeer[];
+  error: string | null;
+}
+
+export interface PingResult {
+  host_ip: string;
+  reachable: boolean;
+  tailscale_rtt_ms: number | null;
+  connection_type: ConnectionType;
+  relay: string | null;
+  raw_output: string;
+  error: string | null;
+}
+
+export type DiagnosticSeverity = "ok" | "warn" | "error" | "info";
+
+export type DiagnosticCategory =
+  | "tailscale"
+  | "clash"
+  | "gpu"
+  | "virtual_display"
+  | "host_ipc"
+  | "firewall";
+
+export interface DiagnosticItem {
+  id: string;
+  category: DiagnosticCategory;
+  title: string;
+  summary: string;
+  severity: DiagnosticSeverity;
+  detail: string;
+  copyable_snippet: string | null;
+}
+
+export interface GpuEncoderInfo {
+  name: string;
+  vendor: string;
+  hevc_8bit: boolean;
+  hevc_10bit_hdr: boolean;
+  hevc_444: boolean;
+  av1_encode: boolean;
+  notes: string;
+}
+
+export interface PreflightReport {
+  checked_at: string;
+  overall: DiagnosticSeverity;
+  items: DiagnosticItem[];
+  gpu_encoders: GpuEncoderInfo[];
+  sudovda_status: string;
+  clash_fake_ip_detected: boolean;
+  host_ipc_ready: boolean;
+  legacy_port_conflict: boolean;
+}
+
+export type QualityPresetId =
+  | "office_1440p60"
+  | "smooth_1440p120"
+  | "saver_1080p";
+
+export type VideoCodec = "hevc" | "h264";
+
+export type WindowMode = "windowed" | "borderless" | "fullscreen";
+
+export interface QualityPreset {
+  id: QualityPresetId;
+  name: string;
+  tagline: string;
+  description: string;
+  width: number;
+  height: number;
+  fps: number;
+  bitrate_kbps: number;
+  codec: VideoCodec;
+  hdr: boolean;
+  yuv444: boolean;
+  vsync: boolean;
+  frame_pacing: boolean;
+  window_mode: WindowMode;
+  absolute_mouse: boolean;
+  capture_sys_keys: boolean;
+  badges: string[];
+  capability_note: string;
+  is_default: boolean;
+}
+
+export interface StreamLaunchOptions {
+  host_ip: string;
+  host_name: string;
+  app_name: string;
+  preset: QualityPresetId;
+  width: number;
+  height: number;
+  fps: number;
+  bitrate_kbps: number;
+  codec: VideoCodec;
+  hdr: boolean;
+  yuv444: boolean;
+  vsync: boolean;
+  frame_pacing: boolean;
+  window_mode: WindowMode;
+  absolute_mouse: boolean;
+  capture_sys_keys: boolean;
+}
+
+export interface ActiveSession {
+  session_id: string;
+  host_ip: string;
+  host_name: string;
+  app_name: string;
+  preset: QualityPresetId;
+  started_at: string;
+  codec: VideoCodec;
+  width: number;
+  height: number;
+  fps: number;
+  native_embedded: boolean;
+}
+
+export type PairingStage =
+  | "idle"
+  | "waiting_host_confirm"
+  | "paired"
+  | "failed";
+
+export interface PairingSession {
+  host_ip: string;
+  host_name: string;
+  pin: string | null;
+  client_cert_fingerprint: string | null;
+  stage: PairingStage;
+  message: string;
+  granted_baseline: string[];
+}
+
+export interface PendingPairRequest {
+  request_id: string;
+  client_name: string;
+  client_ip: string;
+  client_cert_fingerprint: string;
+  pin_hint: string | null;
+  requested_at: string;
+  expires_at: string | null;
+}
+
+export interface PairedHost {
+  host_ip: string;
+  host_name: string;
+  cert_fingerprint: string;
+  paired_at: string;
+  role: AppRole;
+  app_names: string[];
+}
+
+export interface UnifiedHostStatus {
+  service_installed: boolean;
+  service_running: boolean;
+  ipc_connected: boolean;
+  pipe_name: string;
+  run_mode: string;
+  vda_status: string;
+  vda_ok: boolean;
+  ensure_only_display: boolean;
+  headless_mode: boolean;
+  privacy_blackout_enabled: boolean;
+  privacy_mode_ready: boolean;
+  active_client_count: number;
+  paired_clients: PairedHost[];
+  pending_pair_requests: PendingPairRequest[];
+  listen_port: number;
+  legacy_conflict: string | null;
+  last_error: string | null;
+}
+
+export type LogComponent = "app" | "client" | "host" | "vda" | "network";
+
+export type LogLevel = "trace" | "debug" | "info" | "warn" | "error";
+
+export interface UnifiedLogEntry {
+  id: number;
+  timestamp: string;
+  level: LogLevel;
+  component: LogComponent;
+  source: string;
+  message: string;
+}
+
+export interface UnifiedLogExport {
+  exported_at: string;
+  log_path: string;
+  entry_count: number;
+  redacted_count: number;
+  content: string;
+}
+
+export interface DevicePresetOverride {
+  preset: QualityPresetId;
+  bitrate_kbps: number | null;
+  codec: VideoCodec | null;
+  hdr: boolean | null;
+  yuv444: boolean | null;
+  vsync: boolean | null;
+  frame_pacing: boolean | null;
+  window_mode: WindowMode | null;
+  absolute_mouse: boolean | null;
+  capture_sys_keys: boolean | null;
+}
+
+export interface AppConfig {
+  version: number;
+  role: AppRole;
+  allow_remote_control: boolean;
+  minimize_to_tray_on_close: boolean;
+  autostart_minimized: boolean;
+  host_ensure_only_display: boolean;
+  host_headless_mode: boolean;
+  host_privacy_blackout: boolean;
+  host_listen_port: number;
+  client_cert_path: string | null;
+  client_key_path: string | null;
+  paired_hosts: PairedHost[];
+  device_presets: Record<string, DevicePresetOverride>;
+  recent_hosts: string[];
+}
+
+export interface ShortcutItem {
+  keys: string;
+  action: string;
+  description: string;
+}

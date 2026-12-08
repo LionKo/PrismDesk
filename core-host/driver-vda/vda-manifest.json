@@ -1,0 +1,30 @@
+{
+  "schema_version": "1.0.0",
+  "component": "prismdesk-vda",
+  "driver_family": "SudoMaker Virtual Display Adapter (IddCx UMDF2)",
+  "hardware_id": "Root\\SudoVDA",
+  "device_interface_guid": "{946A7B1A-EBBC-422A-A81F-F07C8D41D34F}",
+  "friendly_name_pattern": "SudoMaker Virtual Display Adapter",
+  "personal_use_policy": {
+    "reuse_existing_healthy_adapter": true,
+    "silent_root_cert_import": false,
+    "require_explicit_opt_in_for_self_signed": true,
+    "ownership_manifest_path": "%ProgramData%\\PrismDesk\\ownership.json"
+  },
+  "recovery_policy": {
+    "snapshot_before_exclusive": true,
+    "restore_on_disconnect": true,
+    "restore_on_service_stop": true,
+    "fallback_topology": "SDC_TOPOLOGY_EXTEND"
+  },
+  "supported_presets": [
+    { "id": "office_1440p60", "width": 2560, "height": 1440, "refresh_hz": 60, "hdr_capable": true },
+    { "id": "smooth_1440p120", "width": 2560, "height": 1440, "refresh_hz": 120, "hdr_capable": true },
+    { "id": "saver_1080p", "width": 1920, "height": 1080, "refresh_hz": 60, "hdr_capable": false }
+  ],
+  "expected_payload_files": [
+    "SudoVDA.inf",
+    "SudoVDA.cat",
+    "SudoVDA.dll"
+  ]
+}

@@ -1,0 +1,52 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Frontend build outputs
+dist/
+dist-ssr/
+*.local
+
+# Rust / Tauri build outputs
+target/
+src-tauri/target/
+src-tauri/gen/
+
+# Installer build outputs & staged binaries (never commit unsigned/fetched payloads)
+installer/staging/
+installer/output/
+installer/dist/
+installer/*.exe
+installer/*.msi
+installer/**/*.exe
+installer/**/*.msi
+
+# Logs, backups & temporary files
+*.log
+*.bak
+*.bak*
+*.tmp
+*.orig
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Editor & OS files
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+
+# Local secrets / credentials (hard rule: never commit plaintext secrets)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+sunshine_state.json
+portable.dat
+Moonlight.ini

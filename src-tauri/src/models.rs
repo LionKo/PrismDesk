@@ -1,0 +1,368 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppRole {
+    Client,
+    Host,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionType {
+    Direct,
+    PeerRelay,
+    Derp,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TailscalePeer {
+    pub id: String,
+    pub hostname: String,
+    pub dns_name: String,
+    pub tailscale_ip: String,
+    pub os: String,
+    pub online: bool,
+    pub connection_type: ConnectionType,
+    pub relay: Option<String>,
+    pub tailscale_rtt_ms: Option<f64>,
+    pub is_self: bool,
+    pub taildrop_capable: bool,
+    pub paired: bool,
+    pub last_seen: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TailscaleStatus {
+    pub installed: bool,
+    pub running: bool,
+    pub logged_in: bool,
+    pub needs_approval: bool,
+    pub unattended_enabled: Option<bool>,
+    pub tailnet_name: Option<String>,
+    pub self_node: Option<TailscalePeer>,
+    pub peers: Vec<TailscalePeer>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PingResult {
+    pub host_ip: String,
+    pub reachable: bool,
+    pub tailscale_rtt_ms: Option<f64>,
+    pub connection_type: ConnectionType,
+    pub relay: Option<String>,
+    pub raw_output: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticSeverity {
+    Ok,
+    Warn,
+    Error,
+    Info,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticCategory {
+    Tailscale,
+    Clash,
+    Gpu,
+    VirtualDisplay,
+    HostIpc,
+    Firewall,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticItem {
+    pub id: String,
+    pub category: DiagnosticCategory,
+    pub title: String,
+    pub summary: String,
+    pub severity: DiagnosticSeverity,
+    pub detail: String,
+    pub copyable_snippet: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuEncoderInfo {
+    pub name: String,
+    pub vendor: String,
+    pub hevc_8bit: bool,
+    pub hevc_10bit_hdr: bool,
+    pub hevc_444: bool,
+    pub av1_encode: bool,
+    pub notes: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreflightReport {
+    pub checked_at: String,
+    pub overall: DiagnosticSeverity,
+    pub items: Vec<DiagnosticItem>,
+    pub gpu_encoders: Vec<GpuEncoderInfo>,
+    pub sudovda_status: String,
+    pub clash_fake_ip_detected: bool,
+    pub host_ipc_ready: bool,
+    pub legacy_port_conflict: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QualityPresetId {
+    #[serde(rename = "office_1440p60")]
+    Office1440p60,
+    #[serde(rename = "smooth_1440p120")]
+    Smooth1440p120,
+    #[serde(rename = "saver_1080p")]
+    Saver1080p,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoCodec {
+    Hevc,
+    H264,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowMode {
+    Windowed,
+    Borderless,
+    Fullscreen,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QualityPreset {
+    pub id: QualityPresetId,
+    pub name: String,
+    pub tagline: String,
+    pub description: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+    pub codec: VideoCodec,
+    pub hdr: bool,
+    pub yuv444: bool,
+    pub vsync: bool,
+    pub frame_pacing: bool,
+    pub window_mode: WindowMode,
+    pub absolute_mouse: bool,
+    pub capture_sys_keys: bool,
+    pub badges: Vec<String>,
+    pub capability_note: String,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamLaunchOptions {
+    pub host_ip: String,
+    pub host_name: String,
+    pub app_name: String,
+    pub preset: QualityPresetId,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+    pub codec: VideoCodec,
+    pub hdr: bool,
+    pub yuv444: bool,
+    pub vsync: bool,
+    pub frame_pacing: bool,
+    pub window_mode: WindowMode,
+    pub absolute_mouse: bool,
+    pub capture_sys_keys: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveSession {
+    pub session_id: String,
+    pub host_ip: String,
+    pub host_name: String,
+    pub app_name: String,
+    pub preset: QualityPresetId,
+    pub started_at: String,
+    pub codec: VideoCodec,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub native_embedded: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairingStage {
+    Idle,
+    WaitingHostConfirm,
+    Paired,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingSession {
+    pub host_ip: String,
+    pub host_name: String,
+    pub pin: Option<String>,
+    pub client_cert_fingerprint: Option<String>,
+    pub stage: PairingStage,
+    pub message: String,
+    pub granted_baseline: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingPairRequest {
+    pub request_id: String,
+    pub client_name: String,
+    pub client_ip: String,
+    pub client_cert_fingerprint: String,
+    pub pin_hint: Option<String>,
+    pub requested_at: String,
+    pub expires_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairedHost {
+    pub host_ip: String,
+    pub host_name: String,
+    pub cert_fingerprint: String,
+    pub paired_at: String,
+    pub role: AppRole,
+    pub app_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnifiedHostStatus {
+    pub service_installed: bool,
+    pub service_running: bool,
+    pub ipc_connected: bool,
+    pub pipe_name: String,
+    pub run_mode: String,
+    pub vda_status: String,
+    pub vda_ok: bool,
+    pub ensure_only_display: bool,
+    pub headless_mode: bool,
+    pub privacy_blackout_enabled: bool,
+    pub privacy_mode_ready: bool,
+    pub active_client_count: u32,
+    pub paired_clients: Vec<PairedHost>,
+    pub pending_pair_requests: Vec<PendingPairRequest>,
+    pub listen_port: u16,
+    pub legacy_conflict: Option<String>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogComponent {
+    App,
+    Client,
+    Host,
+    Vda,
+    Network,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogLevel {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnifiedLogEntry {
+    pub id: u64,
+    pub timestamp: String,
+    pub level: LogLevel,
+    pub component: LogComponent,
+    pub source: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnifiedLogExport {
+    pub exported_at: String,
+    pub log_path: String,
+    pub entry_count: usize,
+    pub redacted_count: usize,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevicePresetOverride {
+    pub preset: QualityPresetId,
+    pub bitrate_kbps: Option<u32>,
+    pub codec: Option<VideoCodec>,
+    pub hdr: Option<bool>,
+    pub yuv444: Option<bool>,
+    pub vsync: Option<bool>,
+    pub frame_pacing: Option<bool>,
+    pub window_mode: Option<WindowMode>,
+    pub absolute_mouse: Option<bool>,
+    pub capture_sys_keys: Option<bool>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_role_host() -> AppRole {
+    AppRole::Host
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppConfig {
+    pub version: u32,
+    #[serde(default = "default_role_host")]
+    pub role: AppRole,
+    #[serde(default = "default_true")]
+    pub allow_remote_control: bool,
+    pub minimize_to_tray_on_close: bool,
+    pub autostart_minimized: bool,
+    pub host_ensure_only_display: bool,
+    pub host_headless_mode: bool,
+    pub host_privacy_blackout: bool,
+    pub host_listen_port: u16,
+    pub client_cert_path: Option<String>,
+    pub client_key_path: Option<String>,
+    pub paired_hosts: Vec<PairedHost>,
+    pub device_presets: HashMap<String, DevicePresetOverride>,
+    pub recent_hosts: Vec<String>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            role: AppRole::Host,
+            allow_remote_control: true,
+            minimize_to_tray_on_close: true,
+            autostart_minimized: false,
+            host_ensure_only_display: true,
+            host_headless_mode: true,
+            host_privacy_blackout: false,
+            host_listen_port: 47989,
+            client_cert_path: None,
+            client_key_path: None,
+            paired_hosts: Vec::new(),
+            device_presets: HashMap::new(),
+            recent_hosts: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShortcutItem {
+    pub keys: String,
+    pub action: String,
+    pub description: String,
+}

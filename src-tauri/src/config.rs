@@ -1,0 +1,271 @@
+use crate::logger;
+use crate::models::{AppConfig, LogComponent, LogLevel, PairedHost};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+static CONFIG_CACHE: OnceLock<Mutex<AppConfig>> = OnceLock::new();
+
+pub fn prismdesk_data_dir() -> PathBuf {
+    if let Ok(override_dir) = std::env::var("PRISMDESK_DATA_DIR") {
+        let trimmed = override_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("PrismDesk")
+}
+
+pub fn config_file_path() -> PathBuf {
+    prismdesk_data_dir().join("prismdesk.json")
+}
+
+pub fn certs_dir_path() -> PathBuf {
+    prismdesk_data_dir().join("certs")
+}
+
+pub fn load_config_from_path(path: &Path) -> Result<AppConfig, String> {
+    if !path.exists() {
+        return Ok(AppConfig::default());
+    }
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read config {}: {}", path.display(), e))?;
+    let mut cfg: AppConfig = serde_json::from_str(&raw)
+        .map_err(|e| format!("failed to parse config {}: {}", path.display(), e))?;
+    if cfg.version == 0 {
+        cfg.version = 1;
+    }
+    if cfg.host_listen_port == 0 {
+        cfg.host_listen_port = 47989;
+    }
+    Ok(cfg)
+}
+
+pub fn save_config_to_path(path: &Path, cfg: &AppConfig) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create config dir {}: {}", parent.display(), e))?;
+    }
+    let payload = serde_json::to_string_pretty(cfg)
+        .map_err(|e| format!("failed to serialize config: {}", e))?;
+    let tmp_path = path.with_extension("json.tmp");
+    fs::write(&tmp_path, payload.as_bytes())
+        .map_err(|e| format!("failed to write temp config {}: {}", tmp_path.display(), e))?;
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+    fs::rename(&tmp_path, path)
+        .map_err(|e| format!("failed to commit config {}: {}", path.display(), e))?;
+    Ok(())
+}
+
+fn cache() -> &'static Mutex<AppConfig> {
+    CONFIG_CACHE.get_or_init(|| {
+        let path = config_file_path();
+        let loaded = load_config_from_path(&path).unwrap_or_else(|err| {
+            logger::log_entry(
+                LogLevel::Warn,
+                LogComponent::App,
+                "prismdesk::config",
+                format!("使用默认配置（加载失败：{}）", err),
+            );
+            AppConfig::default()
+        });
+        Mutex::new(loaded)
+    })
+}
+
+pub fn get_config_snapshot() -> AppConfig {
+    let guard = cache().lock().unwrap_or_else(|e| e.into_inner());
+    guard.clone()
+}
+
+pub fn mutate_config<F>(mutator: F) -> Result<AppConfig, String>
+where
+    F: FnOnce(&mut AppConfig),
+{
+    let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
+    mutator(&mut guard);
+    if guard.version == 0 {
+        guard.version = 1;
+    }
+    if guard.host_listen_port == 0 {
+        guard.host_listen_port = 47989;
+    }
+    let path = config_file_path();
+    save_config_to_path(&path, &guard)?;
+    Ok(guard.clone())
+}
+
+pub fn list_paired_hosts_from_config() -> Vec<PairedHost> {
+    get_config_snapshot().paired_hosts
+}
+
+pub fn is_host_paired_in_config(host_ip: &str) -> bool {
+    let needle = host_ip.trim();
+    if needle.is_empty() {
+        return false;
+    }
+    get_config_snapshot()
+        .paired_hosts
+        .iter()
+        .any(|h| h.host_ip.eq_ignore_ascii_case(needle) && !h.cert_fingerprint.trim().is_empty())
+}
+
+pub fn upsert_paired_host(host: PairedHost) -> Result<AppConfig, String> {
+    let ip = host.host_ip.clone();
+    mutate_config(|cfg| {
+        cfg.paired_hosts
+            .retain(|existing| !existing.host_ip.eq_ignore_ascii_case(&ip));
+        cfg.paired_hosts.push(host);
+        cfg.recent_hosts.retain(|r| !r.eq_ignore_ascii_case(&ip));
+        cfg.recent_hosts.insert(0, ip);
+        cfg.recent_hosts.truncate(8);
+    })
+}
+
+pub fn remove_paired_host(host_ip: &str) -> Result<bool, String> {
+    let target = host_ip.trim().to_string();
+    let mut removed = false;
+    mutate_config(|cfg| {
+        let before = cfg.paired_hosts.len();
+        cfg.paired_hosts
+            .retain(|h| !h.host_ip.eq_ignore_ascii_case(&target));
+        removed = cfg.paired_hosts.len() < before;
+    })?;
+    Ok(removed)
+}
+
+pub fn record_recent_host(host_ip: &str) -> Result<AppConfig, String> {
+    let target = host_ip.trim().to_string();
+    mutate_config(|cfg| {
+        if target.is_empty() {
+            return;
+        }
+        cfg.recent_hosts
+            .retain(|r| !r.eq_ignore_ascii_case(&target));
+        cfg.recent_hosts.insert(0, target);
+        cfg.recent_hosts.truncate(8);
+    })
+}
+
+#[tauri::command]
+pub fn get_app_config() -> Result<AppConfig, String> {
+    Ok(get_config_snapshot())
+}
+
+#[tauri::command]
+pub fn update_app_config(config: AppConfig) -> Result<AppConfig, String> {
+    let updated = mutate_config(|cfg| {
+        *cfg = config;
+    })?;
+    logger::log_entry(
+        LogLevel::Info,
+        LogComponent::App,
+        "prismdesk::config",
+        format!(
+            "已保存统一配置 prismdesk.json（允许远控本机={}，托盘常驻={}，开机自启隐藏={}，宿主端口={}）",
+            updated.allow_remote_control,
+            updated.minimize_to_tray_on_close,
+            updated.autostart_minimized,
+            updated.host_listen_port
+        ),
+    );
+    Ok(updated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{AppRole, DevicePresetOverride, QualityPresetId};
+
+    #[test]
+    fn roundtrip_unified_config_json() {
+        let tmp = std::env::temp_dir().join(format!(
+            "prismdesk-config-test-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let path = tmp.join("prismdesk.json");
+
+        let mut cfg = AppConfig::default();
+        assert!(cfg.allow_remote_control);
+        cfg.role = AppRole::Host;
+        cfg.allow_remote_control = false;
+        cfg.minimize_to_tray_on_close = true;
+        cfg.autostart_minimized = true;
+        cfg.paired_hosts.push(PairedHost {
+            host_ip: "100.64.0.20".into(),
+            host_name: "Workstation-B".into(),
+            cert_fingerprint: "SHA256:AA:BB:CC".into(),
+            paired_at: "2026-12-07T00:00:00Z".into(),
+            role: AppRole::Host,
+            app_names: vec!["Desktop".into()],
+        });
+        cfg.device_presets.insert(
+            "100.64.0.20".into(),
+            DevicePresetOverride {
+                preset: QualityPresetId::Office1440p60,
+                bitrate_kbps: Some(40000),
+                codec: None,
+                hdr: Some(false),
+                yuv444: Some(false),
+                vsync: Some(false),
+                frame_pacing: Some(false),
+                window_mode: None,
+                absolute_mouse: Some(true),
+                capture_sys_keys: Some(false),
+            },
+        );
+
+        save_config_to_path(&path, &cfg).expect("save config");
+        let loaded = load_config_from_path(&path).expect("load config");
+        assert_eq!(loaded.role, AppRole::Host);
+        assert!(!loaded.allow_remote_control);
+        assert!(loaded.autostart_minimized);
+        assert_eq!(loaded.paired_hosts.len(), 1);
+        assert_eq!(loaded.paired_hosts[0].host_name, "Workstation-B");
+        assert_eq!(
+            loaded
+                .device_presets
+                .get("100.64.0.20")
+                .and_then(|p| p.bitrate_kbps),
+            Some(40000)
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn legacy_config_without_allow_remote_control_defaults_to_true() {
+        let tmp = std::env::temp_dir().join(format!(
+            "prismdesk-legacy-config-test-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let path = tmp.join("prismdesk.json");
+        let legacy_json = r#"{
+            "version": 1,
+            "role": "client",
+            "minimize_to_tray_on_close": true,
+            "autostart_minimized": false,
+            "host_ensure_only_display": true,
+            "host_headless_mode": true,
+            "host_privacy_blackout": false,
+            "host_listen_port": 47989,
+            "client_cert_path": null,
+            "client_key_path": null,
+            "paired_hosts": [],
+            "device_presets": {},
+            "recent_hosts": []
+        }"#;
+        fs::write(&path, legacy_json).expect("write legacy json");
+
+        let loaded = load_config_from_path(&path).expect("load legacy config");
+        assert!(loaded.allow_remote_control);
+        assert_eq!(loaded.role, AppRole::Client);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

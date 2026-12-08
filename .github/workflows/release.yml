@@ -1,0 +1,149 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading v (e.g. 0.1.0)"
+        required: false
+        default: "0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build Windows x64 Installer & Publish Release
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: ver
+        run: |
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $tag = "${{ github.ref_name }}"
+            $version = $tag.TrimStart('v')
+          } else {
+            $version = "${{ inputs.version }}"
+            if ([string]::IsNullOrWhiteSpace($version)) { $version = "0.1.0" }
+            $tag = "v$version"
+          }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Resolved release tag=$tag version=$version"
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Cache portable LLVM-MinGW (ucrt-x86_64)
+        id: cache-llvm-mingw
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/llvm-mingw
+          key: llvm-mingw-20261202-ucrt-x86_64
+
+      - name: Install portable LLVM-MinGW (ucrt-x86_64)
+        if: steps.cache-llvm-mingw.outputs.cache-hit != 'true'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dest = Join-Path $env:RUNNER_TEMP 'llvm-mingw'
+          $zip = Join-Path $env:RUNNER_TEMP 'llvm-mingw.zip'
+          $tag = '20261202'
+          $url = "https://github.com/mstorsjo/llvm-mingw/releases/download/$tag/llvm-mingw-$tag-ucrt-x86_64.zip"
+          curl.exe -fL --retry 3 -o $zip $url
+          if ($LASTEXITCODE -ne 0) {
+            $req = [System.Net.HttpWebRequest]::Create('https://github.com/mstorsjo/llvm-mingw/releases/latest')
+            $req.AllowAutoRedirect = $false
+            $resp = $req.GetResponse()
+            $loc = $resp.Headers['Location']
+            $resp.Close()
+            if ($loc -match '/tag/([^/]+)$') { $tag = $Matches[1] }
+            $url = "https://github.com/mstorsjo/llvm-mingw/releases/download/$tag/llvm-mingw-$tag-ucrt-x86_64.zip"
+            curl.exe -fL --retry 3 -o $zip $url
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download llvm-mingw from $url" }
+          }
+          $tmp = Join-Path $env:RUNNER_TEMP 'llvm-mingw-extract'
+          New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+          tar.exe -xf $zip -C $tmp
+          $inner = Get-ChildItem -Path $tmp -Directory | Select-Object -First 1
+          Move-Item -Path $inner.FullName -Destination $dest
+          Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item $zip -Force -ErrorAction SilentlyContinue
+
+      - name: Setup Rust (stable-x86_64-pc-windows-gnullvm)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable-x86_64-pc-windows-gnullvm
+
+      - name: Configure gnullvm + LLVM-MinGW build environment
+        run: |
+          $bin = Join-Path $env:RUNNER_TEMP 'llvm-mingw\bin'
+          Add-Content -Path $env:GITHUB_PATH -Value $bin
+          @"
+          RUSTUP_TOOLCHAIN=stable-x86_64-pc-windows-gnullvm
+          CARGO_BUILD_TARGET=x86_64-pc-windows-gnullvm
+          CC=x86_64-w64-mingw32-clang.exe
+          CXX=x86_64-w64-mingw32-clang++.exe
+          AR=x86_64-w64-mingw32-ar.exe
+          CC_x86_64_pc_windows_gnullvm=x86_64-w64-mingw32-clang.exe
+          CXX_x86_64_pc_windows_gnullvm=x86_64-w64-mingw32-clang++.exe
+          AR_x86_64_pc_windows_gnullvm=x86_64-w64-mingw32-ar.exe
+          RC=x86_64-w64-mingw32-windres.exe
+          WINDRES=x86_64-w64-mingw32-windres.exe
+          "@ | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Rust build cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release prismdesk.exe and prismdesk-service.exe
+        run: |
+          npm run tauri build -- --no-bundle
+          cargo build --release -p prismdesk-host --bin prismdesk-service
+          Get-Item `
+            "target/x86_64-pc-windows-gnullvm/release/prismdesk.exe", `
+            "target/x86_64-pc-windows-gnullvm/release/prismdesk-service.exe" | Format-Table Name, Length
+
+      - name: Install NSIS (makensis)
+        run: |
+          if (-not (Get-Command makensis.exe -ErrorAction SilentlyContinue) -and -not (Test-Path 'C:\Program Files (x86)\NSIS\makensis.exe')) {
+            choco install nsis -y --no-progress
+          }
+          if (Test-Path 'C:\Program Files (x86)\NSIS\makensis.exe') {
+            Add-Content -Path $env:GITHUB_PATH -Value 'C:\Program Files (x86)\NSIS'
+          }
+
+      - name: Build single-file NSIS installer & SHA256SUMS.txt
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File installer/build-installer.ps1 -Version $ver -SkipTauriBuild
+          Get-ChildItem installer/dist | Format-Table Name, Length
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: PrismDesk ${{ steps.ver.outputs.tag }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          files: |
+            installer/dist/PrismDesk-Setup-${{ steps.ver.outputs.version }}-x64.exe
+            installer/dist/SHA256SUMS.txt
+            target/x86_64-pc-windows-gnullvm/release/prismdesk.exe
+            target/x86_64-pc-windows-gnullvm/release/prismdesk-service.exe
+            installer/BOM.md

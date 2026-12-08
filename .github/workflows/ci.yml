@@ -1,0 +1,107 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify-windows:
+    name: Build & Test (Windows x64 gnullvm)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install frontend dependencies & verify TypeScript/Vite build
+        run: |
+          npm ci
+          npx tsc --noEmit
+          npm run build
+
+      - name: Cache portable LLVM-MinGW (ucrt-x86_64)
+        id: cache-llvm-mingw
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/llvm-mingw
+          key: llvm-mingw-20261202-ucrt-x86_64
+
+      - name: Install portable LLVM-MinGW (ucrt-x86_64)
+        if: steps.cache-llvm-mingw.outputs.cache-hit != 'true'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dest = Join-Path $env:RUNNER_TEMP 'llvm-mingw'
+          $zip = Join-Path $env:RUNNER_TEMP 'llvm-mingw.zip'
+          $tag = '20261202'
+          $url = "https://github.com/mstorsjo/llvm-mingw/releases/download/$tag/llvm-mingw-$tag-ucrt-x86_64.zip"
+          curl.exe -fL --retry 3 -o $zip $url
+          if ($LASTEXITCODE -ne 0) {
+            $req = [System.Net.HttpWebRequest]::Create('https://github.com/mstorsjo/llvm-mingw/releases/latest')
+            $req.AllowAutoRedirect = $false
+            $resp = $req.GetResponse()
+            $loc = $resp.Headers['Location']
+            $resp.Close()
+            if ($loc -match '/tag/([^/]+)$') { $tag = $Matches[1] }
+            $url = "https://github.com/mstorsjo/llvm-mingw/releases/download/$tag/llvm-mingw-$tag-ucrt-x86_64.zip"
+            curl.exe -fL --retry 3 -o $zip $url
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download llvm-mingw from $url" }
+          }
+          $tmp = Join-Path $env:RUNNER_TEMP 'llvm-mingw-extract'
+          New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+          tar.exe -xf $zip -C $tmp
+          $inner = Get-ChildItem -Path $tmp -Directory | Select-Object -First 1
+          Move-Item -Path $inner.FullName -Destination $dest
+          Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item $zip -Force -ErrorAction SilentlyContinue
+
+      - name: Setup Rust (stable-x86_64-pc-windows-gnullvm)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable-x86_64-pc-windows-gnullvm
+
+      - name: Configure gnullvm + LLVM-MinGW build environment
+        run: |
+          $bin = Join-Path $env:RUNNER_TEMP 'llvm-mingw\bin'
+          Add-Content -Path $env:GITHUB_PATH -Value $bin
+          @"
+          RUSTUP_TOOLCHAIN=stable-x86_64-pc-windows-gnullvm
+          CARGO_BUILD_TARGET=x86_64-pc-windows-gnullvm
+          CC=x86_64-w64-mingw32-clang.exe
+          CXX=x86_64-w64-mingw32-clang++.exe
+          AR=x86_64-w64-mingw32-ar.exe
+          CC_x86_64_pc_windows_gnullvm=x86_64-w64-mingw32-clang.exe
+          CXX_x86_64_pc_windows_gnullvm=x86_64-w64-mingw32-clang++.exe
+          AR_x86_64_pc_windows_gnullvm=x86_64-w64-mingw32-ar.exe
+          RC=x86_64-w64-mingw32-windres.exe
+          WINDRES=x86_64-w64-mingw32-windres.exe
+          "@ | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Rust build cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Rust workspace unit & integration tests
+        run: |
+          # GitHub-hosted Windows VMs use Microsoft Basic Render Driver (no physical
+          # NVENC/AMF/QSV GPU, so server_codec_mode_support=0). Skip the three
+          # physical-GPU-only tests while running all other workspace tests.
+          cargo test --workspace -- `
+            --skip probes_live_windows11_d3d11_mft_decoders_and_wasapi `
+            --skip live_windows_mft_hardware_encoder_enumeration_succeeds `
+            --skip live_moonlight_common_c_full_pair_rtsp_enet_video_and_input_e2e
+
+      - name: Run installer AST & zero-mutation dry-run tests
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File installer/scripts/test-installer-scripts.ps1

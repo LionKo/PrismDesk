@@ -1,0 +1,652 @@
+//! Tauri IPC bridge for PrismDesk's Native Embedded Streaming Client (`prismdesk-client`).
+//!
+//! ZERO external `Moonlight.exe`, ZERO `portable.dat`, ZERO `Moonlight.ini`.
+//! All streaming runs natively inside `PrismDesk.exe` using statically compiled
+//! `moonlight-common-c`, Direct3D 11 + Media Foundation D3D11VA, WASAPI, and a native Win32 window.
+
+use crate::config;
+use crate::logger;
+use crate::models::{
+    ActiveSession, AppRole, LogComponent, LogLevel, PairedHost, PairingSession, PairingStage,
+    QualityPreset, QualityPresetId, ShortcutItem, StreamLaunchOptions, VideoCodec, WindowMode,
+};
+use chrono::Utc;
+use prismdesk_client::certs::{generate_pairing_pin, ClientIdentity};
+use prismdesk_client::gamestream::{
+    validate_host, GameStreamClient, DEFAULT_HTTPS_PORT, DEFAULT_HTTP_PORT,
+};
+use prismdesk_client::session::{
+    self, ClientCodec, NativeConnectRequest, NativeSessionInfo,
+};
+use prismdesk_client::window::StreamWindowMode;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Once, OnceLock};
+use std::thread;
+use std::time::Duration;
+
+static LOG_SINK_INIT: Once = Once::new();
+static ACTIVE_PAIRING: OnceLock<Mutex<Option<ActivePairingState>>> = OnceLock::new();
+
+struct ActivePairingState {
+    session: PairingSession,
+    cancelled: Arc<AtomicBool>,
+}
+
+fn pairing_store() -> &'static Mutex<Option<ActivePairingState>> {
+    ACTIVE_PAIRING.get_or_init(|| Mutex::new(None))
+}
+
+/// Installs the unified `prismdesk-client` -> `crate::logger` log sink once.
+pub fn ensure_client_log_sink() {
+    LOG_SINK_INIT.call_once(|| {
+        session::install_log_sink(Arc::new(|level_str, msg| {
+            let level = match level_str {
+                "trace" => LogLevel::Trace,
+                "debug" => LogLevel::Debug,
+                "warn" => LogLevel::Warn,
+                "error" => LogLevel::Error,
+                _ => LogLevel::Info,
+            };
+            logger::log_entry(level, LogComponent::Client, "prismdesk::client", msg);
+        }));
+    });
+}
+
+fn sanitize_host_filename(host: &str) -> String {
+    host.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn pinned_host_cert_path(host_ip: &str) -> PathBuf {
+    config::certs_dir_path()
+        .join("hosts")
+        .join(format!("{}.pem", sanitize_host_filename(host_ip)))
+}
+
+fn load_pinned_host_cert(host_ip: &str) -> Option<String> {
+    let path = pinned_host_cert_path(host_ip);
+    fs::read_to_string(path).ok()
+}
+
+fn save_pinned_host_cert(host_ip: &str, cert_pem: &str) -> Result<PathBuf, String> {
+    let path = pinned_host_cert_path(host_ip);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("创建宿主证书目录失败 ({}): {e}", parent.display()))?;
+    }
+    fs::write(&path, cert_pem)
+        .map_err(|e| format!("保存宿主证书失败 ({}): {e}", path.display()))?;
+    Ok(path)
+}
+
+fn ensure_client_identity() -> Result<ClientIdentity, String> {
+    let certs_dir = config::certs_dir_path();
+    let identity = ClientIdentity::load_or_generate_in(&certs_dir)
+        .map_err(|e| format!("初始化 PrismDesk 客户端证书失败: {e}"))?;
+
+    let cert_path_str = certs_dir.join("client.pem").to_string_lossy().to_string();
+    let key_path_str = certs_dir.join("client.key").to_string_lossy().to_string();
+    let cfg = config::get_config_snapshot();
+    if cfg.client_cert_path.as_deref() != Some(cert_path_str.as_str())
+        || cfg.client_key_path.as_deref() != Some(key_path_str.as_str())
+    {
+        let _ = config::mutate_config(|c| {
+            c.client_cert_path = Some(cert_path_str);
+            c.client_key_path = Some(key_path_str);
+        });
+    }
+
+    Ok(identity)
+}
+
+fn validate_app_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok("Desktop".to_string());
+    }
+    if trimmed.len() > 128 {
+        return Err("远端应用名称过长（上限 128 字符）".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("远端应用名称包含非法控制字符".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn map_codec_to_client(codec: VideoCodec) -> ClientCodec {
+    match codec {
+        VideoCodec::Hevc => ClientCodec::Hevc,
+        VideoCodec::H264 => ClientCodec::H264,
+    }
+}
+
+fn map_codec_from_client(codec: ClientCodec) -> VideoCodec {
+    match codec {
+        ClientCodec::Hevc => VideoCodec::Hevc,
+        ClientCodec::H264 => VideoCodec::H264,
+    }
+}
+
+fn map_window_mode(mode: WindowMode) -> StreamWindowMode {
+    match mode {
+        WindowMode::Windowed => StreamWindowMode::Windowed,
+        WindowMode::Borderless => StreamWindowMode::Borderless,
+        WindowMode::Fullscreen => StreamWindowMode::Fullscreen,
+    }
+}
+
+fn infer_preset(info: &NativeSessionInfo) -> QualityPresetId {
+    if info.height <= 1080 {
+        QualityPresetId::Saver1080p
+    } else if info.fps >= 100 {
+        QualityPresetId::Smooth1440p120
+    } else {
+        QualityPresetId::Office1440p60
+    }
+}
+
+fn to_active_session(info: NativeSessionInfo, preset_override: Option<QualityPresetId>) -> ActiveSession {
+    let preset = preset_override.unwrap_or_else(|| infer_preset(&info));
+    ActiveSession {
+        session_id: info.session_id,
+        host_ip: info.host_ip,
+        host_name: info.host_name,
+        app_name: info.app_name,
+        preset,
+        started_at: info.started_at,
+        codec: map_codec_from_client(info.codec),
+        width: info.width,
+        height: info.height,
+        fps: info.fps,
+        native_embedded: true,
+    }
+}
+
+#[tauri::command]
+pub async fn connect_native_session(options: StreamLaunchOptions) -> Result<ActiveSession, String> {
+    ensure_client_log_sink();
+
+    let host_ip = validate_host(&options.host_ip).map_err(|e| format!("目标地址非法: {e}"))?;
+    let app_name = validate_app_name(&options.app_name)?;
+    if !(320..=7680).contains(&options.width) || !(240..=4320).contains(&options.height) {
+        return Err(format!(
+            "分辨率超出支持范围: {}x{}",
+            options.width, options.height
+        ));
+    }
+    if !(15..=240).contains(&options.fps) {
+        return Err(format!("帧率超出支持范围: {}fps", options.fps));
+    }
+    if !(500..=150_000).contains(&options.bitrate_kbps) {
+        return Err(format!("码率超出支持范围: {}kbps", options.bitrate_kbps));
+    }
+
+    let _identity = ensure_client_identity()?;
+    let pinned_cert = load_pinned_host_cert(&host_ip);
+    let host_name = if options.host_name.trim().is_empty() {
+        host_ip.clone()
+    } else {
+        options.host_name.trim().to_string()
+    };
+
+    let req = NativeConnectRequest {
+        host_ip: host_ip.clone(),
+        host_name: host_name.clone(),
+        app_name: app_name.clone(),
+        http_port: DEFAULT_HTTP_PORT,
+        https_port: DEFAULT_HTTPS_PORT,
+        pinned_server_cert_pem: pinned_cert,
+        certs_dir: config::certs_dir_path(),
+        width: options.width,
+        height: options.height,
+        fps: options.fps,
+        bitrate_kbps: options.bitrate_kbps,
+        codec: map_codec_to_client(options.codec),
+        hdr: options.hdr,
+        yuv444: options.yuv444,
+        vsync: options.vsync,
+        frame_pacing: options.frame_pacing,
+        window_mode: map_window_mode(options.window_mode),
+        absolute_mouse: options.absolute_mouse,
+        capture_sys_keys: options.capture_sys_keys,
+    };
+
+    logger::log_entry(
+        LogLevel::Info,
+        LogComponent::Client,
+        "prismdesk::native_client",
+        format!(
+            "启动内置原生串流窗口 -> {} ({}) [{}x{} @{}fps, {:?}, 1:1鼠标={}]",
+            host_name,
+            host_ip,
+            options.width,
+            options.height,
+            options.fps,
+            options.codec,
+            options.absolute_mouse
+        ),
+    );
+
+    let preset = options.preset;
+    let info = tokio::task::spawn_blocking(move || session::start_native_session(req))
+        .await
+        .map_err(|e| format!("启动串流任务异常: {e}"))??;
+
+    let _ = config::record_recent_host(&host_ip);
+    Ok(to_active_session(info, Some(preset)))
+}
+
+#[tauri::command]
+pub fn disconnect_native_session(host_ip: String) -> Result<bool, String> {
+    ensure_client_log_sink();
+    let target = validate_host(&host_ip).map_err(|e| format!("目标地址非法: {e}"))?;
+    let stopped = session::disconnect_local_session(&target);
+    logger::log_entry(
+        LogLevel::Info,
+        LogComponent::Client,
+        "prismdesk::native_client",
+        format!(
+            "本地安全断开会话 {}（stopped={}，未向远端发送 /cancel）",
+            target, stopped
+        ),
+    );
+    Ok(stopped)
+}
+
+#[tauri::command]
+pub fn get_active_sessions() -> Result<Vec<ActiveSession>, String> {
+    let sessions = session::list_active_sessions()
+        .into_iter()
+        .map(|s| to_active_session(s, None))
+        .collect();
+    Ok(sessions)
+}
+
+/// Internal cleanup hook called by `tray.rs` when quitting PrismDesk cleanly.
+pub fn stop_all_local_sessions_silent() {
+    session::stop_all_local_sessions();
+}
+
+#[tauri::command]
+pub async fn start_native_pairing(
+    host_ip: String,
+    host_name: String,
+) -> Result<PairingSession, String> {
+    ensure_client_log_sink();
+    let target_ip = validate_host(&host_ip).map_err(|e| format!("目标主机地址非法: {e}"))?;
+    let display_name = if host_name.trim().is_empty() {
+        target_ip.clone()
+    } else {
+        host_name.trim().to_string()
+    };
+
+    // Cancel any previous in-flight pairing cleanly
+    let _ = cancel_native_pairing();
+
+    let identity = ensure_client_identity()?;
+    let pin = generate_pairing_pin();
+    let fp_short = format!("SHA256:{}", &identity.fingerprint_sha256[..16].to_ascii_uppercase());
+    let granted_baseline = vec![
+        "原生 mTLS 客户端 RSA-2048 证书绑定".to_string(),
+        "桌面视频流 & WASAPI 音频".to_string(),
+        "1:1 绝对坐标鼠标与标准键盘输入".to_string(),
+        "远端宿主端原子审批（无 47990 WebUI）".to_string(),
+    ];
+
+    let initial_session = PairingSession {
+        host_ip: target_ip.clone(),
+        host_name: display_name.clone(),
+        pin: Some(pin.clone()),
+        client_cert_fingerprint: Some(fp_short.clone()),
+        stage: PairingStage::WaitingHostConfirm,
+        message: format!(
+            "已向 {} ({}) 发起原生配对请求，请在被控端 PrismDesk 弹窗中输入 PIN 码 {} 并批准。",
+            display_name, target_ip, pin
+        ),
+        granted_baseline: granted_baseline.clone(),
+    };
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    {
+        let mut guard = pairing_store().lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(ActivePairingState {
+            session: initial_session.clone(),
+            cancelled: cancelled.clone(),
+        });
+    }
+
+    logger::log_entry(
+        LogLevel::Info,
+        LogComponent::Client,
+        "prismdesk::pairing",
+        format!(
+            "发起原生 GameStream 配对 -> {} ({})，客户端指纹={}",
+            display_name, target_ip, fp_short
+        ),
+    );
+
+    let bg_ip = target_ip.clone();
+    let bg_name = display_name.clone();
+    let bg_pin = pin.clone();
+    let bg_cancelled = cancelled.clone();
+
+    thread::Builder::new()
+        .name("prismdesk-native-pair".to_string())
+        .spawn(move || {
+            let mut client = match GameStreamClient::new(
+                &bg_ip,
+                DEFAULT_HTTP_PORT,
+                DEFAULT_HTTPS_PORT,
+                identity,
+                None,
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    update_pairing_outcome(
+                        &bg_ip,
+                        PairingStage::Failed,
+                        format!("初始化配对客户端失败: {e}"),
+                    );
+                    return;
+                }
+            };
+
+            match client.pair_with_pin(&bg_pin, Duration::from_secs(120)) {
+                Ok(result) => {
+                    if bg_cancelled.load(Ordering::Acquire) {
+                        client.unpair_best_effort();
+                        return;
+                    }
+
+                    if let Err(err) = save_pinned_host_cert(&bg_ip, &result.server_cert_pem) {
+                        logger::log_entry(
+                            LogLevel::Warn,
+                            LogComponent::Client,
+                            "prismdesk::pairing",
+                            err,
+                        );
+                    }
+
+                    let app_names = client
+                        .get_app_list()
+                        .ok()
+                        .map(|apps| apps.into_iter().map(|a| a.title).collect::<Vec<_>>())
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or_else(|| vec!["Desktop".to_string()]);
+
+                    let paired = PairedHost {
+                        host_ip: bg_ip.clone(),
+                        host_name: if result.host_name.trim().is_empty() {
+                            bg_name.clone()
+                        } else {
+                            result.host_name
+                        },
+                        cert_fingerprint: format!(
+                            "SHA256:{}",
+                            result.server_cert_fingerprint_sha256.to_ascii_uppercase()
+                        ),
+                        paired_at: Utc::now().to_rfc3339(),
+                        role: AppRole::Host,
+                        app_names,
+                    };
+
+                    if let Err(err) = config::upsert_paired_host(paired) {
+                        update_pairing_outcome(
+                            &bg_ip,
+                            PairingStage::Failed,
+                            format!("配对成功但写入 prismdesk.json 失败: {err}"),
+                        );
+                        return;
+                    }
+
+                    logger::log_entry(
+                        LogLevel::Info,
+                        LogComponent::Client,
+                        "prismdesk::pairing",
+                        format!("原生配对成功并已绑定宿主证书: {} ({})", bg_name, bg_ip),
+                    );
+                    update_pairing_outcome(
+                        &bg_ip,
+                        PairingStage::Paired,
+                        format!("已与 {} ({}) 完成原生证书配对，可直接一键直连。", bg_name, bg_ip),
+                    );
+                }
+                Err(err) => {
+                    if bg_cancelled.load(Ordering::Acquire) {
+                        return;
+                    }
+                    logger::log_entry(
+                        LogLevel::Warn,
+                        LogComponent::Client,
+                        "prismdesk::pairing",
+                        format!("与 {} ({}) 配对失败: {}", bg_name, bg_ip, err),
+                    );
+                    update_pairing_outcome(
+                        &bg_ip,
+                        PairingStage::Failed,
+                        format!("配对失败: {err}"),
+                    );
+                }
+            }
+        })
+        .map_err(|e| format!("启动配对线程失败: {e}"))?;
+
+    Ok(initial_session)
+}
+
+fn update_pairing_outcome(host_ip: &str, stage: PairingStage, message: String) {
+    if let Ok(mut guard) = pairing_store().lock() {
+        if let Some(state) = guard.as_mut() {
+            if state.session.host_ip.eq_ignore_ascii_case(host_ip) {
+                state.session.stage = stage;
+                state.session.message = message;
+            }
+        }
+    }
+}
+
+#[tauri::command]
+pub fn cancel_native_pairing() -> Result<bool, String> {
+    let prev = {
+        let mut guard = pairing_store().lock().unwrap_or_else(|e| e.into_inner());
+        guard.take()
+    };
+    if let Some(state) = prev {
+        state.cancelled.store(true, Ordering::Release);
+        logger::log_entry(
+            LogLevel::Info,
+            LogComponent::Client,
+            "prismdesk::pairing",
+            format!("已取消与 {} 的原生配对流程", state.session.host_ip),
+        );
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+pub fn list_paired_hosts() -> Result<Vec<PairedHost>, String> {
+    Ok(config::list_paired_hosts_from_config())
+}
+
+#[tauri::command]
+pub fn revoke_paired_host(host_ip: String) -> Result<bool, String> {
+    ensure_client_log_sink();
+    let target = host_ip.trim().to_string();
+    if target.is_empty()
+        || target.len() > 253
+        || target
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\' | '\0'))
+    {
+        return Err(format!("目标主机或客户端标识非法: {host_ip}"));
+    }
+
+    let removed = config::remove_paired_host(&target)?;
+    let cert_path = pinned_host_cert_path(&target);
+    if cert_path.exists() {
+        let _ = fs::remove_file(&cert_path);
+    }
+    let host_revoked = crate::host_ipc::revoke_host_paired_client_silent(&target);
+
+    logger::log_entry(
+        LogLevel::Info,
+        LogComponent::Client,
+        "prismdesk::pairing",
+        format!(
+            "已撤销配对凭证 {} (client_config_removed={}, host_service_revoked={})",
+            target, removed, host_revoked
+        ),
+    );
+    Ok(removed || host_revoked)
+}
+
+#[tauri::command]
+pub fn get_quality_presets() -> Result<Vec<QualityPreset>, String> {
+    Ok(vec![
+        QualityPreset {
+            id: QualityPresetId::Office1440p60,
+            name: "办公极清 1440p60".to_string(),
+            tagline: "文字锐利 · 1:1 绝对鼠标 · 推荐默认".to_string(),
+            description: "2560×1440 @ 60fps · 40 Mbps HEVC 8-bit (SDR) · 内置 D3D11VA 硬解，文字边缘清晰，不抢占 Alt+Tab / Win。".to_string(),
+            width: 2560,
+            height: 1440,
+            fps: 60,
+            bitrate_kbps: 40_000,
+            codec: VideoCodec::Hevc,
+            hdr: false,
+            yuv444: false,
+            vsync: false,
+            frame_pacing: false,
+            window_mode: WindowMode::Windowed,
+            absolute_mouse: true,
+            capture_sys_keys: false,
+            badges: vec![
+                "默认推荐".to_string(),
+                "HEVC 8-bit SDR".to_string(),
+                "1:1 鼠标".to_string(),
+            ],
+            capability_note: "诚实标注：SDR 默认 HEVC 8-bit（4:2:0）；开启 HDR 时自动协商 HEVC Main10（10-bit）；不支持 AV1 硬编的显卡默认关闭 AV1。".to_string(),
+            is_default: true,
+        },
+        QualityPreset {
+            id: QualityPresetId::Smooth1440p120,
+            name: "丝滑高刷 1440p120".to_string(),
+            tagline: "高刷桌面 / 顺滑拖拽与视频回放".to_string(),
+            description: "2560×1440 @ 120fps · 65 Mbps HEVC 8-bit · 配合 Tailscale 直连与零缓冲 Flip-Discard 呈现实现极低延迟。".to_string(),
+            width: 2560,
+            height: 1440,
+            fps: 120,
+            bitrate_kbps: 65_000,
+            codec: VideoCodec::Hevc,
+            hdr: false,
+            yuv444: false,
+            vsync: false,
+            frame_pacing: false,
+            window_mode: WindowMode::Borderless,
+            absolute_mouse: true,
+            capture_sys_keys: false,
+            badges: vec![
+                "120Hz 高刷".to_string(),
+                "低延迟直出".to_string(),
+                "无边框全屏".to_string(),
+            ],
+            capability_note: "需 Tailscale Direct 直连且双方 GPU 支持 HEVC 1440p120 硬件编解码。".to_string(),
+            is_default: false,
+        },
+        QualityPreset {
+            id: QualityPresetId::Saver1080p,
+            name: "省流 1080p".to_string(),
+            tagline: "弱网 / 移动热点 / DERP 中继保底".to_string(),
+            description: "1920×1080 @ 60fps · 15 Mbps HEVC 8-bit · 在外出热点或中继环境下保持稳定清晰与低卡顿。".to_string(),
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate_kbps: 15_000,
+            codec: VideoCodec::Hevc,
+            hdr: false,
+            yuv444: false,
+            vsync: false,
+            frame_pacing: false,
+            window_mode: WindowMode::Windowed,
+            absolute_mouse: true,
+            capture_sys_keys: false,
+            badges: vec![
+                "省流稳连".to_string(),
+                "15 Mbps".to_string(),
+                "热点友好".to_string(),
+            ],
+            capability_note: "如外出网络丢包严重，可在此基础上切换为 H.264 兼容编码。".to_string(),
+            is_default: false,
+        },
+    ])
+}
+
+#[tauri::command]
+pub fn get_shortcut_cheatsheet() -> Result<Vec<ShortcutItem>, String> {
+    Ok(vec![
+        ShortcutItem {
+            keys: "Left Ctrl + Alt + Shift + Q".to_string(),
+            action: "安全断开本地会话".to_string(),
+            description: "仅调用 LiStopConnection 断开本地串流窗口，绝不关闭远端电脑正在运行的应用。".to_string(),
+        },
+        ShortcutItem {
+            keys: "Left Ctrl + Alt + Shift + X".to_string(),
+            action: "切换窗口 / 无边框全屏".to_string(),
+            description: "在独立窗口与无边框全屏之间瞬时切换，顶部悬浮 HUD 同步更新。".to_string(),
+        },
+        ShortcutItem {
+            keys: "Left Ctrl + Alt + Shift + M".to_string(),
+            action: "切换 1:1 绝对鼠标 / 相对鼠标".to_string(),
+            description: "办公默认 1:1 绝对坐标无漂移；需要 3D 视角旋转时一键切换相对模式。".to_string(),
+        },
+        ShortcutItem {
+            keys: "Left Ctrl + Alt + Shift + S".to_string(),
+            action: "显示 / 隐藏顶部悬浮 HUD".to_string(),
+            description: "开关内置串流窗口顶部状态胶囊（实时展示编码、FPS、RTT 与快捷按钮）。".to_string(),
+        },
+        ShortcutItem {
+            keys: "Left Ctrl + Alt + Shift + K".to_string(),
+            action: "切换系统键捕获 (Alt+Tab / Win)".to_string(),
+            description: "默认关闭，确保本地切窗顺手；开启后可将 Alt+Tab 与 Win 键发送至远端主机。".to_string(),
+        },
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presets_enforce_honest_defaults_and_1to1_mouse() {
+        let presets = get_quality_presets().expect("presets");
+        assert_eq!(presets.len(), 3);
+        let default_preset = presets.iter().find(|p| p.is_default).expect("default preset");
+        assert_eq!(default_preset.id, QualityPresetId::Office1440p60);
+        assert_eq!(default_preset.width, 2560);
+        assert_eq!(default_preset.height, 1440);
+        assert_eq!(default_preset.fps, 60);
+        assert!(!default_preset.hdr);
+        assert!(!default_preset.vsync);
+        assert!(!default_preset.frame_pacing);
+        assert!(default_preset.absolute_mouse);
+        assert!(!default_preset.capture_sys_keys);
+    }
+
+    #[test]
+    fn shortcuts_cover_all_five_left_chord_actions() {
+        let items = get_shortcut_cheatsheet().expect("shortcuts");
+        assert_eq!(items.len(), 5);
+        assert!(items.iter().all(|s| s.keys.starts_with("Left Ctrl + Alt + Shift")));
+    }
+}

@@ -1,0 +1,602 @@
+use crate::cert::{PairedClientRecord, PendingPairRequestInfo};
+use crate::encoder::HostEncoderCapabilities;
+use crate::log_ring::HostLogEntry;
+use crate::vda::VirtualDisplayState;
+use crate::HostEngine;
+use serde::{Deserialize, Serialize};
+use std::io::{BufRead, BufReader, Write};
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
+use tokio::sync::watch;
+
+/// Canonical ACL-protected local Windows Named Pipe path for PrismDeskHostIPC.
+pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\PrismDeskHostIPC";
+
+/// Strict SDDL DACL: Protected ACL granting Generic All to LocalSystem (SY),
+/// Built-in Administrators (BA), and owning user (OW), plus Generic Read/Write
+/// to the local console Interactive User (IU) so non-admin PrismDesk.exe UI can
+/// communicate with the LocalSystem service (remote clients are blocked by
+/// PIPE_REJECT_REMOTE_CLIENTS).
+pub const PIPE_ACL_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGW;;;IU)";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostStatusSnapshot {
+    pub service_running: bool,
+    pub streaming_host_active: bool,
+    pub run_mode: String,
+    pub pipe_name: String,
+    pub http_port: u16,
+    pub https_port: u16,
+    pub rtsp_port: u16,
+    pub hostname: String,
+    pub host_unique_id: String,
+    pub host_cert_fingerprint: String,
+    pub active_client_count: u32,
+    pub privacy_blackout_enabled: bool,
+    pub vda: VirtualDisplayState,
+    pub encoder_caps: HostEncoderCapabilities,
+    pub paired_clients: Vec<PairedClientRecord>,
+    pub pending_pair_requests: Vec<PendingPairRequestInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "method", content = "params", rename_all = "PascalCase")]
+pub enum IpcRequest {
+    GetHostStatus,
+    StartStreamingHost,
+    StopStreamingHost,
+    ApprovePendingPair {
+        request_id: String,
+        pin: String,
+    },
+    RejectPendingPair {
+        request_id: String,
+    },
+    GetPendingPairRequests,
+    RevokePairedClient {
+        client_id: String,
+    },
+    ListPairedClients,
+    SetPrivacyBlackout {
+        enabled: bool,
+        ensure_only_display: Option<bool>,
+        headless_mode: Option<bool>,
+    },
+    GetRecentLogs {
+        limit: usize,
+    },
+    EnsureVirtualDisplay {
+        width: u32,
+        height: u32,
+        refresh_hz: u32,
+        exclusive: bool,
+    },
+    RestorePhysicalDisplays,
+    SubscribeEvents,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
+pub enum IpcResponseData {
+    HostStatus(HostStatusSnapshot),
+    Bool(bool),
+    PairedClients(Vec<PairedClientRecord>),
+    PendingPairs(Vec<PendingPairRequestInfo>),
+    Logs(Vec<HostLogEntry>),
+    VirtualDisplay(VirtualDisplayState),
+    Event(IpcEvent),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "event", content = "data", rename_all = "snake_case")]
+pub enum IpcEvent {
+    PairingPrompt(PendingPairRequestInfo),
+    LogEntry(HostLogEntry),
+    HostStatusChanged(HostStatusSnapshot),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IpcEnvelopeRequest {
+    pub id: u64,
+    #[serde(flatten)]
+    pub request: IpcRequest,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IpcEnvelopeResponse {
+    pub id: u64,
+    pub ok: bool,
+    pub data: Option<IpcResponseData>,
+    pub error: Option<String>,
+}
+
+impl IpcEnvelopeResponse {
+    pub fn ok(id: u64, data: IpcResponseData) -> Self {
+        Self {
+            id,
+            ok: true,
+            data: Some(data),
+            error: None,
+        }
+    }
+
+    pub fn err(id: u64, message: impl Into<String>) -> Self {
+        Self {
+            id,
+            ok: false,
+            data: None,
+            error: Some(message.into()),
+        }
+    }
+}
+
+/// Runs the ACL-protected Windows Named Pipe NDJSON JSON-RPC server.
+#[cfg(windows)]
+pub async fn serve_named_pipe(
+    pipe_name: String,
+    engine: Arc<HostEngine>,
+    mut shutdown: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+
+    let create_instance = |first: bool| -> std::io::Result<NamedPipeServer> {
+        let mut opts = ServerOptions::new();
+        opts.first_pipe_instance(first)
+            .reject_remote_clients(true)
+            .in_buffer_size(64 * 1024)
+            .out_buffer_size(64 * 1024);
+
+        let sd = win_acl::OwnedSecurityDescriptor::from_sddl(PIPE_ACL_SDDL)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+        let mut sa = sd.as_security_attributes();
+        // SAFETY: `sa` points to a valid Win32 SECURITY_ATTRIBUTES whose descriptor stays alive
+        // throughout `create_with_security_attributes_raw`.
+        unsafe {
+            opts.create_with_security_attributes_raw(
+                &pipe_name,
+                (&mut sa as *mut windows::Win32::Security::SECURITY_ATTRIBUTES)
+                    as *mut std::ffi::c_void,
+            )
+        }
+    };
+
+    let mut server = create_instance(true)?;
+    engine.logs.info(
+        "ipc",
+        format!("Named Pipe IPC listening on {pipe_name} (ACL={PIPE_ACL_SDDL}, reject_remote_clients=true)"),
+    );
+
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break;
+                }
+            }
+            conn = server.connect() => {
+                conn?;
+                let connected = server;
+                server = create_instance(false)?;
+                let eng = engine.clone();
+                let sub_shutdown = shutdown.clone();
+                tokio::spawn(async move {
+                    handle_pipe_client(connected, eng, sub_shutdown).await;
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(windows)]
+async fn handle_pipe_client(
+    pipe: tokio::net::windows::named_pipe::NamedPipeServer,
+    engine: Arc<HostEngine>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let (read_half, mut write_half) = tokio::io::split(pipe);
+    let mut reader = TokioBufReader::new(read_half);
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        let read_res = tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() { break; }
+                continue;
+            }
+            r = reader.read_line(&mut line) => r,
+        };
+        let Ok(n) = read_res else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let parsed: Result<IpcEnvelopeRequest, _> = serde_json::from_str(trimmed);
+        let env = match parsed {
+            Ok(e) => e,
+            Err(e) => {
+                let resp = IpcEnvelopeResponse::err(0, format!("invalid IPC JSON: {e}"));
+                let _ = write_ndjson(&mut write_half, &resp).await;
+                continue;
+            }
+        };
+
+        if matches!(env.request, IpcRequest::SubscribeEvents) {
+            let ack = IpcEnvelopeResponse::ok(
+                env.id,
+                IpcResponseData::HostStatus(engine.status_snapshot()),
+            );
+            if write_ndjson(&mut write_half, &ack).await.is_err() {
+                break;
+            }
+            let mut pair_rx = engine.pairing.subscribe_prompts();
+            let mut log_rx = engine.logs.subscribe();
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => {
+                        if *shutdown.borrow() { break; }
+                    }
+                    Ok(prompt) = pair_rx.recv() => {
+                        let msg = IpcEnvelopeResponse::ok(
+                            0,
+                            IpcResponseData::Event(IpcEvent::PairingPrompt(prompt)),
+                        );
+                        if write_ndjson(&mut write_half, &msg).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(entry) = log_rx.recv() => {
+                        let msg = IpcEnvelopeResponse::ok(
+                            0,
+                            IpcResponseData::Event(IpcEvent::LogEntry(entry)),
+                        );
+                        if write_ndjson(&mut write_half, &msg).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+
+        let response = dispatch_ipc_request(env, &engine).await;
+        if write_ndjson(&mut write_half, &response).await.is_err() {
+            break;
+        }
+    }
+}
+
+async fn write_ndjson<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    resp: &IpcEnvelopeResponse,
+) -> std::io::Result<()> {
+    let mut payload = serde_json::to_string(resp)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    payload.push('\n');
+    writer.write_all(payload.as_bytes()).await?;
+    writer.flush().await
+}
+
+pub async fn dispatch_ipc_request(
+    env: IpcEnvelopeRequest,
+    engine: &Arc<HostEngine>,
+) -> IpcEnvelopeResponse {
+    let id = env.id;
+    match env.request {
+        IpcRequest::GetHostStatus => {
+            IpcEnvelopeResponse::ok(id, IpcResponseData::HostStatus(engine.status_snapshot()))
+        }
+        IpcRequest::StartStreamingHost => match engine.start_streaming_listeners().await {
+            Ok(()) => {
+                IpcEnvelopeResponse::ok(id, IpcResponseData::HostStatus(engine.status_snapshot()))
+            }
+            Err(e) => IpcEnvelopeResponse::err(id, e),
+        },
+        IpcRequest::StopStreamingHost => {
+            engine.stop_streaming_listeners();
+            IpcEnvelopeResponse::ok(id, IpcResponseData::HostStatus(engine.status_snapshot()))
+        }
+        IpcRequest::ApprovePendingPair { request_id, pin } => {
+            match engine.pairing.approve_pending_pair(&request_id, &pin) {
+                Ok(info) => {
+                    engine.logs.info(
+                        "ipc",
+                        format!(
+                            "Approved pair request {} for '{}' (fp={})",
+                            info.request_id,
+                            info.device_name,
+                            &info.client_cert_fingerprint[..16]
+                        ),
+                    );
+                    IpcEnvelopeResponse::ok(id, IpcResponseData::Bool(true))
+                }
+                Err(e) => IpcEnvelopeResponse::err(id, e.to_string()),
+            }
+        }
+        IpcRequest::RejectPendingPair { request_id } => {
+            match engine.pairing.reject_pending_pair(&request_id) {
+                Ok(removed) => {
+                    engine
+                        .logs
+                        .info("ipc", format!("Rejected pair request {request_id}"));
+                    IpcEnvelopeResponse::ok(id, IpcResponseData::Bool(removed))
+                }
+                Err(e) => IpcEnvelopeResponse::err(id, e.to_string()),
+            }
+        }
+        IpcRequest::GetPendingPairRequests => IpcEnvelopeResponse::ok(
+            id,
+            IpcResponseData::PendingPairs(engine.pairing.list_pending_requests()),
+        ),
+        IpcRequest::RevokePairedClient { client_id } => {
+            match engine.pairing.revoke_client(&client_id) {
+                Ok(removed) => {
+                    engine
+                        .logs
+                        .info("ipc", format!("Revoked paired client '{client_id}' (removed={removed})"));
+                    IpcEnvelopeResponse::ok(id, IpcResponseData::Bool(removed))
+                }
+                Err(e) => IpcEnvelopeResponse::err(id, e.to_string()),
+            }
+        }
+        IpcRequest::ListPairedClients => IpcEnvelopeResponse::ok(
+            id,
+            IpcResponseData::PairedClients(engine.pairing.list_paired_clients()),
+        ),
+        IpcRequest::SetPrivacyBlackout {
+            enabled,
+            ensure_only_display,
+            headless_mode,
+        } => {
+            engine.set_privacy_blackout(enabled, ensure_only_display, headless_mode);
+            IpcEnvelopeResponse::ok(id, IpcResponseData::HostStatus(engine.status_snapshot()))
+        }
+        IpcRequest::GetRecentLogs { limit } => {
+            IpcEnvelopeResponse::ok(id, IpcResponseData::Logs(engine.logs.recent(limit)))
+        }
+        IpcRequest::EnsureVirtualDisplay {
+            width,
+            height,
+            refresh_hz,
+            exclusive,
+        } => match engine
+            .vda
+            .ensure_virtual_display(width, height, refresh_hz, exclusive)
+        {
+            Ok(st) => IpcEnvelopeResponse::ok(id, IpcResponseData::VirtualDisplay(st)),
+            Err(e) => IpcEnvelopeResponse::err(id, e.to_string()),
+        },
+        IpcRequest::RestorePhysicalDisplays => match engine.vda.restore_physical_displays() {
+            Ok(st) => IpcEnvelopeResponse::ok(id, IpcResponseData::VirtualDisplay(st)),
+            Err(e) => IpcEnvelopeResponse::err(id, e.to_string()),
+        },
+        IpcRequest::SubscribeEvents => {
+            IpcEnvelopeResponse::err(id, "SubscribeEvents must be handled at stream level")
+        }
+    }
+}
+
+/// Async Named Pipe client for talking to `PrismDeskService`.
+#[cfg(windows)]
+pub async fn send_ipc_request_async(
+    pipe_name: &str,
+    request: IpcRequest,
+) -> Result<IpcEnvelopeResponse, String> {
+    use tokio::net::windows::named_pipe::ClientOptions;
+
+    let mut attempts = 0u32;
+    let client = loop {
+        match ClientOptions::new().open(pipe_name) {
+            Ok(c) => break c,
+            Err(e) if e.raw_os_error() == Some(231) && attempts < 10 => {
+                // ERROR_PIPE_BUSY: wait briefly for next pipe instance
+                attempts += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            Err(e) => {
+                return Err(format!("Failed to connect to Named Pipe {pipe_name}: {e}"));
+            }
+        }
+    };
+
+    let (read_half, mut write_half) = tokio::io::split(client);
+    let env = IpcEnvelopeRequest { id: 1, request };
+    let mut line = serde_json::to_string(&env).map_err(|e| e.to_string())?;
+    line.push('\n');
+    write_half
+        .write_all(line.as_bytes())
+        .await
+        .map_err(|e| format!("Named Pipe write error: {e}"))?;
+    write_half
+        .flush()
+        .await
+        .map_err(|e| format!("Named Pipe flush error: {e}"))?;
+
+    let mut reader = TokioBufReader::new(read_half);
+    let mut resp_line = String::new();
+    reader
+        .read_line(&mut resp_line)
+        .await
+        .map_err(|e| format!("Named Pipe read error: {e}"))?;
+    serde_json::from_str::<IpcEnvelopeResponse>(resp_line.trim())
+        .map_err(|e| format!("Invalid IPC response JSON: {e}"))
+}
+
+/// Synchronous Named Pipe client (ideal for Tauri sync commands, tray callbacks, and CLI tools).
+pub fn send_ipc_request_sync(
+    pipe_name: &str,
+    request: IpcRequest,
+) -> Result<IpcEnvelopeResponse, String> {
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(pipe_name)
+        .map_err(|e| format!("Named Pipe {pipe_name} unavailable: {e}"))?;
+
+    let env = IpcEnvelopeRequest { id: 1, request };
+    let mut line = serde_json::to_string(&env).map_err(|e| e.to_string())?;
+    line.push('\n');
+    file.write_all(line.as_bytes())
+        .map_err(|e| format!("Named Pipe write error: {e}"))?;
+    file.flush()
+        .map_err(|e| format!("Named Pipe flush error: {e}"))?;
+
+    let mut reader = BufReader::new(file);
+    let mut resp_line = String::new();
+    reader
+        .read_line(&mut resp_line)
+        .map_err(|e| format!("Named Pipe read error: {e}"))?;
+    serde_json::from_str::<IpcEnvelopeResponse>(resp_line.trim())
+        .map_err(|e| format!("Invalid IPC response JSON: {e}"))
+}
+
+#[cfg(windows)]
+mod win_acl {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+
+    pub struct OwnedSecurityDescriptor {
+        sd: PSECURITY_DESCRIPTOR,
+    }
+
+    impl OwnedSecurityDescriptor {
+        pub fn from_sddl(sddl: &str) -> Result<Self, String> {
+            let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut sd = PSECURITY_DESCRIPTOR::default();
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    PCWSTR(wide.as_ptr()),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    None,
+                )
+                .map_err(|e| format!("SDDL security descriptor creation failed: {e}"))?;
+            }
+            Ok(Self { sd })
+        }
+
+        pub fn as_security_attributes(&self) -> SECURITY_ATTRIBUTES {
+            SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: self.sd.0,
+                bInheritHandle: false.into(),
+            }
+        }
+    }
+
+    impl Drop for OwnedSecurityDescriptor {
+        fn drop(&mut self) {
+            if !self.sd.0.is_null() {
+                unsafe {
+                    let _ = LocalFree(Some(HLOCAL(self.sd.0)));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::HostConfig;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn named_pipe_acl_ipc_roundtrip_and_pairing_approval() {
+        let tmp = std::env::temp_dir().join(format!("prismdesk-ipc-test-{}", Uuid::new_v4()));
+        let pipe_name = format!(r"\\.\pipe\PrismDeskHostIPC-Test-{}", Uuid::new_v4().simple());
+        let cfg = HostConfig {
+            pipe_name: pipe_name.clone(),
+            data_dir: tmp.clone(),
+            http_port: 0,
+            https_port: 0,
+            rtsp_port: 0,
+            video_port: 0,
+            control_port: 0,
+            audio_port: 0,
+            run_mode: "user_test".into(),
+            auto_start_streaming: false,
+            pair_wait_timeout_secs: 5,
+        };
+
+        let engine = Arc::new(HostEngine::new(cfg).unwrap());
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let pipe_task = tokio::spawn(serve_named_pipe(pipe_name.clone(), engine.clone(), stop_rx));
+
+        // Wait briefly for server instance creation
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+        // 1. GetHostStatus roundtrip over ACL-protected Named Pipe
+        let resp = send_ipc_request_async(&pipe_name, IpcRequest::GetHostStatus)
+            .await
+            .unwrap();
+        assert!(resp.ok);
+        match resp.data.unwrap() {
+            IpcResponseData::HostStatus(st) => {
+                assert!(st.service_running);
+                assert_eq!(st.pipe_name, pipe_name);
+                assert_eq!(st.run_mode, "user_test");
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        // 2. SetPrivacyBlackout roundtrip
+        let resp = send_ipc_request_async(
+            &pipe_name,
+            IpcRequest::SetPrivacyBlackout {
+                enabled: true,
+                ensure_only_display: Some(true),
+                headless_mode: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(resp.ok);
+        match resp.data.unwrap() {
+            IpcResponseData::HostStatus(st) => {
+                assert!(st.privacy_blackout_enabled);
+                assert!(st.vda.ensure_only_display);
+                assert!(st.vda.headless_mode);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        // 3. GetRecentLogs roundtrip
+        let resp = send_ipc_request_async(&pipe_name, IpcRequest::GetRecentLogs { limit: 20 })
+            .await
+            .unwrap();
+        assert!(resp.ok);
+        match resp.data.unwrap() {
+            IpcResponseData::Logs(logs) => {
+                assert!(!logs.is_empty());
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        // 4. Synchronous client roundtrip check (used by Tauri sync bridges)
+        let pipe_sync = pipe_name.clone();
+        let sync_resp = tokio::task::spawn_blocking(move || {
+            send_ipc_request_sync(&pipe_sync, IpcRequest::ListPairedClients)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(sync_resp.ok);
+
+        let _ = stop_tx.send(true);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), pipe_task).await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

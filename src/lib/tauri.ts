@@ -1,0 +1,847 @@
+import { invoke } from "@tauri-apps/api/core";
+import type {
+  ActiveSession,
+  AppConfig,
+  LogComponent,
+  PairedHost,
+  PairingSession,
+  PendingPairRequest,
+  PingResult,
+  PreflightReport,
+  QualityPreset,
+  ShortcutItem,
+  StreamLaunchOptions,
+  TailscaleStatus,
+  UnifiedHostStatus,
+  UnifiedLogEntry,
+  UnifiedLogExport,
+} from "../types/prismdesk";
+
+declare global {
+  interface Window {
+    __TAURI_INTERNALS__?: unknown;
+  }
+}
+
+export function isTauriRuntime(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof window.__TAURI_INTERNALS__ !== "undefined"
+  );
+}
+
+const DEMO_CLASH_SNIPPET = `# Clash Verge / Mihomo 只读修复参考片段（PrismDesk 绝不自动修改您的配置）
+tun:
+  route-exclude-address:
+    - 100.64.0.0/10
+    - fd7a:115c:a1e0::/48
+
+dns:
+  fake-ip-filter:
+    - "+.ts.net"
+    - "100.64.0.0/10"
+
+rules:
+  - PROCESS-NAME,tailscale.exe,DIRECT
+  - PROCESS-NAME,tailscaled.exe,DIRECT
+  - PROCESS-NAME,PrismDesk.exe,DIRECT
+  - PROCESS-NAME,PrismDeskService.exe,DIRECT
+  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve`;
+
+const DEMO_PRESETS: QualityPreset[] = [
+  {
+    id: "office_1440p60",
+    name: "办公极清 1440p60",
+    tagline: "默认推荐 · 低延迟日常办公",
+    description:
+      "2560×1440 @ 60fps，内置 D3D11 + Media Foundation 硬解 HEVC 8-bit（SDR 诚实标注），1:1 绝对鼠标，默认窗口化且不劫持本机 Alt+Tab / Win。",
+    width: 2560,
+    height: 1440,
+    fps: 60,
+    bitrate_kbps: 35000,
+    codec: "hevc",
+    hdr: false,
+    yuv444: false,
+    vsync: false,
+    frame_pacing: false,
+    window_mode: "windowed",
+    absolute_mouse: true,
+    capture_sys_keys: false,
+    badges: ["内置原生引擎", "HEVC 8-bit (SDR)", "1:1 绝对鼠标", "窗口化"],
+    capability_note:
+      "SDR 模式诚实使用 HEVC 8-bit；开启 HDR 后协商 HEVC Main10 (10-bit)。内置原生窗口含顶部悬浮 HUD 药丸。",
+    is_default: true,
+  },
+  {
+    id: "smooth_1440p120",
+    name: "丝滑高刷 1440p120",
+    tagline: "需双端硬件与显示器支持 120Hz",
+    description:
+      "2560×1440 @ 120fps 高刷体验，推荐仅在被控端硬编、控制端硬解、本地高刷显示器及直连链路均满足条件时开启。",
+    width: 2560,
+    height: 1440,
+    fps: 120,
+    bitrate_kbps: 60000,
+    codec: "hevc",
+    hdr: false,
+    yuv444: false,
+    vsync: false,
+    frame_pacing: false,
+    window_mode: "borderless",
+    absolute_mouse: true,
+    capture_sys_keys: false,
+    badges: ["120 FPS", "HEVC 8-bit (SDR)", "需 Direct 直连"],
+    capability_note:
+      "仅在 Direct 直连且控制端显示器 ≥120Hz 时推荐；不支持 AV1 硬编的显卡默认关闭 AV1。",
+    is_default: false,
+  },
+  {
+    id: "saver_1080p",
+    name: "省流 1080p",
+    tagline: "弱网 / 移动热点 / DERP 中转兜底",
+    description:
+      "1920×1080 @ 60fps 低码率起步，优先保证操作跟手与连接稳定，适合临时外网或 DERP 中转场景。",
+    width: 1920,
+    height: 1080,
+    fps: 60,
+    bitrate_kbps: 12000,
+    codec: "hevc",
+    hdr: false,
+    yuv444: false,
+    vsync: false,
+    frame_pacing: false,
+    window_mode: "windowed",
+    absolute_mouse: true,
+    capture_sys_keys: false,
+    badges: ["低码率 12 Mbps", "DERP 友好", "HEVC / H.264"],
+    capability_note:
+      "弱网环境下可在高级参数中进一步下调码率至 6–8 Mbps，或切换 H.264 兼容性模式。",
+    is_default: false,
+  },
+];
+
+const DEMO_SHORTCUTS: ShortcutItem[] = [
+  {
+    keys: "Left Ctrl + Alt + Shift + Q",
+    action: "断开本次连接（保留远端桌面）",
+    description:
+      "调用内置引擎本地断连并关闭串流窗口，不会结束被控端正在运行的任何应用。",
+  },
+  {
+    keys: "Left Ctrl + Alt + Shift + Z",
+    action: "切换绝对 / 相对鼠标模式",
+    description: "在 1:1 绝对鼠标与相对捕获之间即时切换。",
+  },
+  {
+    keys: "Left Ctrl + Alt + Shift + X",
+    action: "切换窗口化 / 无边框 / 全屏",
+    description: "原生串流窗口即时切换显示模式。",
+  },
+  {
+    keys: "Left Ctrl + Alt + Shift + S",
+    action: "显隐内置 HUD 遥测药丸",
+    description: "在串流窗口顶部居中显示实时编码格式、帧率、Tailscale RTT 与快捷操作。",
+  },
+  {
+    keys: "Left Ctrl + Alt + Shift + M",
+    action: "静音 / 取消静音",
+    description: "一键切换 WASAPI 远端音频输出静音状态。",
+  },
+];
+
+const DEMO_TAILSCALE_STATUS: TailscaleStatus = {
+  installed: true,
+  running: true,
+  logged_in: true,
+  needs_approval: false,
+  unattended_enabled: true,
+  tailnet_name: "example.ts.net",
+  self_node: {
+    id: "self-desktop-a",
+    hostname: "Desktop-A",
+    dns_name: "desktop-a.example.ts.net.",
+    tailscale_ip: "100.64.0.10",
+    os: "windows",
+    online: true,
+    connection_type: "direct",
+    relay: "sin",
+    tailscale_rtt_ms: 0.4,
+    is_self: true,
+    taildrop_capable: false,
+    paired: true,
+    last_seen: null,
+  },
+  peers: [
+    {
+      id: "peer-workstation-b",
+      hostname: "Workstation-B",
+      dns_name: "workstation-b.example.ts.net.",
+      tailscale_ip: "100.64.0.20",
+      os: "windows",
+      online: true,
+      connection_type: "direct",
+      relay: "sin",
+      tailscale_rtt_ms: 5.1,
+      is_self: false,
+      taildrop_capable: true,
+      paired: true,
+      last_seen: null,
+    },
+    {
+      id: "peer-laptop-c",
+      hostname: "Laptop-C",
+      dns_name: "laptop-c.example.ts.net.",
+      tailscale_ip: "100.64.0.30",
+      os: "windows",
+      online: true,
+      connection_type: "derp",
+      relay: "tok",
+      tailscale_rtt_ms: 47.8,
+      is_self: false,
+      taildrop_capable: true,
+      paired: false,
+      last_seen: null,
+    },
+    {
+      id: "peer-mac-d",
+      hostname: "MacBook-Demo",
+      dns_name: "macbook-demo.example.ts.net.",
+      tailscale_ip: "100.64.0.40",
+      os: "macOS",
+      online: false,
+      connection_type: "unknown",
+      relay: null,
+      tailscale_rtt_ms: null,
+      is_self: false,
+      taildrop_capable: false,
+      paired: false,
+      last_seen: "2026-12-07T12:15:00Z",
+    },
+  ],
+  error: null,
+};
+
+let demoActiveSessions: ActiveSession[] = [];
+let demoPairedHosts: PairedHost[] = [
+  {
+    host_ip: "100.64.0.20",
+    host_name: "Workstation-B",
+    cert_fingerprint: "SHA256:9F:3A:7C:12:E4:8B:60:4D:11:A9:5E:2C:81:7F:03:B6",
+    paired_at: "2026-12-07T10:20:00Z",
+    role: "host",
+    app_names: ["Desktop"],
+  },
+];
+let demoPendingPairs: PendingPairRequest[] = [
+  {
+    request_id: "pair-req-demo-01",
+    client_name: "Laptop-C",
+    client_ip: "100.64.0.30",
+    client_cert_fingerprint: "SHA256:4B:19:C8:5D:0E:72:A1:33:F6:90:24:BC:7E:51:D8:0A",
+    pin_hint: "4829",
+    requested_at: "2026-12-07T15:18:00Z",
+    expires_at: "2026-12-07T15:23:00Z",
+  },
+];
+let demoHostRunning = true;
+let demoPrivacyBlackout = false;
+let demoAppConfig: AppConfig = {
+  version: 1,
+  role: "host",
+  allow_remote_control: true,
+  minimize_to_tray_on_close: true,
+  autostart_minimized: false,
+  host_ensure_only_display: true,
+  host_headless_mode: true,
+  host_privacy_blackout: false,
+  host_listen_port: 47989,
+  client_cert_path: "%LOCALAPPDATA%\\PrismDesk\\certs\\client.pem",
+  client_key_path: "%LOCALAPPDATA%\\PrismDesk\\certs\\client.key",
+  paired_hosts: [...demoPairedHosts],
+  device_presets: {},
+  recent_hosts: ["100.64.0.20"],
+};
+let demoLogSeq = 6;
+let demoLogs: UnifiedLogEntry[] = [
+  {
+    id: 1,
+    timestamp: "2026-12-07T15:10:01Z",
+    level: "info",
+    component: "app",
+    source: "prismdesk::config",
+    message: "已加载统一配置 %LOCALAPPDATA%\\PrismDesk\\prismdesk.json（托盘常驻已启用）",
+  },
+  {
+    id: 2,
+    timestamp: "2026-12-07T15:10:02Z",
+    level: "info",
+    component: "network",
+    source: "prismdesk::tailscale",
+    message: "系统级 Tailscale 已就绪：Desktop-A (100.64.0.10)，tailnet=example.ts.net",
+  },
+  {
+    id: 3,
+    timestamp: "2026-12-07T15:10:03Z",
+    level: "info",
+    component: "host",
+    source: "prismdesk-service::ipc",
+    message: "本地命名管道 \\\\.\\pipe\\PrismDeskHostIPC 已连接（ACL 已锁定本机用户/SYSTEM）",
+  },
+  {
+    id: 4,
+    timestamp: "2026-12-07T15:10:04Z",
+    level: "info",
+    component: "vda",
+    source: "prismdesk-service::vda",
+    message: "虚拟显示器 SudoMaker Virtual Display Adapter 状态 OK（ensure_only_display + headless_mode）",
+  },
+  {
+    id: 5,
+    timestamp: "2026-12-07T15:12:18Z",
+    level: "info",
+    component: "client",
+    source: "prismdesk-client::decoder",
+    message: "D3D11 + Media Foundation 硬件解码器就绪（HEVC 8-bit SDR / H.264）",
+  },
+  {
+    id: 6,
+    timestamp: "2026-12-07T15:18:00Z",
+    level: "warn",
+    component: "host",
+    source: "prismdesk-service::nvhttp",
+    message: "收到来自 Laptop-C (100.64.0.30) 的配对请求，等待应用内人工确认",
+  },
+];
+
+function pushDemoLog(
+  level: UnifiedLogEntry["level"],
+  component: LogComponent,
+  source: string,
+  message: string
+): void {
+  demoLogSeq += 1;
+  demoLogs.push({
+    id: demoLogSeq,
+    timestamp: new Date().toISOString(),
+    level,
+    component,
+    source,
+    message,
+  });
+}
+
+function demoDelay(ms = 160): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// ============================================================================
+// Tailscale & Read-Only Diagnostics
+// ============================================================================
+
+export async function getTailscaleStatus(): Promise<TailscaleStatus> {
+  if (!isTauriRuntime()) {
+    await demoDelay();
+    const pairedIps = new Set(demoPairedHosts.map((h) => h.host_ip));
+    return {
+      ...DEMO_TAILSCALE_STATUS,
+      peers: DEMO_TAILSCALE_STATUS.peers.map((peer) => ({
+        ...peer,
+        paired: pairedIps.has(peer.tailscale_ip),
+      })),
+    };
+  }
+  return invoke<TailscaleStatus>("get_tailscale_status");
+}
+
+export async function pingTailscalePeer(hostIp: string): Promise<PingResult> {
+  if (!isTauriRuntime()) {
+    await demoDelay(220);
+    const matched = DEMO_TAILSCALE_STATUS.peers.find(
+      (p) => p.tailscale_ip === hostIp
+    );
+    if (!matched || !matched.online) {
+      return {
+        host_ip: hostIp,
+        reachable: false,
+        tailscale_rtt_ms: null,
+        connection_type: "unknown",
+        relay: null,
+        raw_output: "timeout waiting for pong",
+        error: "对端节点当前离线或不可达",
+      };
+    }
+    const base = matched.tailscale_rtt_ms ?? 5.5;
+    const jittered = Number((base + (Math.random() - 0.5) * 0.8).toFixed(1));
+    return {
+      host_ip: hostIp,
+      reachable: true,
+      tailscale_rtt_ms: Math.max(0.5, jittered),
+      connection_type: matched.connection_type,
+      relay: matched.relay,
+      raw_output: `pong from ${matched.hostname} (${hostIp}) via ${
+        matched.connection_type === "direct"
+          ? "direct"
+          : `DERP(${matched.relay ?? "tok"})`
+      } in ${jittered}ms`,
+      error: null,
+    };
+  }
+  return invoke<PingResult>("ping_tailscale_peer", { hostIp });
+}
+
+export async function openTailscaleLogin(): Promise<string> {
+  if (!isTauriRuntime()) {
+    await demoDelay(120);
+    return "预览模式：实际桌面端将唤起官方 Tailscale 客户端完成登录。";
+  }
+  return invoke<string>("open_tailscale_login");
+}
+
+export async function runPreflightDiagnostics(
+  targetHostIp?: string | null
+): Promise<PreflightReport> {
+  if (!isTauriRuntime()) {
+    await demoDelay(200);
+    return {
+      checked_at: new Date().toISOString(),
+      overall: "warn",
+      items: [
+        {
+          id: "ts-health",
+          category: "tailscale",
+          title: "系统级 Tailscale 运行正常",
+          summary: "Wintun 内核态直通已就绪 · 已登录 example.ts.net",
+          severity: "ok",
+          detail:
+            "检测到系统级 Tailscale 服务运行中，已完整保留您的 Profile、DNS 与路由策略。",
+          copyable_snippet: null,
+        },
+        {
+          id: "clash-readonly",
+          category: "clash",
+          title: "检测到 Clash Verge TUN（只读体检）",
+          summary: "建议确认 100.64.0.0/10 路由排除与进程直连规则",
+          severity: "warn",
+          detail:
+            "Clash 诊断保持 100% 只读，绝不自动改写您的 Clash 配置。若发现 MagicDNS 落入 198.18.0.0/15 Fake-IP 或直连降级为 DERP，请手动复制下方规则。",
+          copyable_snippet: DEMO_CLASH_SNIPPET,
+        },
+        {
+          id: "gpu-inventory",
+          category: "gpu",
+          title: "GPU 硬编解码引擎（Media Foundation / D3D11）",
+          summary: "GPU 硬编解码已就绪 · HEVC 8-bit (SDR) · 按硬件能力自动协商",
+          severity: "ok",
+          detail:
+            "直接调用 Windows 11 内置 Media Foundation D3D11VA 硬编/硬解：依据实际显卡自动协商 HEVC 8/10-bit、YUV 4:4:4 与 AV1 能力，跨机不兼容时自动回退至 4:2:0。",
+          copyable_snippet: null,
+        },
+        {
+          id: "vda-status",
+          category: "virtual_display",
+          title: "内置虚拟显示器 VDA 正常",
+          summary: "SudoMaker Virtual Display Adapter 状态 OK",
+          severity: "ok",
+          detail:
+            "虚拟显示器驱动处于就绪状态，被控连接时由 PrismDeskService 自动接管独占虚拟屏，断连或异常退出时自动恢复物理屏。",
+          copyable_snippet: null,
+        },
+        {
+          id: "host-ipc",
+          category: "host_ipc",
+          title: "宿主服务 IPC 管道已连接",
+          summary: "\\\\.\\pipe\\PrismDeskHostIPC · 本地 ACL 保护 · 零外部 WebUI",
+          severity: demoHostRunning ? "ok" : "warn",
+          detail:
+            "PrismDeskService 通过本机 ACL 保护命名管道受控管理，不暴露任何管理后台端口，无需外部管理密码。",
+          copyable_snippet: null,
+        },
+      ],
+      gpu_encoders: [
+        {
+          name: "Demo NVIDIA GPU (NVENC)",
+          vendor: "NVIDIA (NVENC via MFT)",
+          hevc_8bit: true,
+          hevc_10bit_hdr: true,
+          hevc_444: true,
+          av1_encode: false,
+          notes:
+            "支持 HEVC 8/10-bit 与 YUV 4:4:4 硬编；SDR 模式诚实使用 HEVC 8-bit。",
+        },
+        {
+          name: "Demo AMD GPU (AMF)",
+          vendor: "AMD (AMF via MFT)",
+          hevc_8bit: true,
+          hevc_10bit_hdr: true,
+          hevc_444: false,
+          av1_encode: false,
+          notes:
+            "支持 HEVC 4:2:0 硬编/硬解；接收 4:4:4 流时自动回退 4:2:0。",
+        },
+      ],
+      sudovda_status: "OK",
+      clash_fake_ip_detected: true,
+      host_ipc_ready: demoHostRunning,
+      legacy_port_conflict: false,
+    };
+  }
+  return invoke<PreflightReport>("run_preflight_diagnostics", {
+    targetHostIp: targetHostIp ?? null,
+  });
+}
+
+// ============================================================================
+// Native Embedded Streaming Client (core-client)
+// ============================================================================
+
+export async function connectNativeSession(
+  options: StreamLaunchOptions
+): Promise<ActiveSession> {
+  if (!isTauriRuntime()) {
+    await demoDelay(200);
+    const session: ActiveSession = {
+      session_id: `sess-${Date.now()}`,
+      host_ip: options.host_ip,
+      host_name: options.host_name,
+      app_name: options.app_name || "Desktop",
+      preset: options.preset,
+      started_at: new Date().toISOString(),
+      codec: options.codec,
+      width: options.width,
+      height: options.height,
+      fps: options.fps,
+      native_embedded: true,
+    };
+    demoActiveSessions = [
+      ...demoActiveSessions.filter((s) => s.host_ip !== options.host_ip),
+      session,
+    ];
+    pushDemoLog(
+      "info",
+      "client",
+      "prismdesk-client::session",
+      `已通过内置原生引擎连接 ${options.host_name} (${options.host_ip}) · ${options.width}x${options.height}@${options.fps} ${options.codec.toUpperCase()}`
+    );
+    return session;
+  }
+  return invoke<ActiveSession>("connect_native_session", { options });
+}
+
+export async function disconnectNativeSession(hostIp: string): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    await demoDelay(120);
+    const before = demoActiveSessions.length;
+    demoActiveSessions = demoActiveSessions.filter((s) => s.host_ip !== hostIp);
+    pushDemoLog(
+      "info",
+      "client",
+      "prismdesk-client::session",
+      `已本地断开 ${hostIp} 会话（远端桌面与应用继续运行）`
+    );
+    return demoActiveSessions.length < before;
+  }
+  return invoke<boolean>("disconnect_native_session", { hostIp });
+}
+
+export async function getActiveSessions(): Promise<ActiveSession[]> {
+  if (!isTauriRuntime()) {
+    await demoDelay(60);
+    return [...demoActiveSessions];
+  }
+  return invoke<ActiveSession[]>("get_active_sessions");
+}
+
+export async function startNativePairing(
+  hostIp: string,
+  hostName: string
+): Promise<PairingSession> {
+  if (!isTauriRuntime()) {
+    await demoDelay(200);
+    const pin = String(Math.floor(1000 + Math.random() * 9000));
+    pushDemoLog(
+      "info",
+      "client",
+      "prismdesk-client::gamestream",
+      `已向 ${hostName} (${hostIp}) 发起原生配对请求（PIN=${pin}），等待被控端 PrismDesk 应用内确认`
+    );
+    return {
+      host_ip: hostIp,
+      host_name: hostName,
+      pin,
+      client_cert_fingerprint:
+        "SHA256:7E:2B:91:C4:30:F1:8A:5D:6B:19:44:E2:0C:77:AA:13",
+      stage: "waiting_host_confirm",
+      message: `请在被控端「${hostName}」的 PrismDesk 主界面确认配对请求，并核对 4 位 PIN 与客户端证书指纹。`,
+      granted_baseline: [
+        "证书指纹原子绑定，无需任何第三方管理后台或外部密码",
+        "仅授予远程桌面串流与键鼠控制权限",
+        "配对凭证统一持久化于 prismdesk.json 与内置证书目录",
+      ],
+    };
+  }
+  return invoke<PairingSession>("start_native_pairing", { hostIp, hostName });
+}
+
+export async function cancelNativePairing(): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    await demoDelay(100);
+    return true;
+  }
+  return invoke<boolean>("cancel_native_pairing");
+}
+
+export async function listPairedHosts(): Promise<PairedHost[]> {
+  if (!isTauriRuntime()) {
+    await demoDelay(80);
+    return [...demoPairedHosts];
+  }
+  return invoke<PairedHost[]>("list_paired_hosts");
+}
+
+export async function revokePairedHost(hostIp: string): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    await demoDelay(120);
+    const before = demoPairedHosts.length;
+    demoPairedHosts = demoPairedHosts.filter((h) => h.host_ip !== hostIp);
+    demoAppConfig.paired_hosts = [...demoPairedHosts];
+    pushDemoLog(
+      "warn",
+      "host",
+      "prismdesk-service::pairing",
+      `已撤销设备 ${hostIp} 的配对授权并清理对应证书绑定`
+    );
+    return demoPairedHosts.length < before;
+  }
+  return invoke<boolean>("revoke_paired_host", { hostIp });
+}
+
+export async function getQualityPresets(): Promise<QualityPreset[]> {
+  if (!isTauriRuntime()) {
+    return DEMO_PRESETS;
+  }
+  return invoke<QualityPreset[]>("get_quality_presets");
+}
+
+export async function getShortcutCheatsheet(): Promise<ShortcutItem[]> {
+  if (!isTauriRuntime()) {
+    return DEMO_SHORTCUTS;
+  }
+  return invoke<ShortcutItem[]>("get_shortcut_cheatsheet");
+}
+
+// ============================================================================
+// Unified Host Service over Named Pipe (core-host)
+// ============================================================================
+
+export async function getUnifiedHostStatus(): Promise<UnifiedHostStatus> {
+  if (!isTauriRuntime()) {
+    await demoDelay(140);
+    return {
+      service_installed: true,
+      service_running: demoHostRunning,
+      ipc_connected: demoHostRunning,
+      pipe_name: "\\\\.\\pipe\\PrismDeskHostIPC",
+      run_mode: demoHostRunning ? "service" : "stopped",
+      vda_status: "OK",
+      vda_ok: true,
+      ensure_only_display: demoAppConfig.host_ensure_only_display,
+      headless_mode: demoAppConfig.host_headless_mode,
+      privacy_blackout_enabled: demoPrivacyBlackout,
+      privacy_mode_ready:
+        demoHostRunning &&
+        demoAppConfig.host_ensure_only_display &&
+        demoAppConfig.host_headless_mode,
+      active_client_count: demoActiveSessions.length,
+      paired_clients: [...demoPairedHosts],
+      pending_pair_requests: [...demoPendingPairs],
+      listen_port: demoAppConfig.host_listen_port,
+      legacy_conflict: null,
+      last_error: null,
+    };
+  }
+  return invoke<UnifiedHostStatus>("get_unified_host_status");
+}
+
+export async function startHostService(): Promise<UnifiedHostStatus> {
+  if (!isTauriRuntime()) {
+    await demoDelay(220);
+    demoHostRunning = true;
+    pushDemoLog(
+      "info",
+      "host",
+      "prismdesk-service",
+      "已启动本机被控宿主服务 PrismDeskService（Named Pipe IPC 已就绪）"
+    );
+    return getUnifiedHostStatus();
+  }
+  return invoke<UnifiedHostStatus>("start_host_service");
+}
+
+export async function stopHostService(): Promise<UnifiedHostStatus> {
+  if (!isTauriRuntime()) {
+    await demoDelay(200);
+    demoHostRunning = false;
+    pushDemoLog(
+      "info",
+      "host",
+      "prismdesk-service",
+      "已停止本机被控宿主服务并恢复物理显示器拓扑"
+    );
+    return getUnifiedHostStatus();
+  }
+  return invoke<UnifiedHostStatus>("stop_host_service");
+}
+
+export async function approveIncomingPair(
+  requestId: string,
+  pin: string
+): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    await demoDelay(180);
+    const req = demoPendingPairs.find((p) => p.request_id === requestId);
+    if (!req) return false;
+    demoPendingPairs = demoPendingPairs.filter(
+      (p) => p.request_id !== requestId
+    );
+    demoPairedHosts.push({
+      host_ip: req.client_ip,
+      host_name: req.client_name,
+      cert_fingerprint: req.client_cert_fingerprint,
+      paired_at: new Date().toISOString(),
+      role: "client",
+      app_names: ["Desktop"],
+    });
+    demoAppConfig.paired_hosts = [...demoPairedHosts];
+    pushDemoLog(
+      "info",
+      "host",
+      "prismdesk-service::pairing",
+      `已在应用内批准 ${req.client_name} (${req.client_ip}) 的配对（PIN=${pin}，证书指纹已原子写入）`
+    );
+    return true;
+  }
+  return invoke<boolean>("approve_incoming_pair", { requestId, pin });
+}
+
+export async function rejectIncomingPair(requestId: string): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    await demoDelay(140);
+    const before = demoPendingPairs.length;
+    demoPendingPairs = demoPendingPairs.filter(
+      (p) => p.request_id !== requestId
+    );
+    pushDemoLog(
+      "warn",
+      "host",
+      "prismdesk-service::pairing",
+      `已拒绝待审批配对请求 ${requestId}`
+    );
+    return demoPendingPairs.length < before;
+  }
+  return invoke<boolean>("reject_incoming_pair", { requestId });
+}
+
+export async function getPendingPairRequests(): Promise<PendingPairRequest[]> {
+  if (!isTauriRuntime()) {
+    await demoDelay(80);
+    return [...demoPendingPairs];
+  }
+  return invoke<PendingPairRequest[]>("get_pending_pair_requests");
+}
+
+export async function setHostPrivacyMode(
+  enabled: boolean
+): Promise<UnifiedHostStatus> {
+  if (!isTauriRuntime()) {
+    await demoDelay(160);
+    demoPrivacyBlackout = enabled;
+    demoAppConfig.host_privacy_blackout = enabled;
+    pushDemoLog(
+      "info",
+      "vda",
+      "prismdesk-service::vda",
+      enabled
+        ? "已开启物理屏防窥黑屏模式（仅在虚拟屏就绪且独占捕获时生效）"
+        : "已关闭物理屏防窥黑屏模式"
+    );
+    return getUnifiedHostStatus();
+  }
+  return invoke<UnifiedHostStatus>("set_host_privacy_mode", { enabled });
+}
+
+// ============================================================================
+// Unified Config, Unified Log Center & System Tray
+// ============================================================================
+
+export async function getAppConfig(): Promise<AppConfig> {
+  if (!isTauriRuntime()) {
+    await demoDelay(60);
+    return { ...demoAppConfig };
+  }
+  return invoke<AppConfig>("get_app_config");
+}
+
+export async function updateAppConfig(config: AppConfig): Promise<AppConfig> {
+  if (!isTauriRuntime()) {
+    await demoDelay(100);
+    demoAppConfig = { ...config };
+    pushDemoLog(
+      "info",
+      "app",
+      "prismdesk::config",
+      `已保存统一配置（允许远程控制本机=${config.allow_remote_control}，最小化到托盘=${config.minimize_to_tray_on_close}，开机自启隐藏=${config.autostart_minimized}）`
+    );
+    return { ...demoAppConfig };
+  }
+  return invoke<AppConfig>("update_app_config", { config });
+}
+
+export async function getUnifiedLogs(
+  component?: LogComponent | null,
+  limit?: number | null
+): Promise<UnifiedLogEntry[]> {
+  if (!isTauriRuntime()) {
+    await demoDelay(80);
+    const filtered = component
+      ? demoLogs.filter((entry) => entry.component === component)
+      : demoLogs;
+    const cap = limit ?? 200;
+    return filtered.slice(-cap).reverse();
+  }
+  return invoke<UnifiedLogEntry[]>("get_unified_logs", {
+    component: component ?? null,
+    limit: limit ?? null,
+  });
+}
+
+export async function exportUnifiedLogs(): Promise<UnifiedLogExport> {
+  if (!isTauriRuntime()) {
+    await demoDelay(120);
+    const lines = demoLogs.map(
+      (e) =>
+        `[${e.timestamp}] [${e.level.toUpperCase()}] [${e.component}] (${e.source}) ${e.message}`
+    );
+    return {
+      exported_at: new Date().toISOString(),
+      log_path: "%LOCALAPPDATA%\\PrismDesk\\logs\\prismdesk.log",
+      entry_count: lines.length,
+      redacted_count: 0,
+      content: lines.join("\n"),
+    };
+  }
+  return invoke<UnifiedLogExport>("export_unified_logs");
+}
+
+export async function hideToTray(): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    await demoDelay(80);
+    pushDemoLog(
+      "info",
+      "app",
+      "prismdesk::tray",
+      "预览模式：桌面端将隐藏主窗口并常驻系统托盘"
+    );
+    return true;
+  }
+  return invoke<boolean>("hide_to_tray");
+}

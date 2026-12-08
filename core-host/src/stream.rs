@@ -1,0 +1,1537 @@
+use crate::audio::WasapiLoopbackCapturer;
+use crate::capture::DxgiDesktopCapturer;
+use crate::encoder::{bgra_to_nv12, EncoderConfig, HostVideoCodec, MftHardwareEncoder};
+use crate::enet_server::{EnetEvent, EnetServer};
+use crate::input::{InputEvent, MouseButton, Win32InputInjector};
+use crate::log_ring::HostLogRing;
+use crate::stream_crypto::{
+    aes128_gcm_decrypt, aes128_gcm_encrypt, control_legacy_gfe_iv, control_v2_iv,
+};
+use aes::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
+use core_opus::{
+    OpusEncoder, OPUS_SAMPLE_RATE_48KHZ, OPUS_STEREO_5MS_PCM_LEN, OPUS_STEREO_CHANNELS,
+};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::net::UdpSocket;
+use tokio::sync::watch;
+
+type Aes128CbcEnc = cbc::Encryptor<aes::Aes128>;
+
+/// Moonlight/GameStream RTP & video packet framing constants (byte-for-byte parity with `Video.h`).
+pub const VIDEO_RTP_PAYLOAD_TYPE: u8 = 0x00;
+pub const AUDIO_RTP_PAYLOAD_TYPE: u8 = 97;
+pub const RTP_FLAG_EXTENSION: u8 = 0x10;
+pub const FIXED_RTP_HEADER_SIZE: usize = 12;
+pub const EXTENDED_RTP_HEADER_SIZE: usize = 16;
+pub const NV_VIDEO_PACKET_HEADER_SIZE: usize = 16;
+pub const VIDEO_FRAME_HEADER_SIZE: usize = 8;
+pub const DEFAULT_VIDEO_PACKET_SIZE: usize = 1024;
+pub const MAX_SHARDS_PER_FEC_BLOCK: usize = 255;
+
+/// `NV_VIDEO_PACKET.flags` bitmask from `moonlight-common-c/src/Video.h`.
+pub const FLAG_CONTAINS_PIC_DATA: u8 = 0x01;
+pub const FLAG_EOF: u8 = 0x02;
+pub const FLAG_SOF: u8 = 0x04;
+
+/// `ControlStream.c` encrypted & plaintext control packet types.
+pub const CTL_ENC_TYPE_STANDARD: u16 = 0x0001;
+pub const CTL_ENC_TYPE_JUMBO: u16 = 0x0002;
+pub const CTL_PTYPE_PERIODIC_PING: u16 = 0x0200;
+pub const CTL_PTYPE_LOSS_STATS: u16 = 0x0201;
+pub const CTL_PTYPE_INPUT_GEN7: u16 = 0x0206;
+pub const CTL_PTYPE_INPUT_GEN5: u16 = 0x0207;
+pub const CTL_PTYPE_INVALIDATE_REF_FRAMES: u16 = 0x0301;
+pub const CTL_PTYPE_REQUEST_IDR_GEN7_ENC: u16 = 0x0302;
+pub const CTL_PTYPE_START_A_LEGACY: u16 = 0x0305;
+pub const CTL_PTYPE_START_B: u16 = 0x0307;
+pub const CTL_PTYPE_LTR_FRAME_ACK: u16 = 0x0350;
+pub const CTL_PTYPE_FRAME_FEC_STATUS: u16 = 0x5502;
+pub const CTRL_CHANNEL_COUNT: u32 = 0x30;
+
+/// Exact Moonlight `NV_INPUT_HEADER.magic` constants from `moonlight-common-c/src/Input.h`.
+pub const KEY_DOWN_EVENT_MAGIC: u32 = 0x0000_0003;
+pub const KEY_UP_EVENT_MAGIC: u32 = 0x0000_0004;
+pub const MOUSE_MOVE_ABS_MAGIC: u32 = 0x0000_0005;
+pub const MOUSE_MOVE_REL_MAGIC: u32 = 0x0000_0006;
+pub const MOUSE_MOVE_REL_MAGIC_GEN5: u32 = 0x0000_0007;
+pub const MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5: u32 = 0x0000_0008;
+pub const MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5: u32 = 0x0000_0009;
+pub const SCROLL_MAGIC_GEN5: u32 = 0x0000_000A;
+pub const ENABLE_HAPTICS_MAGIC: u32 = 0x0000_000D;
+pub const SS_HSCROLL_MAGIC: u32 = 0x5500_0001;
+
+/// Callback invoked whenever a Moonlight input event is decoded on the control channel.
+pub type InputObserver = Arc<dyn Fn(InputEvent) + Send + Sync>;
+
+/// Generates 16 uppercase hex ASCII characters suitable for `X-SS-Ping-Payload`.
+pub fn generate_ss_ping_payload() -> [u8; 16] {
+    let mut raw = [0u8; 8];
+    rand::thread_rng().fill_bytes(&mut raw);
+    let hex_str = hex::encode_upper(raw);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&hex_str.as_bytes()[..16]);
+    out
+}
+
+/// Generates a non-zero 32-bit `X-SS-Connect-Data` token for ENet control authentication.
+pub fn generate_control_connect_data() -> u32 {
+    let v = rand::thread_rng().next_u32();
+    if v == 0 {
+        0x5052_4953
+    } else {
+        v
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamSessionConfig {
+    pub app_id: u32,
+    pub app_title: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+    pub packet_size: usize,
+    pub codec: HostVideoCodec,
+    pub hdr: bool,
+    pub use_virtual_display: bool,
+    pub rikey: [u8; 16],
+    pub rikey_id: u32,
+    pub video_port: u16,
+    pub control_port: u16,
+    pub audio_port: u16,
+    pub control_encryption_v2: bool,
+    pub audio_encryption_enabled: bool,
+    pub video_ping_payload: [u8; 16],
+    pub audio_ping_payload: [u8; 16],
+    pub control_connect_data: u32,
+    /// When false (e.g. automated E2E tests), decoded input events are observed but not
+    /// injected into the host OS via Win32 `SendInput`.
+    pub inject_os_input: bool,
+    /// When false (e.g. headless E2E tests), skips spawning live DXGI/MFT & WASAPI threads.
+    pub enable_hardware_capture: bool,
+}
+
+impl Default for StreamSessionConfig {
+    fn default() -> Self {
+        Self {
+            app_id: 1,
+            app_title: "Desktop".to_string(),
+            width: 2560,
+            height: 1440,
+            fps: 60,
+            bitrate_kbps: 25_000,
+            packet_size: DEFAULT_VIDEO_PACKET_SIZE,
+            codec: HostVideoCodec::Hevc,
+            hdr: false,
+            use_virtual_display: false,
+            rikey: [0u8; 16],
+            rikey_id: 0,
+            video_port: 47998,
+            control_port: 47999,
+            audio_port: 48000,
+            control_encryption_v2: true,
+            audio_encryption_enabled: true,
+            video_ping_payload: generate_ss_ping_payload(),
+            audio_ping_payload: generate_ss_ping_payload(),
+            control_connect_data: generate_control_connect_data(),
+            inject_os_input: true,
+            enable_hardware_capture: true,
+        }
+    }
+}
+
+/// Live telemetry counters for the active control & media session (useful for diagnostics & tests).
+#[derive(Debug, Default)]
+pub struct SessionTelemetry {
+    pub enet_peer_connected: AtomicBool,
+    pub start_b_received: AtomicBool,
+    pub idr_requested: AtomicBool,
+    pub idr_request_count: AtomicU64,
+    pub periodic_ping_count: AtomicU64,
+    pub input_event_count: AtomicU64,
+    pub video_peer_discovered: AtomicBool,
+    pub audio_peer_discovered: AtomicBool,
+    pub video_frames_sent: AtomicU64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedControlMessage {
+    pub packet_type: u16,
+    pub payload: Vec<u8>,
+    pub was_encrypted: bool,
+}
+
+/// Decodes a Moonlight ENet control packet (encrypted `0x0001`/`0x0002` or plaintext V1).
+///
+/// Supports both Sunshine `SS_ENC_CONTROL_V2` (12-byte GCM IV) and legacy Nvidia GFE (16-byte GCM IV).
+pub fn decode_control_packet(
+    raw: &[u8],
+    rikey: &[u8; 16],
+    prefer_v2_iv: bool,
+) -> Option<DecodedControlMessage> {
+    if raw.len() < 2 {
+        return None;
+    }
+    let header_type = u16::from_le_bytes([raw[0], raw[1]]);
+
+    match header_type {
+        CTL_ENC_TYPE_STANDARD => {
+            // NVCTL_ENCRYPTED_PACKET_HEADER: type(2) + length(2) + seq(4) + tag(16) + ciphertext(>=4)
+            if raw.len() < 28 {
+                return None;
+            }
+            let enc_len = u16::from_le_bytes([raw[2], raw[3]]) as usize;
+            let expected_total = 4usize.checked_add(enc_len)?;
+            if raw.len() < expected_total || enc_len < 4 + 16 + 4 {
+                return None;
+            }
+            let seq = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+            let mut tag = [0u8; 16];
+            tag.copy_from_slice(&raw[8..24]);
+            let ct = &raw[24..expected_total];
+
+            let plaintext = decrypt_control_with_fallback(rikey, seq, &tag, ct, prefer_v2_iv)?;
+            if plaintext.len() < 4 {
+                return None;
+            }
+            let ptype = u16::from_le_bytes([plaintext[0], plaintext[1]]);
+            let paylen = u16::from_le_bytes([plaintext[2], plaintext[3]]) as usize;
+            let end = 4usize.checked_add(paylen)?;
+            if end > plaintext.len() {
+                return None;
+            }
+            Some(DecodedControlMessage {
+                packet_type: ptype,
+                payload: plaintext[4..end].to_vec(),
+                was_encrypted: true,
+            })
+        }
+        CTL_ENC_TYPE_JUMBO => {
+            // NVCTL_ENCRYPTED_PACKET_HEADER_JUMBO: type(2) + length(4) + seq(4) + tag(16) + ciphertext(>=2)
+            if raw.len() < 28 {
+                return None;
+            }
+            let enc_len = u32::from_le_bytes([raw[2], raw[3], raw[4], raw[5]]) as usize;
+            let expected_total = 6usize.checked_add(enc_len)?;
+            if raw.len() < expected_total || enc_len < 4 + 16 + 2 {
+                return None;
+            }
+            let seq = u32::from_le_bytes([raw[6], raw[7], raw[8], raw[9]]);
+            let mut tag = [0u8; 16];
+            tag.copy_from_slice(&raw[10..26]);
+            let ct = &raw[26..expected_total];
+
+            let plaintext = decrypt_control_with_fallback(rikey, seq, &tag, ct, prefer_v2_iv)?;
+            if plaintext.len() < 2 {
+                return None;
+            }
+            let ptype = u16::from_le_bytes([plaintext[0], plaintext[1]]);
+            Some(DecodedControlMessage {
+                packet_type: ptype,
+                payload: plaintext[2..].to_vec(),
+                was_encrypted: true,
+            })
+        }
+        _ => Some(DecodedControlMessage {
+            packet_type: header_type,
+            payload: raw[2..].to_vec(),
+            was_encrypted: false,
+        }),
+    }
+}
+
+fn decrypt_control_with_fallback(
+    rikey: &[u8; 16],
+    seq: u32,
+    tag: &[u8; 16],
+    ct: &[u8],
+    prefer_v2_iv: bool,
+) -> Option<Vec<u8>> {
+    let iv12 = control_v2_iv(seq, true);
+    let iv16 = control_legacy_gfe_iv(seq);
+    if prefer_v2_iv {
+        aes128_gcm_decrypt(rikey, &iv12, tag, ct)
+            .or_else(|| aes128_gcm_decrypt(rikey, &iv16, tag, ct))
+    } else {
+        aes128_gcm_decrypt(rikey, &iv16, tag, ct)
+            .or_else(|| aes128_gcm_decrypt(rikey, &iv12, tag, ct))
+    }
+}
+
+/// Encodes a host-to-client encrypted `NVCTL_ENCRYPTED_PACKET_HEADER` (type `0x0001`).
+pub fn encode_encrypted_control_packet(
+    rikey: &[u8; 16],
+    seq: u32,
+    packet_type: u16,
+    payload: &[u8],
+    use_v2_iv: bool,
+) -> Vec<u8> {
+    let mut plaintext = Vec::with_capacity(4 + payload.len());
+    plaintext.extend_from_slice(&packet_type.to_le_bytes());
+    plaintext.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+    plaintext.extend_from_slice(payload);
+
+    let (ct, tag) = if use_v2_iv {
+        let iv = control_v2_iv(seq, false);
+        aes128_gcm_encrypt(rikey, &iv, &plaintext)
+    } else {
+        let iv = control_legacy_gfe_iv(seq);
+        aes128_gcm_encrypt(rikey, &iv, &plaintext)
+    };
+
+    let enc_len = (4 + 16 + ct.len()) as u16;
+    let mut out = Vec::with_capacity(8 + 16 + ct.len());
+    out.extend_from_slice(&CTL_ENC_TYPE_STANDARD.to_le_bytes());
+    out.extend_from_slice(&enc_len.to_le_bytes());
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.extend_from_slice(&tag);
+    out.extend_from_slice(&ct);
+    out
+}
+
+/// Builds Moonlight-compatible `RTP_PACKET` (16B with `FLAG_EXTENSION`) + `NV_VIDEO_PACKET` (16B)
+/// + 8-byte `FRAME_HEADER` + Annex-B bitstream packets matching `RtpVideoQueue.c` & `VideoDepacketizer.c`
+/// byte-for-byte for Gen7 (`7.1.415..7.1.446`, including `7.1.431.-1`).
+///
+/// - `frame_index` MUST be >= 1 and monotonically increasing.
+/// - `start_seq` is the RTP sequence number (monotonically increasing across frames).
+/// - `stream_packet_index` is the 24-bit monotonic stream packet counter across frames.
+pub fn packetize_video_frame(
+    frame_index: u32,
+    is_idr: bool,
+    start_seq: &mut u16,
+    stream_packet_index: &mut u32,
+    timestamp_90khz: u32,
+    packet_size: usize,
+    annex_b: &[u8],
+) -> Vec<Vec<u8>> {
+    // packet_size is the payload size after the 16-byte extended RTP header (i.e. NV_VIDEO_PACKET + data)
+    let aligned_pkt_size = (packet_size.max(64) / 16) * 16;
+    let max_data_per_pkt = aligned_pkt_size - NV_VIDEO_PACKET_HEADER_SIZE;
+
+    let total_payload_len = VIDEO_FRAME_HEADER_SIZE + annex_b.len();
+    let last_rem = total_payload_len % max_data_per_pkt;
+    let last_pkt_payload_len = if last_rem == 0 {
+        max_data_per_pkt
+    } else {
+        last_rem
+    };
+
+    // Build 8-byte Gen7 [7.1.415, 7.1.446) FRAME_HEADER + Annex-B bitstream
+    // Byte 0: 0x01 (8-byte header marker)
+    // Bytes 1..3: hostProcessingLatency (LE u16)
+    // Byte 3: frameType (2 = IDR, 1 = normal P-frame)
+    // Bytes 4..6: lastPacketPayloadLength (LE u16)
+    // Bytes 6..8: reserved (0x00, 0x00)
+    let mut frame_buf = Vec::with_capacity(total_payload_len);
+    frame_buf.push(0x01);
+    frame_buf.extend_from_slice(&0u16.to_le_bytes());
+    frame_buf.push(if is_idr { 2 } else { 1 });
+    frame_buf.extend_from_slice(&(last_pkt_payload_len as u16).to_le_bytes());
+    frame_buf.extend_from_slice(&[0u8, 0u8]);
+    frame_buf.extend_from_slice(annex_b);
+
+    let all_chunks: Vec<&[u8]> = frame_buf.chunks(max_data_per_pkt).collect();
+    let total_blocks = all_chunks.len().div_ceil(MAX_SHARDS_PER_FEC_BLOCK).min(4);
+    let last_block_idx = (total_blocks.saturating_sub(1)) as u8;
+    let shards_per_block = all_chunks.len().div_ceil(total_blocks.max(1));
+
+    let mut packets = Vec::with_capacity(all_chunks.len());
+
+    for (block_idx, block_chunks) in all_chunks.chunks(shards_per_block).enumerate() {
+        let nr_data_shards = block_chunks.len();
+        let cur_block_idx = (block_idx as u8).min(last_block_idx);
+        let multi_fec_blocks = ((last_block_idx << 2) | cur_block_idx) << 4;
+
+        for (shard_idx, chunk) in block_chunks.iter().enumerate() {
+            let mut flags = FLAG_CONTAINS_PIC_DATA;
+            if shard_idx == 0 {
+                flags |= FLAG_SOF;
+            }
+            if shard_idx + 1 == nr_data_shards {
+                flags |= FLAG_EOF;
+            }
+
+            let seq = *start_seq;
+            *start_seq = start_seq.wrapping_add(1);
+
+            let spi = *stream_packet_index & 0x00FF_FFFF;
+            *stream_packet_index = stream_packet_index.wrapping_add(1) & 0x00FF_FFFF;
+
+            // fecInfo layout (RtpVideoQueue.c):
+            // bits 22..31: bufferDataPackets (10 bits)
+            // bits 12..21: fecIndex / shard index within block (10 bits)
+            // bits  4..11: fecPercentage (8 bits; 0 => 0 parity shards)
+            let fec_info: u32 =
+                ((nr_data_shards as u32 & 0x3FF) << 22) | ((shard_idx as u32 & 0x3FF) << 12);
+
+            let mut pkt =
+                Vec::with_capacity(EXTENDED_RTP_HEADER_SIZE + NV_VIDEO_PACKET_HEADER_SIZE + chunk.len());
+            // 16-byte RTP header with FLAG_EXTENSION (0x10) set
+            pkt.push(0x80 | RTP_FLAG_EXTENSION); // V=2, X=1 -> 0x90
+            pkt.push(VIDEO_RTP_PAYLOAD_TYPE);
+            pkt.extend_from_slice(&seq.to_be_bytes());
+            pkt.extend_from_slice(&timestamp_90khz.to_be_bytes());
+            pkt.extend_from_slice(&0x5052_534Du32.to_be_bytes()); // SSRC "PRSM"
+            pkt.extend_from_slice(&[0u8; 4]); // 4-byte RTP extension header
+
+            // 16-byte NV_VIDEO_PACKET header (little-endian fields)
+            pkt.extend_from_slice(&(spi << 8).to_le_bytes()); // streamPacketIndex (24-bit << 8)
+            pkt.extend_from_slice(&frame_index.to_le_bytes()); // frameIndex (>= 1)
+            pkt.push(flags);
+            pkt.push(0); // extraFlags
+            pkt.push(0x10); // multiFecFlags
+            pkt.push(multi_fec_blocks);
+            pkt.extend_from_slice(&fec_info.to_le_bytes());
+            pkt.extend_from_slice(chunk);
+
+            packets.push(pkt);
+        }
+    }
+
+    packets
+}
+
+/// Convenience wrapper preserving the previous function signature for single-frame packetization.
+pub fn packetize_video_frame_with_fec(
+    frame_index: u32,
+    start_seq: &mut u16,
+    timestamp_90khz: u32,
+    annex_b: &[u8],
+) -> Vec<Vec<u8>> {
+    let mut spi = 0u32;
+    let is_idr = annex_b_looks_like_idr(annex_b);
+    packetize_video_frame(
+        frame_index.max(1),
+        is_idr,
+        start_seq,
+        &mut spi,
+        timestamp_90khz,
+        DEFAULT_VIDEO_PACKET_SIZE,
+        annex_b,
+    )
+}
+
+/// Inspects an Annex-B bitstream to determine whether it starts with an H.264/HEVC IDR/SPS/VPS NALU.
+pub fn annex_b_looks_like_idr(annex_b: &[u8]) -> bool {
+    let offset = if annex_b.starts_with(&[0, 0, 0, 1]) {
+        4
+    } else if annex_b.starts_with(&[0, 0, 1]) {
+        3
+    } else {
+        return false;
+    };
+    let Some(&nal_hdr) = annex_b.get(offset) else {
+        return false;
+    };
+    let h264_type = nal_hdr & 0x1F;
+    let hevc_type = (nal_hdr & 0x7E) >> 1;
+    // H.264 SPS(7)/PPS(8)/IDR(5) or HEVC VPS(32)/SPS(33)/PPS(34)/IDR(19,20)
+    matches!(h264_type, 5 | 7 | 8) || matches!(hevc_type, 19 | 20 | 32 | 33 | 34)
+}
+
+/// Checks whether a received UDP datagram on the video or audio socket is a valid Moonlight ping.
+///
+/// Accepts:
+/// 1. 20-byte Sunshine `SS_PING` (`16-byte X-SS-Ping-Payload` + `4-byte BE seq`)
+/// 2. 4-byte legacy `"PING"` (`0x50 0x49 0x4E 0x47`)
+/// 3. 4-byte `0x00000004` ping probe (BE or LE)
+pub fn is_valid_udp_ping(datagram: &[u8], expected_ss_payload: &[u8; 16]) -> bool {
+    if datagram.len() == 20 && &datagram[..16] == expected_ss_payload {
+        return true;
+    }
+    if datagram.len() >= 4 && &datagram[..4] == b"PING" {
+        return true;
+    }
+    if datagram.len() == 4
+        && (datagram == [0x00, 0x00, 0x00, 0x04] || datagram == [0x04, 0x00, 0x00, 0x00])
+    {
+        return true;
+    }
+    false
+}
+
+/// Builds an RTP audio packet (optionally AES-128-CBC encrypted using Moonlight's `rikey` + derived IV).
+pub fn packetize_audio(
+    seq: u16,
+    timestamp_48khz: u32,
+    rikey: &[u8; 16],
+    rikey_id: u32,
+    encrypt: bool,
+    audio_payload: &[u8],
+) -> Vec<u8> {
+    let body = if encrypt {
+        let mut iv = [0u8; 16];
+        let iv_val = rikey_id.wrapping_add(seq as u32);
+        iv[0..4].copy_from_slice(&iv_val.to_be_bytes());
+
+        let mut buf = vec![0u8; audio_payload.len() + 16];
+        buf[..audio_payload.len()].copy_from_slice(audio_payload);
+        Aes128CbcEnc::new(rikey.into(), &iv.into())
+            .encrypt_padded_mut::<Pkcs7>(&mut buf, audio_payload.len())
+            .map(|s| s.to_vec())
+            .unwrap_or_else(|_| audio_payload.to_vec())
+    } else {
+        audio_payload.to_vec()
+    };
+
+    let mut pkt = Vec::with_capacity(FIXED_RTP_HEADER_SIZE + body.len());
+    pkt.push(0x80);
+    pkt.push(AUDIO_RTP_PAYLOAD_TYPE);
+    pkt.extend_from_slice(&seq.to_be_bytes());
+    pkt.extend_from_slice(&timestamp_48khz.to_be_bytes());
+    pkt.extend_from_slice(&0x4155_4449u32.to_be_bytes()); // SSRC "AUDI"
+    pkt.extend_from_slice(&body);
+    pkt
+}
+
+/// Builds an RTP audio packet encrypted with AES-128-CBC using Moonlight's `rikey` + derived IV.
+pub fn packetize_encrypted_audio(
+    seq: u16,
+    timestamp_48khz: u32,
+    rikey: &[u8; 16],
+    rikey_id: u32,
+    audio_payload: &[u8],
+) -> Vec<u8> {
+    packetize_audio(seq, timestamp_48khz, rikey, rikey_id, true, audio_payload)
+}
+
+/// Accumulates arbitrary WASAPI PCM chunks into exact 5ms stereo frames (240 samples/ch = 480 i16)
+/// and encodes each frame using `core_opus::OpusEncoder` (`48000 Hz`, stereo, `128 kbps`, low-delay).
+pub struct OpusAudioFramer {
+    encoder: OpusEncoder,
+    pending_stereo: Vec<i16>,
+}
+
+impl OpusAudioFramer {
+    pub fn new_48khz_stereo(bitrate_bps: i32) -> Result<Self, String> {
+        let encoder = OpusEncoder::new(OPUS_SAMPLE_RATE_48KHZ, OPUS_STEREO_CHANNELS, bitrate_bps)?;
+        Ok(Self {
+            encoder,
+            pending_stereo: Vec::with_capacity(OPUS_STEREO_5MS_PCM_LEN * 4),
+        })
+    }
+
+    /// Pushes interleaved PCM samples (`channels` >= 1) and returns all complete 5ms Opus frames.
+    pub fn push_pcm_and_encode(&mut self, pcm_i16: &[i16], channels: u16) -> Vec<Vec<u8>> {
+        let ch = channels.max(1) as usize;
+        if ch == 2 {
+            self.pending_stereo.extend_from_slice(pcm_i16);
+        } else if ch == 1 {
+            self.pending_stereo.reserve(pcm_i16.len() * 2);
+            for &s in pcm_i16 {
+                self.pending_stereo.push(s);
+                self.pending_stereo.push(s);
+            }
+        } else {
+            // Downmix front-left / front-right channels for >2ch endpoints.
+            for frame in pcm_i16.chunks_exact(ch) {
+                self.pending_stereo.push(frame[0]);
+                self.pending_stereo.push(frame[1]);
+            }
+        }
+
+        let mut encoded_frames = Vec::new();
+        while self.pending_stereo.len() >= OPUS_STEREO_5MS_PCM_LEN {
+            let frame_pcm: Vec<i16> = self.pending_stereo.drain(..OPUS_STEREO_5MS_PCM_LEN).collect();
+            if let Ok(opus_pkt) = self.encoder.encode_i16(&frame_pcm) {
+                if !opus_pkt.is_empty() {
+                    encoded_frames.push(opus_pkt);
+                }
+            }
+        }
+        encoded_frames
+    }
+}
+
+/// Parses a Moonlight `NV_INPUT_HEADER` + input struct payload (exact `Input.h` / `InputStream.c` wire format).
+pub fn parse_moonlight_input_packet(payload: &[u8]) -> Option<InputEvent> {
+    if payload.len() < 8 {
+        return None;
+    }
+    let _pkt_len = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+    let magic = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+    match magic {
+        // NV_KEYBOARD_PACKET: header(8) + flags(1) + keyCode(LE i16) + modifiers(1) + zero2(2) = 14B
+        KEY_DOWN_EVENT_MAGIC | KEY_UP_EVENT_MAGIC if payload.len() >= 12 => {
+            let vk_code = u16::from_le_bytes([payload[9], payload[10]]) & 0x00FF;
+            Some(InputEvent::Key {
+                vk_code,
+                pressed: magic == KEY_DOWN_EVENT_MAGIC,
+            })
+        }
+        // NV_ABS_MOUSE_MOVE_PACKET: header(8) + x(BE i16) + y(BE i16) + unused(2) + width(BE i16) + height(BE i16) = 18B
+        MOUSE_MOVE_ABS_MAGIC if payload.len() >= 18 => {
+            let x = i16::from_be_bytes([payload[8], payload[9]]) as i32;
+            let y = i16::from_be_bytes([payload[10], payload[11]]) as i32;
+            // InputStream.c sends (referenceWidth - 1, referenceHeight - 1); restore full dimensions
+            let raw_w = i16::from_be_bytes([payload[14], payload[15]]).max(0) as u32;
+            let raw_h = i16::from_be_bytes([payload[16], payload[17]]).max(0) as u32;
+            Some(InputEvent::MouseMoveAbsolute {
+                x,
+                y,
+                ref_width: raw_w.saturating_add(1).max(1),
+                ref_height: raw_h.saturating_add(1).max(1),
+            })
+        }
+        // NV_REL_MOUSE_MOVE_PACKET: header(8) + deltaX(BE i16) + deltaY(BE i16) = 12B
+        MOUSE_MOVE_REL_MAGIC | MOUSE_MOVE_REL_MAGIC_GEN5 if payload.len() >= 12 => {
+            let dx = i16::from_be_bytes([payload[8], payload[9]]) as i32;
+            let dy = i16::from_be_bytes([payload[10], payload[11]]) as i32;
+            Some(InputEvent::MouseMoveRelative { dx, dy })
+        }
+        // NV_MOUSE_BUTTON_PACKET: header(8) + button(1) = 9B
+        MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5 if payload.len() >= 9 => {
+            parse_mouse_button(payload[8], true)
+        }
+        // 0x09 is MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5 (9B) or legacy Gen4 SCROLL_MAGIC (14B)
+        MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5 => {
+            if payload.len() == 9 {
+                parse_mouse_button(payload[8], false)
+            } else if payload.len() >= 14 {
+                let delta = i16::from_be_bytes([payload[8], payload[9]]);
+                Some(InputEvent::MouseScrollVertical { delta })
+            } else {
+                None
+            }
+        }
+        // NV_SCROLL_PACKET (Gen5+): header(8) + scrollAmt1(BE i16) + scrollAmt2(BE i16) + zero3(2) = 14B
+        SCROLL_MAGIC_GEN5 if payload.len() >= 10 => {
+            let delta = i16::from_be_bytes([payload[8], payload[9]]);
+            Some(InputEvent::MouseScrollVertical { delta })
+        }
+        // SS_HSCROLL_PACKET: header(8) + scrollAmount(BE i16) = 10B
+        SS_HSCROLL_MAGIC if payload.len() >= 10 => {
+            let delta = i16::from_be_bytes([payload[8], payload[9]]);
+            Some(InputEvent::MouseScrollHorizontal { delta })
+        }
+        // ENABLE_HAPTICS_MAGIC and other non-desktop events are ignored cleanly
+        ENABLE_HAPTICS_MAGIC => None,
+        _ => None,
+    }
+}
+
+fn parse_mouse_button(code: u8, pressed: bool) -> Option<InputEvent> {
+    let button = match code {
+        1 => MouseButton::Left,
+        2 => MouseButton::Middle,
+        3 => MouseButton::Right,
+        4 => MouseButton::X1,
+        5 => MouseButton::X2,
+        _ => return None,
+    };
+    Some(InputEvent::MouseButton { button, pressed })
+}
+
+#[derive(Debug, Clone)]
+pub struct VideoFrameUnit {
+    pub annex_b: Vec<u8>,
+    pub is_idr: bool,
+}
+
+/// Manages the active streaming session (real ENet control + UDP video/audio pipelines + capture/encode/input).
+#[derive(Clone)]
+pub struct StreamingSessionManager {
+    inner: Arc<Mutex<ActiveStreamState>>,
+    logs: HostLogRing,
+}
+
+struct ActiveStreamState {
+    active_config: Option<StreamSessionConfig>,
+    rtsp_session_id: String,
+    client_video_addr: Option<SocketAddr>,
+    client_audio_addr: Option<SocketAddr>,
+    bound_ports: Option<(u16, u16, u16)>,
+    media_started: bool,
+    shutdown_tx: Option<watch::Sender<bool>>,
+    running: Arc<AtomicBool>,
+    idr_requested: Arc<AtomicBool>,
+    video_tx: Option<tokio::sync::mpsc::Sender<VideoFrameUnit>>,
+    audio_tx: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
+    telemetry: Arc<SessionTelemetry>,
+    input_observer: Option<InputObserver>,
+    default_inject_os_input: bool,
+    default_enable_hardware_capture: bool,
+}
+
+impl StreamingSessionManager {
+    pub fn new(logs: HostLogRing) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(ActiveStreamState {
+                active_config: None,
+                rtsp_session_id: "PRISMDESK01".to_string(),
+                client_video_addr: None,
+                client_audio_addr: None,
+                bound_ports: None,
+                media_started: false,
+                shutdown_tx: None,
+                running: Arc::new(AtomicBool::new(false)),
+                idr_requested: Arc::new(AtomicBool::new(false)),
+                video_tx: None,
+                audio_tx: None,
+                telemetry: Arc::new(SessionTelemetry::default()),
+                input_observer: None,
+                default_inject_os_input: true,
+                default_enable_hardware_capture: true,
+            })),
+            logs,
+        }
+    }
+
+    /// Configures test-safe mode (disables OS `SendInput` & live DXGI/WASAPI threads, installs an input observer).
+    pub fn configure_test_hooks(
+        &self,
+        inject_os_input: bool,
+        enable_hardware_capture: bool,
+        observer: Option<InputObserver>,
+    ) {
+        let mut guard = self.inner.lock().expect("stream mutex poisoned");
+        guard.default_inject_os_input = inject_os_input;
+        guard.default_enable_hardware_capture = enable_hardware_capture;
+        guard.input_observer = observer;
+        if let Some(cfg) = guard.active_config.as_mut() {
+            cfg.inject_os_input = inject_os_input;
+            cfg.enable_hardware_capture = enable_hardware_capture;
+        }
+    }
+
+    pub fn telemetry(&self) -> Arc<SessionTelemetry> {
+        self.inner
+            .lock()
+            .expect("stream mutex poisoned")
+            .telemetry
+            .clone()
+    }
+
+    pub fn prepare_session(&self, mut config: StreamSessionConfig) {
+        let mut guard = self.inner.lock().expect("stream mutex poisoned");
+        if let Some(prev) = guard.shutdown_tx.take() {
+            let _ = prev.send(true);
+        }
+        guard.running.store(false, Ordering::SeqCst);
+        guard.idr_requested = Arc::new(AtomicBool::new(false));
+        guard.bound_ports = None;
+        guard.media_started = false;
+        guard.video_tx = None;
+        guard.audio_tx = None;
+        guard.client_video_addr = None;
+        guard.client_audio_addr = None;
+        guard.telemetry = Arc::new(SessionTelemetry::default());
+
+        config.inject_os_input = guard.default_inject_os_input && config.inject_os_input;
+        config.enable_hardware_capture =
+            guard.default_enable_hardware_capture && config.enable_hardware_capture;
+        if config.video_ping_payload == [0u8; 16] {
+            config.video_ping_payload = generate_ss_ping_payload();
+        }
+        if config.audio_ping_payload == [0u8; 16] {
+            config.audio_ping_payload = generate_ss_ping_payload();
+        }
+        if config.control_connect_data == 0 {
+            config.control_connect_data = generate_control_connect_data();
+        }
+        guard.active_config = Some(config);
+    }
+
+    /// Ensures an active `StreamSessionConfig` exists (initializing defaults if RTSP arrives without `/launch`)
+    /// and returns a clone of it along with the RTSP session ID.
+    pub fn ensure_session_config(
+        &self,
+        video_port: u16,
+        control_port: u16,
+        audio_port: u16,
+    ) -> (String, StreamSessionConfig) {
+        let mut guard = self.inner.lock().expect("stream mutex poisoned");
+        if guard.active_config.is_none() {
+            let cfg = StreamSessionConfig {
+                video_port,
+                control_port,
+                audio_port,
+                inject_os_input: guard.default_inject_os_input,
+                enable_hardware_capture: guard.default_enable_hardware_capture,
+                ..Default::default()
+            };
+            guard.active_config = Some(cfg);
+        }
+        (
+            guard.rtsp_session_id.clone(),
+            guard.active_config.clone().unwrap(),
+        )
+    }
+
+    /// Mutates the active `StreamSessionConfig` in place (used by RTSP `ANNOUNCE` so `/launch`'s
+    /// `rikey`, `rikey_id`, ping payloads, connect data, and bound ports are preserved!).
+    pub fn update_active_config<F>(&self, f: F) -> StreamSessionConfig
+    where
+        F: FnOnce(&mut StreamSessionConfig),
+    {
+        let mut guard = self.inner.lock().expect("stream mutex poisoned");
+        let default_inject = guard.default_inject_os_input;
+        let default_cap = guard.default_enable_hardware_capture;
+        let cfg = guard.active_config.get_or_insert_with(|| StreamSessionConfig {
+            inject_os_input: default_inject,
+            enable_hardware_capture: default_cap,
+            ..Default::default()
+        });
+        f(cfg);
+        cfg.clone()
+    }
+
+    pub fn current_app_id(&self) -> u32 {
+        self.inner
+            .lock()
+            .expect("stream mutex poisoned")
+            .active_config
+            .as_ref()
+            .map(|c| c.app_id)
+            .unwrap_or(0)
+    }
+
+    pub fn active_client_count(&self) -> u32 {
+        let guard = self.inner.lock().expect("stream mutex poisoned");
+        if guard.running.load(Ordering::Relaxed) || guard.active_config.is_some() {
+            1
+        } else {
+            0
+        }
+    }
+
+    pub fn set_client_endpoints(&self, video: Option<SocketAddr>, audio: Option<SocketAddr>) {
+        let mut guard = self.inner.lock().expect("stream mutex poisoned");
+        if let Some(v) = video {
+            guard.client_video_addr = Some(v);
+        }
+        if let Some(a) = audio {
+            guard.client_audio_addr = Some(a);
+        }
+    }
+
+    /// Injects an encoded Annex-B video frame into the active UDP video pipeline (useful for live E2E tests).
+    pub fn push_video_frame(&self, annex_b: Vec<u8>, is_idr: bool) -> bool {
+        let tx = self
+            .inner
+            .lock()
+            .expect("stream mutex poisoned")
+            .video_tx
+            .clone();
+        if let Some(tx) = tx {
+            tx.try_send(VideoFrameUnit { annex_b, is_idr }).is_ok()
+        } else {
+            false
+        }
+    }
+
+    /// Ensures the UDP video/audio sockets and real ENet control server are bound and listening.
+    ///
+    /// Called during RTSP `SETUP` so `SETUP` always returns the exact bound ephemeral/static
+    /// `server_port` and captures early audio UDP pings sent before `PLAY`.
+    pub async fn ensure_transport_bound(&self) -> Result<(u16, u16, u16), std::io::Error> {
+        {
+            let guard = self.inner.lock().expect("stream mutex poisoned");
+            if let Some(ports) = guard.bound_ports {
+                if guard.running.load(Ordering::Relaxed) {
+                    return Ok(ports);
+                }
+            }
+        }
+
+        let (
+            cfg,
+            video_target,
+            audio_target,
+            stop_rx,
+            running_flag,
+            idr_requested_flag,
+            telemetry,
+            observer,
+        ) = {
+            let mut guard = self.inner.lock().expect("stream mutex poisoned");
+            if let Some(prev) = guard.shutdown_tx.take() {
+                let _ = prev.send(true);
+            }
+            let default_inject = guard.default_inject_os_input;
+            let default_cap = guard.default_enable_hardware_capture;
+            let cfg = guard
+                .active_config
+                .get_or_insert_with(|| StreamSessionConfig {
+                    inject_os_input: default_inject,
+                    enable_hardware_capture: default_cap,
+                    ..Default::default()
+                })
+                .clone();
+            let (tx, rx) = watch::channel(false);
+            guard.shutdown_tx = Some(tx);
+            guard.running = Arc::new(AtomicBool::new(true));
+            guard.idr_requested = Arc::new(AtomicBool::new(false));
+            (
+                cfg,
+                guard.client_video_addr,
+                guard.client_audio_addr,
+                rx,
+                guard.running.clone(),
+                guard.idr_requested.clone(),
+                guard.telemetry.clone(),
+                guard.input_observer.clone(),
+            )
+        };
+
+        let video_sock = UdpSocket::bind(("0.0.0.0", cfg.video_port)).await?;
+        let audio_sock = UdpSocket::bind(("0.0.0.0", cfg.audio_port)).await?;
+        let mut enet_control = EnetServer::bind(cfg.control_port, 4, CTRL_CHANNEL_COUNT)?;
+
+        let vport = video_sock.local_addr()?.port();
+        let cport = enet_control.local_port();
+        let aport = audio_sock.local_addr()?.port();
+
+        let (vid_tx, mut vid_rx) = tokio::sync::mpsc::channel::<VideoFrameUnit>(16);
+        let (aud_tx, mut aud_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
+
+        {
+            let mut guard = self.inner.lock().expect("stream mutex poisoned");
+            guard.bound_ports = Some((vport, cport, aport));
+            guard.video_tx = Some(vid_tx);
+            guard.audio_tx = Some(aud_tx);
+        }
+
+        self.logs.info(
+            "stream",
+            format!(
+                "Streaming transport bound (UDP video={vport}, ENet control={cport}, UDP audio={aport}, {}x{}@{} {:?})",
+                cfg.width, cfg.height, cfg.fps, cfg.codec
+            ),
+        );
+
+        // 1. Spawn dedicated OS thread for real ENet Control/Input server
+        let ctrl_running = running_flag.clone();
+        let ctrl_idr_requested = idr_requested_flag;
+        let ctrl_logs = self.logs.clone();
+        let ctrl_telemetry = telemetry.clone();
+        let ctrl_state_arc = self.inner.clone();
+        std::thread::Builder::new()
+            .name("prismdesk-enet-control".to_string())
+            .spawn(move || {
+                let injector = Win32InputInjector::new();
+                while ctrl_running.load(Ordering::Relaxed) {
+                    let ev = match enet_control.service(10) {
+                        Ok(Some(ev)) => ev,
+                        Ok(None) => continue,
+                        Err(e) => {
+                            ctrl_logs.warn("control", format!("ENet control service error: {e}"));
+                            break;
+                        }
+                    };
+
+                    match ev {
+                        EnetEvent::Connect {
+                            peer_id,
+                            peer_addr,
+                            connect_data,
+                        } => {
+                            let expected = ctrl_state_arc
+                                .lock()
+                                .ok()
+                                .and_then(|g| g.active_config.as_ref().map(|c| c.control_connect_data))
+                                .unwrap_or(0);
+                            if expected != 0 && connect_data != 0 && connect_data != expected {
+                                ctrl_logs.warn(
+                                    "control",
+                                    format!(
+                                        "ENet control peer {peer_id} ({peer_addr}) connect_data mismatch: got {connect_data:#x}, expected {expected:#x}"
+                                    ),
+                                );
+                            }
+                            ctrl_telemetry
+                                .enet_peer_connected
+                                .store(true, Ordering::Release);
+                            ctrl_logs.info(
+                                "control",
+                                format!("ENet control peer {peer_id} connected from {peer_addr}"),
+                            );
+                        }
+                        EnetEvent::Disconnect {
+                            peer_id,
+                            peer_addr,
+                            ..
+                        } => {
+                            ctrl_telemetry
+                                .enet_peer_connected
+                                .store(false, Ordering::Release);
+                            ctrl_logs.info(
+                                "control",
+                                format!("ENet control peer {peer_id} disconnected ({peer_addr})"),
+                            );
+                        }
+                        EnetEvent::Receive {
+                            peer_id: _,
+                            peer_addr: _,
+                            channel_id: _,
+                            payload,
+                        } => {
+                            let (rikey, prefer_v2, inject_os) = {
+                                let guard = ctrl_state_arc.lock().expect("stream mutex poisoned");
+                                let c = guard.active_config.as_ref();
+                                (
+                                    c.map(|x| x.rikey).unwrap_or([0u8; 16]),
+                                    c.map(|x| x.control_encryption_v2).unwrap_or(true),
+                                    c.map(|x| x.inject_os_input).unwrap_or(true),
+                                )
+                            };
+
+                            let Some(msg) = decode_control_packet(&payload, &rikey, prefer_v2) else {
+                                ctrl_logs.debug(
+                                    "control",
+                                    format!(
+                                        "Failed to decode/decrypt ENet control packet ({} bytes)",
+                                        payload.len()
+                                    ),
+                                );
+                                continue;
+                            };
+
+                            match msg.packet_type {
+                                CTL_PTYPE_REQUEST_IDR_GEN7_ENC | CTL_PTYPE_START_A_LEGACY => {
+                                    ctrl_idr_requested.store(true, Ordering::Release);
+                                    ctrl_telemetry.idr_requested.store(true, Ordering::Release);
+                                    ctrl_telemetry
+                                        .idr_request_count
+                                        .fetch_add(1, Ordering::Relaxed);
+                                }
+                                CTL_PTYPE_START_B => {
+                                    ctrl_telemetry
+                                        .start_b_received
+                                        .store(true, Ordering::Release);
+                                }
+                                CTL_PTYPE_PERIODIC_PING | CTL_PTYPE_LOSS_STATS => {
+                                    ctrl_telemetry
+                                        .periodic_ping_count
+                                        .fetch_add(1, Ordering::Relaxed);
+                                }
+                                CTL_PTYPE_INVALIDATE_REF_FRAMES => {
+                                    ctrl_idr_requested.store(true, Ordering::Release);
+                                    ctrl_telemetry.idr_requested.store(true, Ordering::Release);
+                                    ctrl_telemetry
+                                        .idr_request_count
+                                        .fetch_add(1, Ordering::Relaxed);
+                                }
+                                CTL_PTYPE_INPUT_GEN7 | CTL_PTYPE_INPUT_GEN5 => {
+                                    if let Some(input_ev) =
+                                        parse_moonlight_input_packet(&msg.payload)
+                                    {
+                                        ctrl_telemetry
+                                            .input_event_count
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        if let Some(ref obs) = observer {
+                                            obs(input_ev);
+                                        }
+                                        if inject_os {
+                                            if let Err(e) = injector.inject(input_ev) {
+                                                ctrl_logs.debug(
+                                                    "input",
+                                                    format!("SendInput skipped: {e}"),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                CTL_PTYPE_FRAME_FEC_STATUS | CTL_PTYPE_LTR_FRAME_ACK => {}
+                                other => {
+                                    ctrl_logs.debug(
+                                        "control",
+                                        format!("Unhandled control packet type {other:#06x}"),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+
+        // 2. Spawn async UDP video sender + ping peer discovery task
+        let mut vid_stop = stop_rx.clone();
+        let vid_state_arc = self.inner.clone();
+        let vid_telemetry = telemetry.clone();
+        tokio::spawn(async move {
+            let mut peer = video_target;
+            let mut ping_buf = [0u8; 64];
+            let mut seq: u16 = 1;
+            let mut spi: u32 = 0;
+            let mut frame_idx: u32 = 0;
+
+            loop {
+                tokio::select! {
+                    _ = vid_stop.changed() => {
+                        if *vid_stop.borrow() { break; }
+                    }
+                    Ok((n, from)) = video_sock.recv_from(&mut ping_buf) => {
+                        let expected_ping = vid_state_arc
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.active_config.as_ref().map(|c| c.video_ping_payload))
+                            .unwrap_or([0u8; 16]);
+                        if is_valid_udp_ping(&ping_buf[..n], &expected_ping) {
+                            peer = Some(from);
+                            vid_telemetry.video_peer_discovered.store(true, Ordering::Release);
+                        }
+                    }
+                    Some(frame) = vid_rx.recv() => {
+                        let Some(dst) = peer else { continue; };
+                        let (fps, packet_size) = vid_state_arc
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.active_config.as_ref().map(|c| (c.fps.max(1), c.packet_size)))
+                            .unwrap_or((60, DEFAULT_VIDEO_PACKET_SIZE));
+                        frame_idx = frame_idx.wrapping_add(1);
+                        if frame_idx == 0 {
+                            frame_idx = 1;
+                        }
+                        let ts = frame_idx.wrapping_mul(90_000 / fps);
+                        let pkts = packetize_video_frame(
+                            frame_idx,
+                            frame.is_idr,
+                            &mut seq,
+                            &mut spi,
+                            ts,
+                            packet_size,
+                            &frame.annex_b,
+                        );
+                        for p in pkts {
+                            let _ = video_sock.send_to(&p, dst).await;
+                        }
+                        vid_telemetry.video_frames_sent.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        });
+
+        // 3. Spawn async UDP audio sender + ping peer discovery task
+        let mut aud_stop = stop_rx;
+        let aud_state_arc = self.inner.clone();
+        let aud_telemetry = telemetry;
+        tokio::spawn(async move {
+            let mut peer = audio_target;
+            let mut ping_buf = [0u8; 64];
+            let mut seq: u16 = 1;
+            let mut ts: u32 = 0;
+
+            loop {
+                tokio::select! {
+                    _ = aud_stop.changed() => {
+                        if *aud_stop.borrow() { break; }
+                    }
+                    Ok((n, from)) = audio_sock.recv_from(&mut ping_buf) => {
+                        let expected_ping = aud_state_arc
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.active_config.as_ref().map(|c| c.audio_ping_payload))
+                            .unwrap_or([0u8; 16]);
+                        if is_valid_udp_ping(&ping_buf[..n], &expected_ping) {
+                            peer = Some(from);
+                            aud_telemetry.audio_peer_discovered.store(true, Ordering::Release);
+                        }
+                    }
+                    Some(audio_bytes) = aud_rx.recv() => {
+                        let Some(dst) = peer else { continue; };
+                        let (rikey, rikey_id, enc_audio) = aud_state_arc
+                            .lock()
+                            .ok()
+                            .and_then(|g| {
+                                g.active_config
+                                    .as_ref()
+                                    .map(|c| (c.rikey, c.rikey_id, c.audio_encryption_enabled))
+                            })
+                            .unwrap_or(([0u8; 16], 0, true));
+                        let rtp = packetize_audio(seq, ts, &rikey, rikey_id, enc_audio, &audio_bytes);
+                        seq = seq.wrapping_add(1);
+                        ts = ts.wrapping_add(240);
+                        let _ = audio_sock.send_to(&rtp, dst).await;
+                    }
+                }
+            }
+        });
+
+        Ok((vport, cport, aport))
+    }
+
+    /// Starts transport (if not already bound during `SETUP`) and launches the DXGI/MFT video
+    /// and WASAPI loopback audio capture threads (when `enable_hardware_capture == true`).
+    pub async fn start_transport(&self) -> Result<(u16, u16, u16), std::io::Error> {
+        let ports = self.ensure_transport_bound().await?;
+
+        let (should_spawn_media, cfg, running_flag, idr_requested_flag, vid_tx, aud_tx) = {
+            let mut guard = self.inner.lock().expect("stream mutex poisoned");
+            if guard.media_started {
+                return Ok(ports);
+            }
+            guard.media_started = true;
+            let cfg = guard.active_config.clone().unwrap_or_default();
+            (
+                cfg.enable_hardware_capture,
+                cfg,
+                guard.running.clone(),
+                guard.idr_requested.clone(),
+                guard.video_tx.clone(),
+                guard.audio_tx.clone(),
+            )
+        };
+
+        if !should_spawn_media {
+            return Ok(ports);
+        }
+
+        // Dedicated OS thread for DXGI capture + MFT hardware encode
+        if let Some(vid_tx) = vid_tx {
+            let vid_thread_stop = running_flag.clone();
+            let vid_idr_requested = idr_requested_flag;
+            let vid_thread_logs = self.logs.clone();
+            let vid_thread_cfg = cfg.clone();
+            let vid_telemetry = self.telemetry();
+            std::thread::Builder::new()
+                .name("prismdesk-video-cap-enc".to_string())
+                .spawn(move || {
+                    let enc_cfg = EncoderConfig {
+                        codec: vid_thread_cfg.codec,
+                        width: vid_thread_cfg.width,
+                        height: vid_thread_cfg.height,
+                        fps: vid_thread_cfg.fps,
+                        bitrate_kbps: vid_thread_cfg.bitrate_kbps,
+                        hdr_10bit: vid_thread_cfg.hdr,
+                    };
+                    let mut capturer =
+                        DxgiDesktopCapturer::open(vid_thread_cfg.use_virtual_display).ok();
+                    let mut encoder = MftHardwareEncoder::open(enc_cfg).ok();
+                    if let Some(ref enc) = encoder {
+                        vid_thread_logs.info(
+                            "encoder",
+                            format!("Activated hardware MFT: {}", enc.friendly_name()),
+                        );
+                    }
+                    let sleep_ms = (1000 / vid_thread_cfg.fps.max(1)).max(4) as u64;
+                    while vid_thread_stop.load(Ordering::Relaxed) {
+                        if let (Some(ref mut cap), Some(ref mut enc)) =
+                            (capturer.as_mut(), encoder.as_mut())
+                        {
+                            if let Ok(frame) = cap.acquire_frame(16) {
+                                let nv12 = bgra_to_nv12(
+                                    &frame.bgra_data,
+                                    frame.width as usize,
+                                    frame.height as usize,
+                                );
+                                let forced_idr =
+                                    vid_idr_requested.swap(false, Ordering::AcqRel)
+                                        || vid_telemetry
+                                            .idr_requested
+                                            .swap(false, Ordering::AcqRel);
+                                if forced_idr {
+                                    vid_telemetry.idr_requested.store(false, Ordering::Release);
+                                    let _ = enc.request_keyframe();
+                                }
+                                if let Ok(Some(nal)) = enc.encode_nv12(&nv12, frame.timestamp_100ns)
+                                {
+                                    let is_idr = forced_idr || annex_b_looks_like_idr(&nal);
+                                    let _ = vid_tx.try_send(VideoFrameUnit {
+                                        annex_b: nal,
+                                        is_idr,
+                                    });
+                                }
+                            }
+                        } else {
+                            std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+                        }
+                    }
+                })
+                .ok();
+        }
+
+        // Dedicated OS thread for WASAPI loopback capture + real 5ms Opus encoding
+        if let Some(aud_tx) = aud_tx {
+            let aud_thread_stop = running_flag;
+            let aud_thread_logs = self.logs.clone();
+            std::thread::Builder::new()
+                .name("prismdesk-wasapi-loopback".to_string())
+                .spawn(move || {
+                    let capturer = WasapiLoopbackCapturer::open().ok();
+                    let mut opus_framer = match OpusAudioFramer::new_48khz_stereo(128_000) {
+                        Ok(f) => {
+                            aud_thread_logs.info(
+                                "audio",
+                                format!(
+                                    "WASAPI loopback Opus encoder initialized ({}, 48kHz stereo, 5ms/128kbps)",
+                                    core_opus::libopus_version()
+                                ),
+                            );
+                            Some(f)
+                        }
+                        Err(err) => {
+                            aud_thread_logs.warn(
+                                "audio",
+                                format!("Failed to initialize Opus encoder: {err}"),
+                            );
+                            None
+                        }
+                    };
+                    while aud_thread_stop.load(Ordering::Relaxed) {
+                        if let (Some(ref cap), Some(ref mut framer)) =
+                            (capturer.as_ref(), opus_framer.as_mut())
+                        {
+                            while let Ok(Some(pkt)) = cap.read_pcm_i16() {
+                                for opus_frame in
+                                    framer.push_pcm_and_encode(&pkt.pcm_i16, pkt.channels)
+                                {
+                                    let _ = aud_tx.try_send(opus_frame);
+                                }
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(4));
+                    }
+                })
+                .ok();
+        }
+
+        Ok(ports)
+    }
+
+    pub fn stop_session(&self) {
+        let mut guard = self.inner.lock().expect("stream mutex poisoned");
+        if let Some(tx) = guard.shutdown_tx.take() {
+            let _ = tx.send(true);
+        }
+        guard.running.store(false, Ordering::SeqCst);
+        guard.idr_requested = Arc::new(AtomicBool::new(false));
+        guard.bound_ports = None;
+        guard.media_started = false;
+        guard.video_tx = None;
+        guard.audio_tx = None;
+        guard.active_config = None;
+        guard.client_video_addr = None;
+        guard.client_audio_addr = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packetizes_video_frame_matching_moonlight_rtp_nv_header_and_frame_header() {
+        let mut annex_b = vec![0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E];
+        annex_b.extend(vec![0xABu8; 2048]);
+        let mut seq = 10u16;
+        let mut spi = 5u32;
+        let pkts = packetize_video_frame(1, true, &mut seq, &mut spi, 9000, 1024, &annex_b);
+
+        // (8 + 2056) = 2064 bytes -> ceil(2064 / 1008) = 3 data packets
+        assert_eq!(pkts.len(), 3);
+        assert_eq!(seq, 13);
+        assert_eq!(spi, 8);
+
+        // Non-EOF packets must have exact size: 16 (RTP+ext) + 1024 (StreamConfig.packetSize)
+        assert_eq!(pkts[0].len(), 16 + 1024);
+        assert_eq!(pkts[1].len(), 16 + 1024);
+
+        // RTP header has FLAG_EXTENSION (0x90)
+        assert_eq!(pkts[0][0], 0x90);
+        // streamPacketIndex = spi << 8
+        assert_eq!(
+            u32::from_le_bytes([pkts[0][16], pkts[0][17], pkts[0][18], pkts[0][19]]),
+            5u32 << 8
+        );
+        // frameIndex = 1
+        assert_eq!(
+            u32::from_le_bytes([pkts[0][20], pkts[0][21], pkts[0][22], pkts[0][23]]),
+            1
+        );
+        // Flags: SOF|PIC on pkt 0, PIC on pkt 1, EOF|PIC on pkt 2
+        assert_eq!(pkts[0][24], FLAG_SOF | FLAG_CONTAINS_PIC_DATA);
+        assert_eq!(pkts[1][24], FLAG_CONTAINS_PIC_DATA);
+        assert_eq!(pkts[2][24], FLAG_EOF | FLAG_CONTAINS_PIC_DATA);
+        // fecInfo: data_shards=3 (bits 22..31), shard_idx (bits 12..21), fecPct=0 (bits 4..11)
+        let fec0 = u32::from_le_bytes([pkts[0][28], pkts[0][29], pkts[0][30], pkts[0][31]]);
+        assert_eq!((fec0 & 0xFFC0_0000) >> 22, 3);
+        assert_eq!((fec0 & 0x003F_F000) >> 12, 0);
+        assert_eq!((fec0 & 0x0000_0FF0) >> 4, 0);
+
+        // 8-byte FRAME_HEADER at offset 32 of pkt 0: 0x01, ..., frameType=2 (IDR)
+        assert_eq!(pkts[0][32], 0x01);
+        assert_eq!(pkts[0][35], 2);
+        // Annex-B starts immediately at offset 40
+        assert_eq!(&pkts[0][40..44], &[0x00, 0x00, 0x00, 0x01]);
+    }
+
+    #[test]
+    fn parses_exact_moonlight_input_h_wire_packets() {
+        // NV_ABS_MOUSE_MOVE_PACKET (18 bytes including 2-byte unused gap at [12..14])
+        let mut abs = Vec::new();
+        abs.extend_from_slice(&14u32.to_be_bytes());
+        abs.extend_from_slice(&MOUSE_MOVE_ABS_MAGIC.to_le_bytes());
+        abs.extend_from_slice(&1280i16.to_be_bytes());
+        abs.extend_from_slice(&720i16.to_be_bytes());
+        abs.extend_from_slice(&0u16.to_be_bytes()); // unused
+        abs.extend_from_slice(&2559i16.to_be_bytes()); // referenceWidth - 1
+        abs.extend_from_slice(&1439i16.to_be_bytes()); // referenceHeight - 1
+        assert_eq!(
+            parse_moonlight_input_packet(&abs),
+            Some(InputEvent::MouseMoveAbsolute {
+                x: 1280,
+                y: 720,
+                ref_width: 2560,
+                ref_height: 1440,
+            })
+        );
+
+        // NV_KEYBOARD_PACKET (14 bytes: magic=0x03 down, flags=0, keyCode=0x8041 LE, modifiers=0, zero2=0)
+        let mut key = Vec::new();
+        key.extend_from_slice(&10u32.to_be_bytes());
+        key.extend_from_slice(&KEY_DOWN_EVENT_MAGIC.to_le_bytes());
+        key.push(0x00); // flags
+        key.extend_from_slice(&0x8041u16.to_le_bytes()); // VK_A with 0x8000 flag
+        key.push(0x00); // modifiers
+        key.extend_from_slice(&0u16.to_le_bytes()); // zero2
+        assert_eq!(
+            parse_moonlight_input_packet(&key),
+            Some(InputEvent::Key {
+                vk_code: 0x41,
+                pressed: true,
+            })
+        );
+
+        // NV_REL_MOUSE_MOVE_PACKET (Gen5: magic=0x07, dx/dy BE16)
+        let mut rel = Vec::new();
+        rel.extend_from_slice(&8u32.to_be_bytes());
+        rel.extend_from_slice(&MOUSE_MOVE_REL_MAGIC_GEN5.to_le_bytes());
+        rel.extend_from_slice(&(-12i16).to_be_bytes());
+        rel.extend_from_slice(&34i16.to_be_bytes());
+        assert_eq!(
+            parse_moonlight_input_packet(&rel),
+            Some(InputEvent::MouseMoveRelative { dx: -12, dy: 34 })
+        );
+
+        // NV_MOUSE_BUTTON_PACKET (Gen5 down=0x08, up=0x09)
+        let mut btn = Vec::new();
+        btn.extend_from_slice(&5u32.to_be_bytes());
+        btn.extend_from_slice(&MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5.to_le_bytes());
+        btn.push(1); // Left
+        assert_eq!(
+            parse_moonlight_input_packet(&btn),
+            Some(InputEvent::MouseButton {
+                button: MouseButton::Left,
+                pressed: true,
+            })
+        );
+
+        // NV_SCROLL_PACKET (Gen5=0x0A, 14 bytes)
+        let mut scr = Vec::new();
+        scr.extend_from_slice(&10u32.to_be_bytes());
+        scr.extend_from_slice(&SCROLL_MAGIC_GEN5.to_le_bytes());
+        scr.extend_from_slice(&120i16.to_be_bytes());
+        scr.extend_from_slice(&120i16.to_be_bytes());
+        scr.extend_from_slice(&0u16.to_be_bytes());
+        assert_eq!(
+            parse_moonlight_input_packet(&scr),
+            Some(InputEvent::MouseScrollVertical { delta: 120 })
+        );
+
+        // SS_HSCROLL_PACKET (0x55000001, 10 bytes)
+        let mut hscr = Vec::new();
+        hscr.extend_from_slice(&6u32.to_be_bytes());
+        hscr.extend_from_slice(&SS_HSCROLL_MAGIC.to_le_bytes());
+        hscr.extend_from_slice(&(-60i16).to_be_bytes());
+        assert_eq!(
+            parse_moonlight_input_packet(&hscr),
+            Some(InputEvent::MouseScrollHorizontal { delta: -60 })
+        );
+    }
+
+    #[test]
+    fn decodes_encrypted_gen7_control_v2_and_legacy_packets() {
+        let key = [0x99u8; 16];
+        let mut plaintext = Vec::new();
+        plaintext.extend_from_slice(&CTL_PTYPE_START_B.to_le_bytes());
+        plaintext.extend_from_slice(&1u16.to_le_bytes());
+        plaintext.push(0x00);
+
+        // Simulate client->host SS_ENC_CONTROL_V2 (12B IV with 'C','C')
+        let iv12 = control_v2_iv(1, true);
+        let (ct, tag) = aes128_gcm_encrypt(&key, &iv12, &plaintext);
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&CTL_ENC_TYPE_STANDARD.to_le_bytes());
+        pkt.extend_from_slice(&((4 + 16 + ct.len()) as u16).to_le_bytes());
+        pkt.extend_from_slice(&1u32.to_le_bytes());
+        pkt.extend_from_slice(&tag);
+        pkt.extend_from_slice(&ct);
+
+        let decoded = decode_control_packet(&pkt, &key, true).expect("decrypt v2");
+        assert_eq!(decoded.packet_type, CTL_PTYPE_START_B);
+        assert_eq!(decoded.payload, vec![0x00]);
+        assert!(decoded.was_encrypted);
+
+        // Simulate client->host legacy GFE (16B IV)
+        let iv16 = control_legacy_gfe_iv(2);
+        let (ct16, tag16) = aes128_gcm_encrypt(&key, &iv16, &plaintext);
+        let mut pkt16 = Vec::new();
+        pkt16.extend_from_slice(&CTL_ENC_TYPE_STANDARD.to_le_bytes());
+        pkt16.extend_from_slice(&((4 + 16 + ct16.len()) as u16).to_le_bytes());
+        pkt16.extend_from_slice(&2u32.to_le_bytes());
+        pkt16.extend_from_slice(&tag16);
+        pkt16.extend_from_slice(&ct16);
+
+        let decoded16 = decode_control_packet(&pkt16, &key, true).expect("decrypt legacy fallback");
+        assert_eq!(decoded16.packet_type, CTL_PTYPE_START_B);
+        assert!(decoded16.was_encrypted);
+    }
+
+    #[test]
+    fn validates_ss_ping_and_legacy_udp_pings() {
+        let expected = *b"0123456789ABCDEF";
+        let mut ss_ping = Vec::new();
+        ss_ping.extend_from_slice(&expected);
+        ss_ping.extend_from_slice(&1u32.to_be_bytes());
+        assert!(is_valid_udp_ping(&ss_ping, &expected));
+        assert!(is_valid_udp_ping(b"PING", &expected));
+        assert!(is_valid_udp_ping(&[0, 0, 0, 4], &expected));
+        assert!(!is_valid_udp_ping(b"WRONG_PAYLOAD_001234", &expected));
+    }
+
+    #[test]
+    fn opus_audio_framer_accumulates_5ms_stereo_frames_and_packetizes_encrypted_audio() {
+        let mut framer = OpusAudioFramer::new_48khz_stereo(128_000).expect("create OpusAudioFramer");
+
+        // Push 200 stereo samples (< 480): should not emit yet
+        let part1 = vec![1000i16; 200];
+        assert!(framer.push_pcm_and_encode(&part1, 2).is_empty());
+
+        // Push 800 more stereo samples (total 1000 => 2 full 480-sample frames, 40 leftover)
+        let mut part2 = Vec::with_capacity(800);
+        for i in 0..400usize {
+            let t = (i as f32) / 48_000.0;
+            let s = ((std::f32::consts::TAU * 440.0 * t).sin() * 14_000.0) as i16;
+            part2.push(s);
+            part2.push(s);
+        }
+        let frames = framer.push_pcm_and_encode(&part2, 2);
+        assert_eq!(frames.len(), 2);
+
+        let rikey = [0x5Au8; 16];
+        for (idx, opus_frame) in frames.iter().enumerate() {
+            assert!(!opus_frame.is_empty());
+            assert!(opus_frame.len() < 300);
+            let rtp = packetize_encrypted_audio(
+                (idx + 1) as u16,
+                (idx as u32) * 240,
+                &rikey,
+                100,
+                opus_frame,
+            );
+            assert_eq!(rtp[0], 0x80);
+            assert_eq!(rtp[1], AUDIO_RTP_PAYLOAD_TYPE);
+            // Encrypted AES-CBC PKCS7 body is a non-zero multiple of 16 bytes after 12-byte RTP header
+            let body_len = rtp.len() - FIXED_RTP_HEADER_SIZE;
+            assert!(body_len >= 16 && body_len % 16 == 0);
+        }
+    }
+}

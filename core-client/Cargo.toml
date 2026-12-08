@@ -1,0 +1,45 @@
+[package]
+name = "prismdesk-client"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "PrismDesk native embedded Moonlight/GameStream streaming client (moonlight-common-c + D3D11/MFT + WASAPI)"
+
+[build-dependencies]
+cc = "1"
+
+[dependencies]
+aes = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+core-opus = { path = "../core-opus" }
+der = { version = "0.7", features = ["oid", "pem", "std"] }
+dirs = "5"
+hex = "0.4"
+pkcs8 = { version = "0.10", features = ["pem", "std"] }
+rand = "0.8"
+rsa = { version = "0.9", features = ["pem", "sha2"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+thiserror = "1"
+x509-cert = { version = "0.2", features = ["builder", "pem", "std"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }

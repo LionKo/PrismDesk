@@ -34,7 +34,7 @@ RequestExecutionLevel admin
   !define PRODUCT_NAME "PrismDesk"
 !endif
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "0.1.0"
+  !define PRODUCT_VERSION "0.1.1"
 !endif
 !ifndef PRODUCT_PUBLISHER
   !define PRODUCT_PUBLISHER "PrismDesk Open Source Contributors"

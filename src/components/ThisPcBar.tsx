@@ -7,6 +7,7 @@ import {
   MonitorSmartphone,
   Power,
   SlidersHorizontal,
+  Zap,
 } from "lucide-react";
 import type {
   AppConfig,
@@ -20,8 +21,10 @@ interface ThisPcBarProps {
   appConfig: AppConfig | null;
   togglingAllowRemote: boolean;
   togglingPrivacy: boolean;
+  togglingAutoPair: boolean;
   onToggleAllowRemote: (enabled: boolean) => void;
   onTogglePrivacy: (enabled: boolean) => void;
+  onToggleAutoPair: (enabled: boolean) => void;
   onToggleAutostartMinimized: (enabled: boolean) => void;
   onOpenHostDrawer: () => void;
 }
@@ -32,8 +35,10 @@ export const ThisPcBar: React.FC<ThisPcBarProps> = ({
   appConfig,
   togglingAllowRemote,
   togglingPrivacy,
+  togglingAutoPair,
   onToggleAllowRemote,
   onTogglePrivacy,
+  onToggleAutoPair,
   onToggleAutostartMinimized,
   onOpenHostDrawer,
 }) => {
@@ -56,6 +61,10 @@ export const ThisPcBar: React.FC<ThisPcBarProps> = ({
   const privacyReady = Boolean(
     hostStatus?.privacy_mode_ready && vdaOk && ensureOnly && headless
   );
+  const autoPairSameTailnet =
+    hostStatus?.auto_pair_same_tailnet ??
+    appConfig?.auto_pair_same_tailnet ??
+    true;
   const autostartMinimized = Boolean(appConfig?.autostart_minimized);
 
   const pairedCount = hostStatus?.paired_clients?.length ?? 0;
@@ -191,6 +200,37 @@ export const ThisPcBar: React.FC<ThisPcBarProps> = ({
                 }`}
               />
             </span>
+          </button>
+
+          {/* Compact Quick Toggle: 同账号免 PIN */}
+          <button
+            type="button"
+            role="switch"
+            aria-checked={autoPairSameTailnet}
+            disabled={togglingAutoPair}
+            onClick={() => onToggleAutoPair(!autoPairSameTailnet)}
+            title="开启后，同一 Tailscale 账号下的自有设备点击「连接桌面」自动交换证书免输 PIN；关闭后所有新设备需手动 PIN 审批"
+            className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${
+              autoPairSameTailnet
+                ? "border-cyan-400/35 bg-cyan-400/12 text-cyan-200"
+                : "border-white/[0.08] bg-[#0B0E14]/70 text-slate-300 hover:border-white/[0.16] hover:text-slate-100"
+            }`}
+          >
+            {togglingAutoPair ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-cyan-300" />
+            ) : (
+              <Zap
+                className={`h-3.5 w-3.5 shrink-0 ${
+                  autoPairSameTailnet ? "text-emerald-300" : "text-slate-400"
+                }`}
+              />
+            )}
+            <span>同账号免 PIN</span>
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${
+                autoPairSameTailnet ? "bg-emerald-400" : "bg-slate-600"
+              }`}
+            />
           </button>
 
           {/* Compact Quick Toggle: 防窥黑屏 (virtual-display-gated) */}

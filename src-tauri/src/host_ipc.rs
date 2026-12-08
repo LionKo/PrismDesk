@@ -170,6 +170,7 @@ pub fn map_snapshot_to_unified_status(
         headless_mode: snap.vda.headless_mode,
         privacy_blackout_enabled: snap.privacy_blackout_enabled,
         privacy_mode_ready: snap.vda.privacy_mode_ready,
+        auto_pair_same_tailnet: snap.auto_pair_same_tailnet,
         active_client_count: snap.active_client_count,
         paired_clients: snap
             .paired_clients
@@ -208,6 +209,7 @@ fn build_offline_status(last_error: Option<String>) -> UnifiedHostStatus {
         headless_mode: cfg.host_headless_mode,
         privacy_blackout_enabled: cfg.host_privacy_blackout,
         privacy_mode_ready: privacy_ready,
+        auto_pair_same_tailnet: cfg.auto_pair_same_tailnet,
         active_client_count: 0,
         paired_clients: Vec::new(),
         pending_pair_requests: Vec::new(),
@@ -458,6 +460,39 @@ pub fn set_host_privacy_mode(enabled: bool) -> Result<UnifiedHostStatus, String>
             Ok(build_offline_status(None))
         }
         Ok(resp) => Err(resp.error.unwrap_or_else(|| "更新隐私黑屏策略失败".to_string())),
+        Err(_) => Ok(build_offline_status(None)),
+    }
+}
+
+#[tauri::command]
+pub fn set_host_auto_pair_same_tailnet(enabled: bool) -> Result<UnifiedHostStatus, String> {
+    let _ = config::mutate_config(|cfg| {
+        cfg.auto_pair_same_tailnet = enabled;
+    });
+
+    match send_ipc_request_sync(
+        &pipe_name(),
+        IpcRequest::SetAutoPairSameTailnet { enabled },
+    ) {
+        Ok(resp) if resp.ok => {
+            if let Some(IpcResponseData::HostStatus(snap)) = resp.data {
+                logger::log_entry(
+                    LogLevel::Info,
+                    LogComponent::Host,
+                    "prismdesk::host_ipc",
+                    format!("已更新同账号 Tailscale 免 PIN 自动配对策略：enabled={enabled}"),
+                );
+                return Ok(map_snapshot_to_unified_status(
+                    snap,
+                    is_windows_service_installed("PrismDeskService"),
+                    detect_legacy_service_conflict(),
+                ));
+            }
+            Ok(build_offline_status(None))
+        }
+        Ok(resp) => Err(resp
+            .error
+            .unwrap_or_else(|| "更新同账号 Tailscale 免 PIN 自动配对策略失败".to_string())),
         Err(_) => Ok(build_offline_status(None)),
     }
 }

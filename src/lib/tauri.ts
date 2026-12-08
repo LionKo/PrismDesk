@@ -245,6 +245,7 @@ let demoPendingPairs: PendingPairRequest[] = [
 ];
 let demoHostRunning = true;
 let demoPrivacyBlackout = false;
+let demoAutoPairSameTailnet = true;
 let demoAppConfig: AppConfig = {
   version: 1,
   role: "host",
@@ -254,6 +255,7 @@ let demoAppConfig: AppConfig = {
   host_ensure_only_display: true,
   host_headless_mode: true,
   host_privacy_blackout: false,
+  auto_pair_same_tailnet: true,
   host_listen_port: 47989,
   client_cert_path: "%LOCALAPPDATA%\\PrismDesk\\certs\\client.pem",
   client_key_path: "%LOCALAPPDATA%\\PrismDesk\\certs\\client.key",
@@ -499,6 +501,28 @@ export async function connectNativeSession(
 ): Promise<ActiveSession> {
   if (!isTauriRuntime()) {
     await demoDelay(200);
+    const alreadyPaired = demoPairedHosts.some(
+      (h) => h.host_ip === options.host_ip
+    );
+    if (!alreadyPaired && isTailscaleIpAddress(options.host_ip)) {
+      const autoPaired: PairedHost = {
+        host_ip: options.host_ip,
+        host_name: options.host_name,
+        cert_fingerprint:
+          "SHA256:A1:4E:9C:08:7B:21:5D:3F:88:1C:6A:90:E4:2B:77:51",
+        paired_at: new Date().toISOString(),
+        role: "host",
+        app_names: ["Desktop"],
+      };
+      demoPairedHosts = [...demoPairedHosts, autoPaired];
+      demoAppConfig.paired_hosts = [...demoPairedHosts];
+      pushDemoLog(
+        "info",
+        "client",
+        "prismdesk::autopair",
+        `Tailscale 同账号免 PIN 自动配对成功 -> ${options.host_name} (${options.host_ip})`
+      );
+    }
     const session: ActiveSession = {
       session_id: `sess-${Date.now()}`,
       host_ip: options.host_ip,
@@ -651,6 +675,7 @@ export async function getUnifiedHostStatus(): Promise<UnifiedHostStatus> {
         demoHostRunning &&
         demoAppConfig.host_ensure_only_display &&
         demoAppConfig.host_headless_mode,
+      auto_pair_same_tailnet: demoAutoPairSameTailnet,
       active_client_count: demoActiveSessions.length,
       paired_clients: [...demoPairedHosts],
       pending_pair_requests: [...demoPendingPairs],
@@ -767,6 +792,42 @@ export async function setHostPrivacyMode(
     return getUnifiedHostStatus();
   }
   return invoke<UnifiedHostStatus>("set_host_privacy_mode", { enabled });
+}
+
+export async function setHostAutoPairSameTailnet(
+  enabled: boolean
+): Promise<UnifiedHostStatus> {
+  if (!isTauriRuntime()) {
+    await demoDelay(140);
+    demoAutoPairSameTailnet = enabled;
+    demoAppConfig.auto_pair_same_tailnet = enabled;
+    pushDemoLog(
+      "info",
+      "host",
+      "prismdesk-service::autopair",
+      enabled
+        ? "已开启 Tailscale 同账号免 PIN 自动配对（仅限同一账号、非 Tag、非外部共享节点）"
+        : "已关闭 Tailscale 同账号免 PIN 自动配对（新控制端需在应用内手动核对 PIN）"
+    );
+    return getUnifiedHostStatus();
+  }
+  return invoke<UnifiedHostStatus>("set_host_auto_pair_same_tailnet", {
+    enabled,
+  });
+}
+
+export function isTailscaleIpAddress(ip: string): boolean {
+  const trimmed = ip.trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith("fd7a:115c:a1e0:")) {
+    return true;
+  }
+  const parts = trimmed.split(".");
+  if (parts.length !== 4) return false;
+  const octets = parts.map((p) => (/^\d+$/.test(p) ? Number(p) : -1));
+  if (octets.some((n) => n < 0 || n > 255)) return false;
+  return octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127;
 }
 
 // ============================================================================

@@ -1,19 +1,33 @@
-use crate::cert::{sha256_fingerprint_hex, HostIdentity, PairingManager};
+use crate::cert::{der_to_pem_certificate, sha256_fingerprint_hex, HostIdentity, PairingManager};
 use crate::encoder::{HostEncoderCapabilities, HostVideoCodec};
 use crate::log_ring::HostLogRing;
 use crate::stream::{StreamSessionConfig, StreamingSessionManager};
+use crate::tailscale_whois::{verify_same_tailscale_owner_live, VerifiedTailscalePeer};
 use crate::vda::VirtualDisplayManager;
 use rustls::client::danger::HandshakeSignatureValid;
+use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
-use rustls::{DigitallySignedStruct, DistinguishedName, Error as RustlsError, ServerConfig, SignatureScheme};
+use rustls::{
+    DigitallySignedStruct, DistinguishedName, Error as RustlsError, ServerConfig, SignatureScheme,
+};
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
+
+/// Injectable verifier checking whether an incoming socket IP belongs to a Tailscale peer
+/// owned by the exact same Tailscale account as this host.
+pub type TailscaleOwnerVerifier =
+    Arc<dyn Fn(IpAddr) -> Result<VerifiedTailscalePeer, String> + Send + Sync>;
+
+pub fn default_tailscale_verifier() -> TailscaleOwnerVerifier {
+    Arc::new(verify_same_tailscale_owner_live)
+}
 
 /// Shared state for the headless GameStream HTTP (`47989`) + HTTPS (`47984`) servers.
 /// ZERO WebUI (`47990`), ZERO admin password, ZERO `sunshine.conf`.
@@ -33,14 +47,24 @@ pub struct NvHttpState {
     pub sessions: StreamingSessionManager,
     pub logs: HostLogRing,
     pub pair_wait_timeout_secs: u64,
+    pub auto_pair_same_tailnet: Arc<AtomicBool>,
+    pub tailscale_verifier: TailscaleOwnerVerifier,
+}
+
+impl NvHttpState {
+    pub fn engine_auto_pair_enabled(&self) -> bool {
+        self.auto_pair_same_tailnet.load(Ordering::Relaxed)
+    }
 }
 
 /// Custom rustls ClientCertVerifier for Moonlight/GameStream mTLS:
-/// Moonlight clients present self-signed client certificates; we allow the TLS handshake to
-/// carry the client certificate and verify its exact SHA-256 fingerprint against `PairingManager`
-/// at the GameStream HTTP layer.
+/// Moonlight clients present self-signed client certificates; we verify TLS handshake
+/// proof-of-possession against the presented certificate's public key and verify its
+/// exact SHA-256 fingerprint against `PairingManager` at the GameStream HTTP layer.
 #[derive(Debug)]
-struct GameStreamClientCertVerifier;
+struct GameStreamClientCertVerifier {
+    algs: WebPkiSupportedAlgorithms,
+}
 
 impl ClientCertVerifier for GameStreamClientCertVerifier {
     fn root_hint_subjects(&self) -> &[DistinguishedName] {
@@ -62,34 +86,24 @@ impl ClientCertVerifier for GameStreamClientCertVerifier {
 
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, RustlsError> {
-        Ok(HandshakeSignatureValid::assertion())
+        verify_tls12_signature(message, cert, dss, &self.algs)
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, RustlsError> {
-        Ok(HandshakeSignatureValid::assertion())
+        verify_tls13_signature(message, cert, dss, &self.algs)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![
-            SignatureScheme::RSA_PKCS1_SHA256,
-            SignatureScheme::RSA_PKCS1_SHA384,
-            SignatureScheme::RSA_PKCS1_SHA512,
-            SignatureScheme::RSA_PSS_SHA256,
-            SignatureScheme::RSA_PSS_SHA384,
-            SignatureScheme::RSA_PSS_SHA512,
-            SignatureScheme::ECDSA_NISTP256_SHA256,
-            SignatureScheme::ECDSA_NISTP384_SHA384,
-            SignatureScheme::ED25519,
-        ]
+        self.algs.supported_schemes()
     }
 }
 
@@ -106,10 +120,13 @@ pub fn build_tls_acceptor(identity: &HostIdentity) -> Result<TlsAcceptor, String
 
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = Arc::new(GameStreamClientCertVerifier {
+        algs: provider.signature_verification_algorithms,
+    });
     let config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("TLS protocol config error: {e}"))?
-        .with_client_cert_verifier(Arc::new(GameStreamClientCertVerifier))
+        .with_client_cert_verifier(verifier)
         .with_single_cert(certs, key)
         .map_err(|e| format!("TLS cert/key config error: {e}"))?;
 
@@ -134,7 +151,7 @@ pub async fn serve_http(
                     .unwrap_or_else(|_| peer.ip());
                 let st = state.clone();
                 tokio::spawn(async move {
-                    handle_http_connection(stream, peer, local_ip, false, None, st).await;
+                    handle_http_connection(stream, peer, local_ip, false, None, None, st).await;
                 });
             }
         }
@@ -163,13 +180,29 @@ pub async fn serve_https(
                 tokio::spawn(async move {
                     match acc.accept(tcp).await {
                         Ok(tls) => {
-                            let client_fp = tls
+                            let (client_fp, client_cert_der) = match tls
                                 .get_ref()
                                 .1
                                 .peer_certificates()
                                 .and_then(|certs| certs.first())
-                                .map(|c| sha256_fingerprint_hex(c.as_ref()));
-                            handle_http_connection(tls, peer, local_ip, true, client_fp, st).await;
+                            {
+                                Some(cert) => {
+                                    let der = cert.as_ref().to_vec();
+                                    let fp = sha256_fingerprint_hex(&der);
+                                    (Some(fp), Some(der))
+                                }
+                                None => (None, None),
+                            };
+                            handle_http_connection(
+                                tls,
+                                peer,
+                                local_ip,
+                                true,
+                                client_fp,
+                                client_cert_der,
+                                st,
+                            )
+                            .await;
                         }
                         Err(e) => {
                             st.logs.debug("nvhttp", format!("HTTPS handshake failed from {peer}: {e}"));
@@ -187,6 +220,7 @@ async fn handle_http_connection<S>(
     local_ip: std::net::IpAddr,
     is_https: bool,
     client_cert_fp: Option<String>,
+    client_cert_der: Option<Vec<u8>>,
     state: NvHttpState,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -209,6 +243,8 @@ async fn handle_http_connection<S>(
     let (path, query_str) = raw_target.split_once('?').unwrap_or((raw_target, ""));
     let query = parse_query(query_str);
 
+    // Note: ALL HTTP proxy headers (X-Forwarded-For, etc.) are intentionally ignored;
+    // authorization uses strictly the OS socket `peer.ip()`.
     let (status_code, xml_body) = dispatch_gamestream_request(
         path,
         &query,
@@ -216,6 +252,7 @@ async fn handle_http_connection<S>(
         local_ip,
         is_https,
         client_cert_fp.as_deref(),
+        client_cert_der.as_deref(),
         &state,
     )
     .await;
@@ -244,6 +281,7 @@ pub async fn dispatch_gamestream_request(
     local_ip: std::net::IpAddr,
     is_https: bool,
     client_cert_fp: Option<&str>,
+    client_cert_der: Option<&[u8]>,
     state: &NvHttpState,
 ) -> (u16, String) {
     let client_paired = is_https
@@ -252,6 +290,10 @@ pub async fn dispatch_gamestream_request(
     match path {
         "/serverinfo" => (200, build_serverinfo_xml(state, client_paired)),
         "/pair" => handle_pair_endpoint(query, peer, is_https, client_cert_fp, state).await,
+        "/prismdesk/autopair" => {
+            handle_autopair_endpoint(query, peer, is_https, client_cert_fp, client_cert_der, state)
+                .await
+        }
         "/unpair" => {
             if let Some(uid) = query.get("uniqueid") {
                 let _ = state.pairing.revoke_client(uid);
@@ -643,6 +685,144 @@ fn handle_launch_or_resume(
     (200, xml)
 }
 
+fn autopair_reject_xml(reason: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<root status_code=\"403\" status_message=\"{}\"><paired>0</paired></root>",
+        xml_escape(reason)
+    )
+}
+
+async fn handle_autopair_endpoint(
+    query: &HashMap<String, String>,
+    peer: SocketAddr,
+    is_https: bool,
+    client_cert_fp: Option<&str>,
+    client_cert_der: Option<&[u8]>,
+    state: &NvHttpState,
+) -> (u16, String) {
+    let peer_ip = peer.ip();
+
+    if !is_https {
+        let reason = "HTTPS mTLS required for Tailscale auto-pairing";
+        state
+            .logs
+            .warn("pairing", format!("Auto-pair rejected for {peer_ip}: {reason}"));
+        return (403, autopair_reject_xml(reason));
+    }
+
+    if !state.engine_auto_pair_enabled() {
+        let reason = "Same-account Tailscale auto-pairing is disabled on host";
+        state
+            .logs
+            .warn("pairing", format!("Auto-pair rejected for {peer_ip}: {reason}"));
+        return (403, autopair_reject_xml(reason));
+    }
+
+    let (Some(client_fp), Some(cert_der)) = (client_cert_fp, client_cert_der) else {
+        let reason = "Client mTLS certificate is required for auto-pairing";
+        state
+            .logs
+            .warn("pairing", format!("Auto-pair rejected for {peer_ip}: {reason}"));
+        return (403, autopair_reject_xml(reason));
+    };
+
+    let verifier = state.tailscale_verifier.clone();
+    let verified = match tokio::task::spawn_blocking(move || (verifier)(peer_ip)).await {
+        Ok(Ok(peer_info)) => peer_info,
+        Ok(Err(reason)) => {
+            state
+                .logs
+                .warn("pairing", format!("Auto-pair rejected for {peer_ip}: {reason}"));
+            return (403, autopair_reject_xml(&reason));
+        }
+        Err(e) => {
+            let reason = format!("Tailscale owner verification failed: {e}");
+            state
+                .logs
+                .warn("pairing", format!("Auto-pair rejected for {peer_ip}: {reason}"));
+            return (403, autopair_reject_xml(&reason));
+        }
+    };
+
+    let client_cert_pem = match der_to_pem_certificate(cert_der) {
+        Ok(pem) => pem,
+        Err(e) => {
+            let reason = format!("Failed to encode client mTLS certificate: {e}");
+            state
+                .logs
+                .warn("pairing", format!("Auto-pair rejected for {peer_ip}: {reason}"));
+            return (403, autopair_reject_xml(&reason));
+        }
+    };
+
+    let client_id = query
+        .get("uniqueid")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            if !verified.hostname.is_empty() {
+                verified.hostname.clone()
+            } else {
+                format!("ts-{peer_ip}")
+            }
+        });
+
+    let client_name = query
+        .get("clientname")
+        .or_else(|| query.get("devicename"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            if !verified.hostname.is_empty() {
+                verified.hostname.clone()
+            } else {
+                format!("Tailscale-{peer_ip}")
+            }
+        });
+
+    let record = match state.pairing.auto_pair_client_cert(
+        &client_id,
+        &client_name,
+        &client_cert_pem,
+        client_fp,
+        &peer_ip.to_string(),
+    ) {
+        Ok(rec) => rec,
+        Err(reason) => {
+            state
+                .logs
+                .warn("pairing", format!("Auto-pair commit failed for {peer_ip}: {reason}"));
+            return (403, autopair_reject_xml(&reason));
+        }
+    };
+
+    let fp_prefix = &record.cert_fingerprint_sha256[..16.min(record.cert_fingerprint_sha256.len())];
+    state.logs.info(
+        "pairing",
+        format!(
+            "Auto-paired same-tailnet client '{}' (id={}, ts_host={}, tailnet={}, user_id={}, ip={}, fp={})",
+            record.device_name,
+            record.client_id,
+            verified.hostname,
+            verified.tailnet_name,
+            verified.user_id,
+            peer_ip,
+            fp_prefix
+        ),
+    );
+
+    let plaincert_hex = hex::encode_upper(state.identity.cert_pem.as_bytes());
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<root status_code=\"200\"><paired>1</paired><plaincert>{}</plaincert><hostname>{}</hostname><fingerprint>{}</fingerprint></root>",
+        plaincert_hex,
+        xml_escape(&state.hostname),
+        xml_escape(&state.identity.fingerprint_sha256),
+    );
+    (200, xml)
+}
+
 fn pair_fail_xml() -> String {
     r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"><paired>0</paired></root>"#
         .to_string()
@@ -725,6 +905,8 @@ mod tests {
             sessions,
             logs,
             pair_wait_timeout_secs: 5,
+            auto_pair_same_tailnet: Arc::new(AtomicBool::new(true)),
+            tailscale_verifier: default_tailscale_verifier(),
         };
 
         let (tx, rx) = watch::channel(false);

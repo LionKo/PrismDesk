@@ -19,6 +19,10 @@ pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\PrismDeskHostIPC";
 /// PIPE_REJECT_REMOTE_CLIENTS).
 pub const PIPE_ACL_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGW;;;IU)";
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostStatusSnapshot {
     pub service_running: bool,
@@ -33,6 +37,8 @@ pub struct HostStatusSnapshot {
     pub host_cert_fingerprint: String,
     pub active_client_count: u32,
     pub privacy_blackout_enabled: bool,
+    #[serde(default = "default_true")]
+    pub auto_pair_same_tailnet: bool,
     pub vda: VirtualDisplayState,
     pub encoder_caps: HostEncoderCapabilities,
     pub paired_clients: Vec<PairedClientRecord>,
@@ -61,6 +67,9 @@ pub enum IpcRequest {
         enabled: bool,
         ensure_only_display: Option<bool>,
         headless_mode: Option<bool>,
+    },
+    SetAutoPairSameTailnet {
+        enabled: bool,
     },
     GetRecentLogs {
         limit: usize,
@@ -359,6 +368,10 @@ pub async fn dispatch_ipc_request(
             engine.set_privacy_blackout(enabled, ensure_only_display, headless_mode);
             IpcEnvelopeResponse::ok(id, IpcResponseData::HostStatus(engine.status_snapshot()))
         }
+        IpcRequest::SetAutoPairSameTailnet { enabled } => {
+            engine.set_auto_pair_same_tailnet(enabled);
+            IpcEnvelopeResponse::ok(id, IpcResponseData::HostStatus(engine.status_snapshot()))
+        }
         IpcRequest::GetRecentLogs { limit } => {
             IpcEnvelopeResponse::ok(id, IpcResponseData::Logs(engine.logs.recent(limit)))
         }
@@ -548,11 +561,28 @@ mod tests {
                 assert!(st.service_running);
                 assert_eq!(st.pipe_name, pipe_name);
                 assert_eq!(st.run_mode, "user_test");
+                assert!(st.auto_pair_same_tailnet);
             }
             other => panic!("unexpected response: {other:?}"),
         }
 
-        // 2. SetPrivacyBlackout roundtrip
+        // 2. SetAutoPairSameTailnet roundtrip + persistence
+        let resp = send_ipc_request_async(
+            &pipe_name,
+            IpcRequest::SetAutoPairSameTailnet { enabled: false },
+        )
+        .await
+        .unwrap();
+        assert!(resp.ok);
+        match resp.data.unwrap() {
+            IpcResponseData::HostStatus(st) => {
+                assert!(!st.auto_pair_same_tailnet);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+        assert!(!engine.is_auto_pair_same_tailnet_enabled());
+
+        // 3. SetPrivacyBlackout roundtrip
         let resp = send_ipc_request_async(
             &pipe_name,
             IpcRequest::SetPrivacyBlackout {

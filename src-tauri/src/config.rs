@@ -166,8 +166,9 @@ pub fn update_app_config(config: AppConfig) -> Result<AppConfig, String> {
         LogComponent::App,
         "prismdesk::config",
         format!(
-            "已保存统一配置 prismdesk.json（允许远控本机={}，托盘常驻={}，开机自启隐藏={}，宿主端口={}）",
+            "已保存统一配置 prismdesk.json（允许远控本机={}，同账号免PIN={}，托盘常驻={}，开机自启隐藏={}，宿主端口={}）",
             updated.allow_remote_control,
+            updated.auto_pair_same_tailnet,
             updated.minimize_to_tray_on_close,
             updated.autostart_minimized,
             updated.host_listen_port
@@ -191,8 +192,10 @@ mod tests {
 
         let mut cfg = AppConfig::default();
         assert!(cfg.allow_remote_control);
+        assert!(cfg.auto_pair_same_tailnet);
         cfg.role = AppRole::Host;
         cfg.allow_remote_control = false;
+        cfg.auto_pair_same_tailnet = false;
         cfg.minimize_to_tray_on_close = true;
         cfg.autostart_minimized = true;
         cfg.paired_hosts.push(PairedHost {
@@ -223,6 +226,7 @@ mod tests {
         let loaded = load_config_from_path(&path).expect("load config");
         assert_eq!(loaded.role, AppRole::Host);
         assert!(!loaded.allow_remote_control);
+        assert!(!loaded.auto_pair_same_tailnet);
         assert!(loaded.autostart_minimized);
         assert_eq!(loaded.paired_hosts.len(), 1);
         assert_eq!(loaded.paired_hosts[0].host_name, "Workstation-B");
@@ -264,6 +268,7 @@ mod tests {
 
         let loaded = load_config_from_path(&path).expect("load legacy config");
         assert!(loaded.allow_remote_control);
+        assert!(loaded.auto_pair_same_tailnet);
         assert_eq!(loaded.role, AppRole::Client);
 
         let _ = fs::remove_dir_all(&tmp);

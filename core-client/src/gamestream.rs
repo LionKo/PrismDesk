@@ -39,6 +39,8 @@ pub enum GameStreamError {
     Http { status: u16, message: String },
     #[error("GameStream XML error: {0}")]
     Xml(String),
+    #[error("protocol error: {0}")]
+    Protocol(String),
     #[error("pairing failed at {stage}: {reason}")]
     Pairing { stage: &'static str, reason: String },
     #[error("certificate/crypto error: {0}")]
@@ -88,6 +90,13 @@ pub struct PairingResult {
     pub server_cert_pem: String,
     pub server_cert_fingerprint_sha256: String,
     pub https_port: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoPairResult {
+    pub host_name: String,
+    pub server_cert_pem: String,
+    pub server_cert_fingerprint: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -427,6 +436,53 @@ impl GameStreamClient {
         let _ = self.http_get(&path, Duration::from_secs(3));
     }
 
+    /// Attempts Tailscale same-account zero-PIN auto-pairing against a PrismDesk host over mTLS HTTPS.
+    ///
+    /// Presents this client's RSA-2048 X.509 certificate during the TLS handshake; the remote
+    /// `PrismDeskService` verifies Tailscale peer ownership before enrolling the certificate and
+    /// returning its own server certificate PEM for pinning.
+    pub fn try_prismdesk_autopair(
+        &mut self,
+        client_name: &str,
+    ) -> Result<AutoPairResult, GameStreamError> {
+        let trimmed_name = client_name.trim();
+        let effective_name = if trimmed_name.is_empty() {
+            "PrismDesk-Client"
+        } else {
+            trimmed_name
+        };
+        let path = format!(
+            "/prismdesk/autopair?uniqueid={}&clientname={}",
+            self.identity.unique_id,
+            url_encode(effective_name)
+        );
+
+        let xml = match self.https_get(&path, self.io_timeout) {
+            Ok(body) => body,
+            Err(GameStreamError::Http { status, message }) => {
+                let status_msg = extract_xml_attr(&message, "status_message")
+                    .map(|s| decode_xml_entities(s.trim()))
+                    .filter(|s| !s.is_empty());
+                let detail = status_msg.unwrap_or_else(|| {
+                    let trimmed = message.trim();
+                    if trimmed.is_empty() {
+                        format!("host rejected auto-pair with HTTP {status}")
+                    } else {
+                        trimmed.to_string()
+                    }
+                });
+                return Err(GameStreamError::Protocol(format!(
+                    "HTTP {status}: {detail}"
+                )));
+            }
+            Err(err) => return Err(err),
+        };
+
+        let (result, server_cert_der) = parse_autopair_xml_with_der(&xml)?;
+        self.pinned_server_cert_der = Some(server_cert_der);
+        Ok(result)
+    }
+
     /// Fetches `/applist` over mTLS HTTPS.
     pub fn get_app_list(&self) -> Result<Vec<RemoteApp>, GameStreamError> {
         let uuid = random_uuid_v4();
@@ -658,7 +714,7 @@ fn read_http_response_body<R: Read>(reader: &mut R) -> Result<String, GameStream
     if !(200..300).contains(&status) {
         return Err(GameStreamError::Http {
             status,
-            message: body.chars().take(240).collect(),
+            message: body.chars().take(512).collect(),
         });
     }
 
@@ -797,6 +853,86 @@ pub fn parse_app_list_xml(xml: &str) -> Result<Vec<RemoteApp>, GameStreamError> 
         cursor = &rest[end + 6..];
     }
     Ok(apps)
+}
+
+/// Parses PrismDesk `/prismdesk/autopair` XML response and validates the returned server PEM.
+pub fn parse_autopair_xml(xml: &str) -> Result<AutoPairResult, GameStreamError> {
+    parse_autopair_xml_with_der(xml).map(|(res, _)| res)
+}
+
+fn parse_autopair_xml_with_der(xml: &str) -> Result<(AutoPairResult, Vec<u8>), GameStreamError> {
+    let status_message = extract_xml_attr(xml, "status_message")
+        .map(|s| decode_xml_entities(s.trim()))
+        .filter(|s| !s.is_empty());
+
+    if let Some(code_str) = extract_xml_attr(xml, "status_code") {
+        if let Ok(code) = code_str.trim().parse::<i32>() {
+            if code != 200 {
+                let msg = status_message
+                    .unwrap_or_else(|| "host rejected PrismDesk auto-pair request".to_string());
+                return Err(GameStreamError::Protocol(format!(
+                    "status_code={code}: {msg}"
+                )));
+            }
+        }
+    }
+
+    let paired = extract_xml_tag(xml, "paired").unwrap_or_default();
+    if paired.trim() != "1" {
+        let msg = status_message.unwrap_or_else(|| {
+            format!("host rejected PrismDesk auto-pair (<paired>{}</paired>)", paired.trim())
+        });
+        return Err(GameStreamError::Protocol(msg));
+    }
+
+    let plaincert_hex = extract_xml_tag(xml, "plaincert").ok_or_else(|| {
+        GameStreamError::Protocol("missing <plaincert> in autopair response".to_string())
+    })?;
+    let pem_bytes = hex::decode(plaincert_hex.trim()).map_err(|e| {
+        GameStreamError::Protocol(format!("invalid <plaincert> hex in autopair response: {e}"))
+    })?;
+    let server_cert_pem = String::from_utf8(pem_bytes).map_err(|e| {
+        GameStreamError::Protocol(format!(
+            "invalid UTF-8 in autopair server certificate PEM: {e}"
+        ))
+    })?;
+
+    let (_parsed_cert, server_cert_der) = parse_pem_certificate(&server_cert_pem)?;
+
+    let host_name = extract_xml_tag(xml, "hostname")
+        .map(|s| decode_xml_entities(s.trim()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "PrismDesk Host".to_string());
+
+    let server_cert_fingerprint = extract_xml_tag(xml, "fingerprint")
+        .map(|s| decode_xml_entities(s.trim()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| sha256_hex(&server_cert_der));
+
+    Ok((
+        AutoPairResult {
+            host_name,
+            server_cert_pem,
+            server_cert_fingerprint,
+        },
+        server_cert_der,
+    ))
+}
+
+/// Percent-encodes a query parameter value according to RFC 3986 unreserved characters.
+pub fn url_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
 }
 
 /// Extracts the inner text of the first `<tag>...</tag>` occurrence.

@@ -250,6 +250,8 @@ pub struct UnifiedHostStatus {
     pub headless_mode: bool,
     pub privacy_blackout_enabled: bool,
     pub privacy_mode_ready: bool,
+    #[serde(default = "default_true")]
+    pub auto_pair_same_tailnet: bool,
     pub active_client_count: u32,
     pub paired_clients: Vec<PairedHost>,
     pub pending_pair_requests: Vec<PendingPairRequest>,
@@ -331,6 +333,8 @@ pub struct AppConfig {
     pub host_ensure_only_display: bool,
     pub host_headless_mode: bool,
     pub host_privacy_blackout: bool,
+    #[serde(default = "default_true")]
+    pub auto_pair_same_tailnet: bool,
     pub host_listen_port: u16,
     pub client_cert_path: Option<String>,
     pub client_key_path: Option<String>,
@@ -350,6 +354,7 @@ impl Default for AppConfig {
             host_ensure_only_display: true,
             host_headless_mode: true,
             host_privacy_blackout: false,
+            auto_pair_same_tailnet: true,
             host_listen_port: 47989,
             client_cert_path: None,
             client_key_path: None,

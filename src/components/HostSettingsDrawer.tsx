@@ -15,8 +15,10 @@ interface HostSettingsDrawerProps {
   appConfig: AppConfig | null;
   togglingService: boolean;
   togglingPrivacy: boolean;
+  togglingAutoPair: boolean;
   onToggleService: () => void;
   onTogglePrivacy: (enabled: boolean) => void;
+  onToggleAutoPair: (enabled: boolean) => void;
   onUpdateVirtualDisplayConfig: (
     key: "host_ensure_only_display" | "host_headless_mode",
     value: boolean
@@ -34,8 +36,10 @@ export const HostSettingsDrawer: React.FC<HostSettingsDrawerProps> = ({
   appConfig,
   togglingService,
   togglingPrivacy,
+  togglingAutoPair,
   onToggleService,
   onTogglePrivacy,
+  onToggleAutoPair,
   onUpdateVirtualDisplayConfig,
   onReviewPendingPair,
   onRevokePairedClient,
@@ -107,8 +111,10 @@ export const HostSettingsDrawer: React.FC<HostSettingsDrawerProps> = ({
             appConfig={appConfig}
             togglingService={togglingService}
             togglingPrivacy={togglingPrivacy}
+            togglingAutoPair={togglingAutoPair}
             onToggleService={onToggleService}
             onTogglePrivacy={onTogglePrivacy}
+            onToggleAutoPair={onToggleAutoPair}
             onUpdateVirtualDisplayConfig={onUpdateVirtualDisplayConfig}
             onReviewPendingPair={onReviewPendingPair}
             onRevokePairedClient={onRevokePairedClient}

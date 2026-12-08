@@ -15,6 +15,7 @@ import {
   ShieldCheck,
   Trash2,
   XCircle,
+  Zap,
 } from "lucide-react";
 import type {
   AppConfig,
@@ -30,8 +31,10 @@ interface HostPanelProps {
   appConfig: AppConfig | null;
   togglingService: boolean;
   togglingPrivacy: boolean;
+  togglingAutoPair: boolean;
   onToggleService: () => void;
   onTogglePrivacy: (enabled: boolean) => void;
+  onToggleAutoPair: (enabled: boolean) => void;
   onUpdateVirtualDisplayConfig: (
     key: "host_ensure_only_display" | "host_headless_mode",
     value: boolean
@@ -53,8 +56,10 @@ export const HostPanel: React.FC<HostPanelProps> = ({
   appConfig,
   togglingService,
   togglingPrivacy,
+  togglingAutoPair,
   onToggleService,
   onTogglePrivacy,
+  onToggleAutoPair,
   onUpdateVirtualDisplayConfig,
   onReviewPendingPair,
   onRevokePairedClient,
@@ -74,6 +79,10 @@ export const HostPanel: React.FC<HostPanelProps> = ({
   const privacyReady = Boolean(
     hostStatus?.privacy_mode_ready && vdaOk && ensureOnly && headless
   );
+  const autoPairSameTailnet =
+    hostStatus?.auto_pair_same_tailnet ??
+    appConfig?.auto_pair_same_tailnet ??
+    true;
   const unattended = tailscaleStatus?.unattended_enabled ?? null;
   const pendingPairs = hostStatus?.pending_pair_requests ?? [];
   const pairedClients = hostStatus?.paired_clients ?? [];
@@ -301,6 +310,47 @@ export const HostPanel: React.FC<HostPanelProps> = ({
               icon={<EyeOff className="h-3.5 w-3.5 text-cyan-400" />}
               onChange={onTogglePrivacy}
             />
+          </div>
+        </div>
+
+        {/* Card 2.5: Tailscale Same-Account Zero-PIN Auto-Pairing */}
+        <div className="obsidian-card rounded-2xl p-5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-cyan-400/25 bg-cyan-400/10 text-cyan-300">
+                <Zap className="h-4 w-4" />
+              </div>
+              <div>
+                <h3 className="text-sm font-semibold text-slate-100">
+                  Tailscale 同账号免 PIN 自动配对
+                </h3>
+                <p className="text-[11px] text-slate-400">
+                  仅信任同一 Tailscale 账号下的自有设备 · 零手动输入 PIN
+                </p>
+              </div>
+            </div>
+            <StatusBadge
+              ok={autoPairSameTailnet}
+              okText="免 PIN 已开启"
+              badText="仅限手动 PIN"
+            />
+          </div>
+
+          <div className="mt-4 divide-y divide-white/[0.06] rounded-xl border border-white/[0.07] bg-[#0B0E14]/70">
+            <CompactSwitchRow
+              label="同账号免 PIN（Auto-Pair Same Tailnet）"
+              subtitle="开启后，同一 Tailscale 账号且非 Tag / 非外部共享节点发起连接时自动完成 mTLS RSA-2048 证书交换并直连；关闭后一律走应用内 4 位 PIN 审批。"
+              checked={autoPairSameTailnet}
+              disabled={togglingAutoPair}
+              icon={<Zap className="h-3.5 w-3.5 text-emerald-300" />}
+              onChange={onToggleAutoPair}
+            />
+          </div>
+
+          <div className="mt-3 rounded-xl border border-white/[0.06] bg-[#0B0E14]/65 px-3 py-2 text-[11px] leading-relaxed text-slate-400">
+            安全边界：宿主端在 HTTPS mTLS 握手阶段向本机{" "}
+            <span className="tabular-metric text-slate-200">tailscaled</span>{" "}
+            实时核验对端 IP 归属，仅当对端与本机属于同一 Tailscale UserID、无 ACL Tag 且非 Sharee 节点时才自动签发配对授权。
           </div>
         </div>
 

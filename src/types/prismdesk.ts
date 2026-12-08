@@ -192,6 +192,7 @@ export interface UnifiedHostStatus {
   headless_mode: boolean;
   privacy_blackout_enabled: boolean;
   privacy_mode_ready: boolean;
+  auto_pair_same_tailnet: boolean;
   active_client_count: number;
   paired_clients: PairedHost[];
   pending_pair_requests: PendingPairRequest[];
@@ -243,6 +244,7 @@ export interface AppConfig {
   host_ensure_only_display: boolean;
   host_headless_mode: boolean;
   host_privacy_blackout: boolean;
+  auto_pair_same_tailnet: boolean;
   host_listen_port: number;
   client_cert_path: string | null;
   client_key_path: string | null;

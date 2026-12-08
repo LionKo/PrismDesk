@@ -147,6 +147,15 @@ pub fn pem_to_der(pem_text: &str) -> Result<Vec<u8>, CertError> {
     }
 }
 
+/// Encodes raw X.509 DER bytes into a standard RFC 7468 PEM `CERTIFICATE` block.
+pub fn der_to_pem_certificate(der: &[u8]) -> Result<String, CertError> {
+    if der.is_empty() {
+        return Err(CertError::X509("empty DER certificate bytes".to_string()));
+    }
+    pkcs8::der::pem::encode_string("CERTIFICATE", LineEnding::LF, der)
+        .map_err(|e| CertError::X509(format!("PEM encode failed: {e}")))
+}
+
 /// Computes lowercase hex SHA-256 fingerprint of raw DER certificate bytes.
 pub fn sha256_fingerprint_hex(der: &[u8]) -> String {
     let digest = Sha256::digest(der);
@@ -653,6 +662,66 @@ impl PairingManager {
         Ok(record)
     }
 
+    /// Atomically upserts and persists a verified same-tailnet client certificate in
+    /// `paired_clients.json` without touching any pending PIN pairing sessions.
+    pub fn auto_pair_client_cert(
+        &self,
+        client_id: &str,
+        client_name: &str,
+        client_cert_pem: &str,
+        client_cert_fp: &str,
+        client_ip: &str,
+    ) -> Result<PairedClientRecord, String> {
+        let der = pem_to_der(client_cert_pem)
+            .map_err(|e| format!("Invalid client certificate PEM: {e}"))?;
+        let computed_fp = sha256_fingerprint_hex(&der);
+        let supplied_fp = client_cert_fp.trim();
+        if supplied_fp.is_empty() || !computed_fp.eq_ignore_ascii_case(supplied_fp) {
+            return Err("Client certificate fingerprint mismatch".to_string());
+        }
+
+        let normalized_id = client_id.trim();
+        let normalized_name = client_name.trim();
+        let normalized_ip = client_ip.trim();
+
+        let final_client_id = if normalized_id.is_empty() {
+            format!("ts-{}", &computed_fp[..16.min(computed_fp.len())])
+        } else {
+            normalized_id.to_string()
+        };
+        let final_device_name = if normalized_name.is_empty() {
+            final_client_id.clone()
+        } else {
+            normalized_name.to_string()
+        };
+
+        let record = PairedClientRecord {
+            client_id: final_client_id,
+            device_name: final_device_name,
+            cert_fingerprint_sha256: computed_fp,
+            cert_pem: client_cert_pem.to_string(),
+            paired_at: Utc::now().to_rfc3339(),
+            last_seen_ip: if normalized_ip.is_empty() {
+                None
+            } else {
+                Some(normalized_ip.to_string())
+            },
+        };
+
+        let mut guard = self.paired.lock().expect("paired mutex poisoned");
+        guard.retain(|c| {
+            c.client_id != record.client_id
+                && !c
+                    .cert_fingerprint_sha256
+                    .eq_ignore_ascii_case(&record.cert_fingerprint_sha256)
+        });
+        guard.push(record.clone());
+        self.persist_locked(&guard)
+            .map_err(|e| format!("Failed to persist paired_clients.json: {e}"))?;
+
+        Ok(record)
+    }
+
     fn persist_locked(&self, clients: &[PairedClientRecord]) -> Result<(), CertError> {
         let payload = PairedClientsStoreFile {
             schema_version: 1,
@@ -662,6 +731,48 @@ impl PairingManager {
             .map_err(|e| CertError::Io(std::io::Error::other(e.to_string())))?;
         atomic_write(&self.store_path, &bytes)
     }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Persistent host policy settings stored in `data_dir/host_settings.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostSettings {
+    #[serde(default = "default_true")]
+    pub auto_pair_same_tailnet: bool,
+}
+
+impl Default for HostSettings {
+    fn default() -> Self {
+        Self {
+            auto_pair_same_tailnet: true,
+        }
+    }
+}
+
+pub fn host_settings_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("host_settings.json")
+}
+
+pub fn load_host_settings(data_dir: &Path) -> HostSettings {
+    let path = host_settings_path(data_dir);
+    if !path.exists() {
+        return HostSettings::default();
+    }
+    fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<HostSettings>(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_host_settings(data_dir: &Path, settings: &HostSettings) -> Result<(), String> {
+    let path = host_settings_path(data_dir);
+    let bytes = serde_json::to_vec_pretty(settings)
+        .map_err(|e| format!("Failed to serialize host_settings.json: {e}"))?;
+    atomic_write(&path, &bytes)
+        .map_err(|e| format!("Failed to persist {}: {e}", path.display()))
 }
 
 fn atomic_write(path: &Path, content: &[u8]) -> Result<(), CertError> {
@@ -761,6 +872,90 @@ mod tests {
         // Revocation by last_seen_ip check (matches HostPanel -> revokePairedHost(host_ip))
         assert!(reloaded.revoke_client("100.64.10.20").unwrap());
         assert!(!reloaded.is_fingerprint_paired(&client_id.fingerprint_sha256));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn auto_pair_client_cert_persists_without_touching_pending_requests() {
+        let tmp = std::env::temp_dir().join(format!("prismdesk-host-autopair-cert-{}", Uuid::new_v4()));
+        let client_a = HostIdentity::load_or_generate(&tmp.join("client_a")).unwrap();
+        let client_b = HostIdentity::load_or_generate(&tmp.join("client_b")).unwrap();
+        let mgr = PairingManager::load_or_create(&tmp.join("store")).unwrap();
+
+        // Start a pending PIN request for client_b
+        let (_req, _rx) = mgr
+            .begin_pair_request(
+                "pending-client-b".into(),
+                "Pending-Laptop".into(),
+                "192.168.1.50".into(),
+                vec![0x12u8; 16],
+                client_b.cert_pem.clone(),
+            )
+            .unwrap();
+        assert_eq!(mgr.list_pending_requests().len(), 1);
+
+        // Auto-pair client_a directly using DER->PEM conversion
+        let encoded_pem = der_to_pem_certificate(&client_a.cert_der).unwrap();
+        let rec = mgr
+            .auto_pair_client_cert(
+                "ts-client-a",
+                "Alice-Laptop",
+                &encoded_pem,
+                &client_a.fingerprint_sha256,
+                "100.100.20.30",
+            )
+            .unwrap();
+        assert_eq!(rec.client_id, "ts-client-a");
+        assert_eq!(rec.device_name, "Alice-Laptop");
+        assert_eq!(rec.cert_fingerprint_sha256, client_a.fingerprint_sha256);
+        assert_eq!(rec.last_seen_ip.as_deref(), Some("100.100.20.30"));
+        assert!(mgr.is_fingerprint_paired(&client_a.fingerprint_sha256));
+
+        // Pending PIN request for client_b must remain untouched
+        assert_eq!(mgr.list_pending_requests().len(), 1);
+        assert!(!mgr.is_fingerprint_paired(&client_b.fingerprint_sha256));
+
+        // Upsert with same fingerprint updates device name without duplicating
+        let updated = mgr
+            .auto_pair_client_cert(
+                "ts-client-a",
+                "Alice-Laptop-Renamed",
+                &encoded_pem,
+                &client_a.fingerprint_sha256,
+                "100.100.20.31",
+            )
+            .unwrap();
+        assert_eq!(updated.device_name, "Alice-Laptop-Renamed");
+        assert_eq!(mgr.list_paired_clients().len(), 1);
+
+        // Reload from disk confirms atomic persistence
+        let reloaded = PairingManager::load_or_create(&tmp.join("store")).unwrap();
+        assert!(reloaded.is_fingerprint_paired(&client_a.fingerprint_sha256));
+        assert_eq!(reloaded.list_paired_clients()[0].device_name, "Alice-Laptop-Renamed");
+
+        // Mismatched fingerprint must be rejected
+        assert!(mgr
+            .auto_pair_client_cert(
+                "bad",
+                "Bad",
+                &encoded_pem,
+                &client_b.fingerprint_sha256,
+                "100.100.20.99",
+            )
+            .is_err());
+
+        // HostSettings roundtrip
+        let default_settings = load_host_settings(&tmp);
+        assert!(default_settings.auto_pair_same_tailnet);
+        save_host_settings(
+            &tmp,
+            &HostSettings {
+                auto_pair_same_tailnet: false,
+            },
+        )
+        .unwrap();
+        assert!(!load_host_settings(&tmp).auto_pair_same_tailnet);
 
         let _ = fs::remove_dir_all(&tmp);
     }

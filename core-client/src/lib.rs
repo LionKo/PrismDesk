@@ -17,6 +17,8 @@ pub mod input;
 pub mod session;
 pub mod window;
 
+pub use gamestream::AutoPairResult;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -25,7 +27,9 @@ mod tests {
         extract_cert_signature_from_der, generate_pairing_pin, parse_pem_certificate,
         verify_server_rsa_sha256_signature, ClientIdentity,
     };
-    use crate::gamestream::{parse_app_list_xml, parse_server_info_xml};
+    use crate::gamestream::{
+        parse_app_list_xml, parse_autopair_xml, parse_server_info_xml, url_encode, GameStreamError,
+    };
     use crate::hud::{HudButton, HudLayout};
     use crate::input::{InputState, LocalShortcutAction};
     use std::ffi::CStr;
@@ -597,6 +601,74 @@ mod tests {
         assert!(apps[0].hdr_supported);
         assert_eq!(apps[1].id, 2);
         assert_eq!(apps[1].title, "PrismDesk Virtual Display & HDR");
+    }
+
+    #[test]
+    fn parses_prismdesk_autopair_xml_success_and_403_rejection() {
+        let tmp = std::env::temp_dir().join(format!(
+            "prismdesk-autopair-xml-test-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let identity = ClientIdentity::load_or_generate_in(&tmp).expect("generate test cert");
+        let pem_hex_upper = hex::encode(identity.cert_pem.as_bytes()).to_ascii_uppercase();
+
+        // 1. Success XML with explicit <fingerprint>
+        let ok_xml = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<root status_code="200">
+  <paired>1</paired>
+  <plaincert>{pem_hex_upper}</plaincert>
+  <hostname>Workstation-B &amp; Lab</hostname>
+  <fingerprint>SHA256:AABBCCDD</fingerprint>
+</root>"#
+        );
+        let res = parse_autopair_xml(&ok_xml).expect("autopair success XML should parse");
+        assert_eq!(res.host_name, "Workstation-B & Lab");
+        assert_eq!(res.server_cert_pem, identity.cert_pem);
+        assert_eq!(res.server_cert_fingerprint, "SHA256:AABBCCDD");
+
+        // 2. Success XML without <fingerprint> falls back to SHA-256 of parsed PEM DER
+        let ok_no_fp_xml = format!(
+            r#"<root status_code="200"><paired>1</paired><plaincert>{pem_hex_upper}</plaincert><hostname>Office-PC</hostname></root>"#
+        );
+        let res_no_fp =
+            parse_autopair_xml(&ok_no_fp_xml).expect("autopair XML without fingerprint should parse");
+        assert_eq!(res_no_fp.host_name, "Office-PC");
+        assert_eq!(res_no_fp.server_cert_fingerprint, identity.fingerprint_sha256);
+
+        // 3. Rejection XML (HTTP 403 status_code="403" with status_message)
+        let reject_403_xml = r#"<root status_code="403" status_message="Peer is not owned by the same Tailscale account"><paired>0</paired></root>"#;
+        let err = parse_autopair_xml(reject_403_xml).expect_err("403 XML must fail");
+        match err {
+            GameStreamError::Protocol(msg) => {
+                assert!(msg.contains("403"), "expected 403 in message, got: {msg}");
+                assert!(
+                    msg.contains("Peer is not owned by the same Tailscale account"),
+                    "expected status_message in error, got: {msg}"
+                );
+            }
+            other => panic!("expected GameStreamError::Protocol, got: {other:?}"),
+        }
+
+        // 4. Rejection XML with status_code="200" but <paired>0</paired>
+        let reject_unpaired_xml =
+            r#"<root status_code="200" status_message="Auto-pair disabled on host"><paired>0</paired></root>"#;
+        let err2 = parse_autopair_xml(reject_unpaired_xml).expect_err("paired=0 must fail");
+        match err2 {
+            GameStreamError::Protocol(msg) => {
+                assert!(
+                    msg.contains("Auto-pair disabled on host"),
+                    "expected status_message, got: {msg}"
+                );
+            }
+            other => panic!("expected GameStreamError::Protocol, got: {other:?}"),
+        }
+
+        // 5. Query parameter URL encoding
+        assert_eq!(url_encode("Desktop-A_01.local"), "Desktop-A_01.local");
+        assert_eq!(url_encode("My PC & Lab"), "My%20PC%20%26%20Lab");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

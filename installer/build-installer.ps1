@@ -28,7 +28,7 @@
 
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
-    [string]$Version = '0.1.0',
+    [string]$Version = '0.1.1',
 
     [ValidateSet('Online', 'Offline')]
     [string]$WebView2Mode = 'Online',

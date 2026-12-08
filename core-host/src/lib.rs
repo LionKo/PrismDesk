@@ -10,13 +10,18 @@ pub mod nvhttp;
 pub mod rtsp;
 pub mod stream;
 pub mod stream_crypto;
+pub mod tailscale_whois;
 pub mod vda;
 
-use crate::cert::{HostIdentity, PairingManager};
+use crate::cert::{
+    load_host_settings, save_host_settings, HostIdentity, HostSettings, PairingManager,
+};
 use crate::encoder::{probe_host_encoder_capabilities, HostEncoderCapabilities};
 use crate::ipc::{HostStatusSnapshot, DEFAULT_PIPE_NAME};
 use crate::log_ring::HostLogRing;
-use crate::nvhttp::{build_tls_acceptor, serve_http, serve_https, NvHttpState};
+use crate::nvhttp::{
+    build_tls_acceptor, default_tailscale_verifier, serve_http, serve_https, NvHttpState,
+};
 use crate::rtsp::serve_rtsp_with_caps;
 use crate::stream::StreamingSessionManager;
 use crate::vda::VirtualDisplayManager;
@@ -84,6 +89,7 @@ pub struct HostEngine {
     pub sessions: StreamingSessionManager,
     pub logs: HostLogRing,
     privacy_blackout_enabled: AtomicBool,
+    auto_pair_same_tailnet: Arc<AtomicBool>,
     listeners: Mutex<Option<StreamingListenersHandle>>,
 }
 
@@ -96,6 +102,7 @@ impl HostEngine {
             .map_err(|e| format!("Failed to initialize host identity: {e}"))?;
         let pairing = PairingManager::load_or_create(&config.data_dir.join("host"))
             .map_err(|e| format!("Failed to initialize pairing store: {e}"))?;
+        let settings = load_host_settings(&config.data_dir);
         let encoder_caps = probe_host_encoder_capabilities();
         let vda = Arc::new(VirtualDisplayManager::new_windows());
         let sessions = StreamingSessionManager::new(logs.clone());
@@ -126,8 +133,31 @@ impl HostEngine {
             sessions,
             logs,
             privacy_blackout_enabled: AtomicBool::new(false),
+            auto_pair_same_tailnet: Arc::new(AtomicBool::new(settings.auto_pair_same_tailnet)),
             listeners: Mutex::new(None),
         })
+    }
+
+    pub fn is_auto_pair_same_tailnet_enabled(&self) -> bool {
+        self.auto_pair_same_tailnet.load(Ordering::Relaxed)
+    }
+
+    pub fn set_auto_pair_same_tailnet(&self, enabled: bool) {
+        self.auto_pair_same_tailnet.store(enabled, Ordering::SeqCst);
+        let settings = HostSettings {
+            auto_pair_same_tailnet: enabled,
+        };
+        if let Err(e) = save_host_settings(&self.config.data_dir, &settings) {
+            self.logs.warn(
+                "pairing",
+                format!("Failed to persist auto_pair_same_tailnet={enabled}: {e}"),
+            );
+        } else {
+            self.logs.info(
+                "pairing",
+                format!("Same-account Tailscale auto-pairing updated: enabled={enabled}"),
+            );
+        }
     }
 
     pub fn set_privacy_blackout(
@@ -192,6 +222,8 @@ impl HostEngine {
             sessions: self.sessions.clone(),
             logs: self.logs.clone(),
             pair_wait_timeout_secs: self.config.pair_wait_timeout_secs,
+            auto_pair_same_tailnet: self.auto_pair_same_tailnet.clone(),
+            tailscale_verifier: default_tailscale_verifier(),
         };
 
         tokio::spawn(serve_http(http_listener, nv_state.clone(), stop_rx.clone()));
@@ -279,6 +311,7 @@ impl HostEngine {
             host_cert_fingerprint: self.identity.fingerprint_sha256.clone(),
             active_client_count: self.sessions.active_client_count(),
             privacy_blackout_enabled: self.privacy_blackout_enabled.load(Ordering::Relaxed),
+            auto_pair_same_tailnet: self.is_auto_pair_same_tailnet_enabled(),
             vda: self.vda.state(),
             encoder_caps: self.encoder_caps.clone(),
             paired_clients: self.pairing.list_paired_clients(),

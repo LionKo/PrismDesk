@@ -32,6 +32,7 @@ import {
   pingTailscalePeer,
   revokePairedHost,
   runPreflightDiagnostics,
+  setHostAutoPairSameTailnet,
   setHostPrivacyMode,
   startHostService,
   stopHostService,
@@ -132,6 +133,7 @@ export function App() {
   const [diagLoading, setDiagLoading] = useState(false);
   const [togglingService, setTogglingService] = useState(false);
   const [togglingPrivacy, setTogglingPrivacy] = useState(false);
+  const [togglingAutoPair, setTogglingAutoPair] = useState(false);
   const [pingingIps, setPingingIps] = useState<Record<string, boolean>>({});
   const [connectingIps, setConnectingIps] = useState<Record<string, boolean>>(
     {}
@@ -383,6 +385,7 @@ export function App() {
   const handleConnectPeer = useCallback(
     async (peer: TailscalePeer) => {
       const ip = peer.tailscale_ip;
+      const wasPaired = peer.paired;
       const options = getOptionsForPeer(peer);
       setConnectingIps((prev) => ({ ...prev, [ip]: true }));
       try {
@@ -391,9 +394,21 @@ export function App() {
           ...prev.filter((s) => s.host_ip !== ip),
           session,
         ]);
-        notify(
-          `已建立 ${peer.hostname} 原生串流连接（${options.width}×${options.height}@${options.fps}fps）`
-        );
+        if (!wasPaired) {
+          const [refreshedPaired, refreshedTs] = await Promise.all([
+            listPairedHosts().catch(() => null),
+            getTailscaleStatus().catch(() => null),
+          ]);
+          if (refreshedPaired) setPairedHosts(refreshedPaired);
+          if (refreshedTs) setTailscaleStatus(refreshedTs);
+          notify(
+            `已自动完成免 PIN 配对并连接 ${peer.hostname}（${options.width}×${options.height}@${options.fps}fps）`
+          );
+        } else {
+          notify(
+            `已建立 ${peer.hostname} 原生串流连接（${options.width}×${options.height}@${options.fps}fps）`
+          );
+        }
       } catch (err) {
         notify(
           `启动连接失败：${err instanceof Error ? err.message : String(err)}`
@@ -518,6 +533,38 @@ export function App() {
         );
       } finally {
         setTogglingPrivacy(false);
+      }
+    },
+    [notify]
+  );
+
+  const handleToggleAutoPair = useCallback(
+    async (enabled: boolean) => {
+      setTogglingAutoPair(true);
+      try {
+        const updated = await setHostAutoPairSameTailnet(enabled);
+        setHostStatus(updated);
+        setAppConfig((prev) =>
+          prev
+            ? {
+                ...prev,
+                auto_pair_same_tailnet: updated.auto_pair_same_tailnet,
+              }
+            : prev
+        );
+        notify(
+          enabled
+            ? "已开启 Tailscale 同账号免 PIN 自动配对"
+            : "已关闭同账号免 PIN（新控制端需通过 PIN 审批）"
+        );
+      } catch (err) {
+        notify(
+          `切换同账号免 PIN 失败：${
+            err instanceof Error ? err.message : String(err)
+          }`
+        );
+      } finally {
+        setTogglingAutoPair(false);
       }
     },
     [notify]
@@ -663,8 +710,10 @@ export function App() {
           appConfig={appConfig}
           togglingAllowRemote={togglingService}
           togglingPrivacy={togglingPrivacy}
+          togglingAutoPair={togglingAutoPair}
           onToggleAllowRemote={handleSetAllowRemoteControl}
           onTogglePrivacy={handleTogglePrivacy}
+          onToggleAutoPair={handleToggleAutoPair}
           onToggleAutostartMinimized={(next) =>
             persistConfigPatch(
               { autostart_minimized: next },
@@ -719,8 +768,10 @@ export function App() {
         appConfig={appConfig}
         togglingService={togglingService}
         togglingPrivacy={togglingPrivacy}
+        togglingAutoPair={togglingAutoPair}
         onToggleService={handleToggleHostService}
         onTogglePrivacy={handleTogglePrivacy}
+        onToggleAutoPair={handleToggleAutoPair}
         onUpdateVirtualDisplayConfig={(key, value) =>
           persistConfigPatch(
             { [key]: value },

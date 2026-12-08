@@ -11,15 +11,16 @@ use crate::models::{
     QualityPreset, QualityPresetId, ShortcutItem, StreamLaunchOptions, VideoCodec, WindowMode,
 };
 use chrono::Utc;
-use prismdesk_client::certs::{generate_pairing_pin, ClientIdentity};
+use prismdesk_client::certs::{generate_pairing_pin, parse_pem_certificate, ClientIdentity};
 use prismdesk_client::gamestream::{
-    validate_host, GameStreamClient, DEFAULT_HTTPS_PORT, DEFAULT_HTTP_PORT,
+    validate_host, GameStreamClient, GameStreamError, DEFAULT_HTTPS_PORT, DEFAULT_HTTP_PORT,
 };
 use prismdesk_client::session::{
     self, ClientCodec, NativeConnectRequest, NativeSessionInfo,
 };
 use prismdesk_client::window::StreamWindowMode;
 use std::fs;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock};
@@ -86,6 +87,140 @@ fn save_pinned_host_cert(host_ip: &str, cert_pem: &str) -> Result<PathBuf, Strin
     fs::write(&path, cert_pem)
         .map_err(|e| format!("保存宿主证书失败 ({}): {e}", path.display()))?;
     Ok(path)
+}
+
+/// Returns true if `ip_str` is a Tailscale IPv4 (`100.64.0.0/10`) or IPv6 (`fd7a:115c:a1e0::/48`) address.
+pub fn is_tailscale_ip(ip_str: &str) -> bool {
+    match ip_str.trim().parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => {
+            let octets = v4.octets();
+            octets[0] == 100 && (octets[1] & 0b1100_0000) == 64
+        }
+        Ok(IpAddr::V6(v6)) => {
+            let segs = v6.segments();
+            segs[0] == 0xfd7a && segs[1] == 0x115c && segs[2] == 0xa1e0
+        }
+        Err(_) => false,
+    }
+}
+
+fn local_client_hostname() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "PrismDesk-Client".to_string())
+}
+
+fn normalize_cert_fingerprint(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("SHA256:")
+        .or_else(|| trimmed.strip_prefix("sha256:"))
+        .unwrap_or(trimmed);
+    format!("SHA256:{}", stripped.to_ascii_uppercase())
+}
+
+fn should_retry_with_autopair(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    let is_unreachable = lower.contains("network/socket error: connect")
+        || lower.contains("network/socket error: resolve")
+        || lower.contains("connection refused")
+        || lower.contains("timed out");
+    if is_unreachable {
+        return false;
+    }
+    lower.contains("tls error")
+        || lower.contains("certificate")
+        || lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("unpaired")
+        || lower.contains("not paired")
+        || lower.contains("远端主机启动/恢复会话失败")
+        || lower.contains("查询目标主机 /serverinfo 失败")
+}
+
+fn attempt_tailscale_autopair(
+    host_ip: &str,
+    fallback_host_name: &str,
+    identity: ClientIdentity,
+) -> Result<(String, String), String> {
+    let mut client = GameStreamClient::new(
+        host_ip,
+        DEFAULT_HTTP_PORT,
+        DEFAULT_HTTPS_PORT,
+        identity,
+        None,
+    )
+    .map_err(|e| format!("初始化免 PIN 自动配对客户端失败: {e}"))?;
+
+    let client_name = local_client_hostname();
+    match client.try_prismdesk_autopair(&client_name) {
+        Ok(result) => {
+            save_pinned_host_cert(host_ip, &result.server_cert_pem)?;
+
+            let app_names = client
+                .get_app_list()
+                .ok()
+                .map(|apps| apps.into_iter().map(|a| a.title).collect::<Vec<_>>())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| vec!["Desktop".to_string()]);
+
+            let resolved_host_name = if result.host_name.trim().is_empty() {
+                fallback_host_name.to_string()
+            } else {
+                result.host_name.trim().to_string()
+            };
+
+            let paired = PairedHost {
+                host_ip: host_ip.to_string(),
+                host_name: resolved_host_name.clone(),
+                cert_fingerprint: normalize_cert_fingerprint(&result.server_cert_fingerprint),
+                paired_at: Utc::now().to_rfc3339(),
+                role: AppRole::Host,
+                app_names,
+            };
+
+            config::upsert_paired_host(paired)
+                .map_err(|e| format!("免 PIN 自动配对成功但写入 prismdesk.json 失败: {e}"))?;
+
+            logger::log_entry(
+                LogLevel::Info,
+                LogComponent::Client,
+                "prismdesk::autopair",
+                format!(
+                    "Tailscale 同账号免 PIN 自动配对成功 -> {} ({})",
+                    resolved_host_name, host_ip
+                ),
+            );
+
+            Ok((result.server_cert_pem, resolved_host_name))
+        }
+        Err(err) => {
+            logger::log_entry(
+                LogLevel::Warn,
+                LogComponent::Client,
+                "prismdesk::autopair",
+                format!(
+                    "Tailscale 同账号免 PIN 自动配对失败 ({}): {}",
+                    host_ip, err
+                ),
+            );
+            let friendly = match err {
+                GameStreamError::Protocol(reason) => format!(
+                    "无法完成 Tailscale 同账号免 PIN 自动配对（{reason}）。若目标设备属于其他账号、已关闭「同账号免 PIN」或运行第三方宿主，请点击设备卡片上的「PIN 配对」完成手动配对。"
+                ),
+                GameStreamError::Network(_) | GameStreamError::Tls(_) => format!(
+                    "免 PIN 自动配对连接失败（{err}）。请确认目标设备已启动 PrismDesk 被控服务，或点击「PIN 配对」完成手动配对。"
+                ),
+                other => format!(
+                    "免 PIN 自动配对失败（{other}），请点击设备卡片上的「PIN 配对」完成手动配对。"
+                ),
+            };
+            Err(friendly)
+        }
+    }
 }
 
 fn ensure_client_identity() -> Result<ClientIdentity, String> {
@@ -190,15 +325,41 @@ pub async fn connect_native_session(options: StreamLaunchOptions) -> Result<Acti
         return Err(format!("码率超出支持范围: {}kbps", options.bitrate_kbps));
     }
 
-    let _identity = ensure_client_identity()?;
-    let pinned_cert = load_pinned_host_cert(&host_ip);
-    let host_name = if options.host_name.trim().is_empty() {
+    let identity = ensure_client_identity()?;
+    let is_ts_peer = is_tailscale_ip(&host_ip);
+    let mut pinned_cert = load_pinned_host_cert(&host_ip)
+        .filter(|pem| !pem.trim().is_empty() && parse_pem_certificate(pem).is_ok());
+    let has_valid_pair = config::is_host_paired_in_config(&host_ip) && pinned_cert.is_some();
+    let mut host_name = if options.host_name.trim().is_empty() {
         host_ip.clone()
     } else {
         options.host_name.trim().to_string()
     };
 
-    let req = NativeConnectRequest {
+    let mut did_autopair = false;
+    if !has_valid_pair && is_ts_peer {
+        logger::log_entry(
+            LogLevel::Info,
+            LogComponent::Client,
+            "prismdesk::autopair",
+            format!(
+                "检测到未配对的 Tailscale 设备，正在尝试同账号免 PIN 自动配对 -> {} ({})",
+                host_name, host_ip
+            ),
+        );
+        let ap_ip = host_ip.clone();
+        let ap_name = host_name.clone();
+        let ap_id = identity.clone();
+        let (new_pem, resolved_name) =
+            tokio::task::spawn_blocking(move || attempt_tailscale_autopair(&ap_ip, &ap_name, ap_id))
+                .await
+                .map_err(|e| format!("执行免 PIN 自动配对任务异常: {e}"))??;
+        pinned_cert = Some(new_pem);
+        host_name = resolved_name;
+        did_autopair = true;
+    }
+
+    let mut req = NativeConnectRequest {
         host_ip: host_ip.clone(),
         host_name: host_name.clone(),
         app_name: app_name.clone(),
@@ -237,9 +398,48 @@ pub async fn connect_native_session(options: StreamLaunchOptions) -> Result<Acti
     );
 
     let preset = options.preset;
-    let info = tokio::task::spawn_blocking(move || session::start_native_session(req))
+    let first_req = req.clone();
+    let first_attempt = tokio::task::spawn_blocking(move || session::start_native_session(first_req))
         .await
-        .map_err(|e| format!("启动串流任务异常: {e}"))??;
+        .map_err(|e| format!("启动串流任务异常: {e}"))?;
+
+    let info = match first_attempt {
+        Ok(session_info) => session_info,
+        Err(first_err)
+            if !did_autopair && is_ts_peer && should_retry_with_autopair(&first_err) =>
+        {
+            logger::log_entry(
+                LogLevel::Warn,
+                LogComponent::Client,
+                "prismdesk::autopair",
+                format!(
+                    "已缓存证书连接 {} ({}) 失败（{}），正在通过 Tailscale 同账号免 PIN 自动重新配对并重连...",
+                    host_name, host_ip, first_err
+                ),
+            );
+            let ap_ip = host_ip.clone();
+            let ap_name = host_name.clone();
+            let ap_id = identity.clone();
+            match tokio::task::spawn_blocking(move || {
+                attempt_tailscale_autopair(&ap_ip, &ap_name, ap_id)
+            })
+            .await
+            .map_err(|e| format!("执行免 PIN 重新配对任务异常: {e}"))?
+            {
+                Ok((new_pem, resolved_name)) => {
+                    req.pinned_server_cert_pem = Some(new_pem);
+                    req.host_name = resolved_name;
+                    tokio::task::spawn_blocking(move || session::start_native_session(req))
+                        .await
+                        .map_err(|e| format!("重连串流任务异常: {e}"))??
+                }
+                Err(autopair_err) => {
+                    return Err(format!("{autopair_err}（原连接错误：{first_err}）"));
+                }
+            }
+        }
+        Err(first_err) => return Err(first_err),
+    };
 
     let _ = config::record_recent_host(&host_ip);
     Ok(to_active_session(info, Some(preset)))
@@ -648,5 +848,29 @@ mod tests {
         let items = get_shortcut_cheatsheet().expect("shortcuts");
         assert_eq!(items.len(), 5);
         assert!(items.iter().all(|s| s.keys.starts_with("Left Ctrl + Alt + Shift")));
+    }
+
+    #[test]
+    fn tailscale_ip_and_autopair_retry_helpers_work() {
+        assert!(is_tailscale_ip("100.64.0.1"));
+        assert!(is_tailscale_ip("100.127.255.254"));
+        assert!(is_tailscale_ip("fd7a:115c:a1e0::1"));
+        assert!(!is_tailscale_ip("100.63.255.255"));
+        assert!(!is_tailscale_ip("100.128.0.1"));
+        assert!(!is_tailscale_ip("192.168.1.10"));
+        assert!(!is_tailscale_ip("not-an-ip"));
+
+        assert_eq!(normalize_cert_fingerprint("aabbcc"), "SHA256:AABBCC");
+        assert_eq!(normalize_cert_fingerprint("SHA256:aabbcc"), "SHA256:AABBCC");
+
+        assert!(should_retry_with_autopair(
+            "远端主机启动/恢复会话失败: TLS error: InvalidCertificate"
+        ));
+        assert!(should_retry_with_autopair(
+            "远端主机启动/恢复会话失败: HTTP protocol error (status 401): Unauthorized"
+        ));
+        assert!(!should_retry_with_autopair(
+            "查询目标主机 /serverinfo 失败: network/socket error: connect 100.64.0.20:47989: connection refused"
+        ));
     }
 }

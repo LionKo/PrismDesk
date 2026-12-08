@@ -13,7 +13,9 @@ import {
   Send,
   SlidersHorizontal,
   Terminal,
+  Zap,
 } from "lucide-react";
+import { isTailscaleIpAddress } from "../lib/tauri";
 import type {
   ActiveSession,
   ConnectionType,
@@ -114,6 +116,8 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
   onOpenShortcuts,
 }) => {
   const linkMeta = connectionBadgeMeta(peer.connection_type, peer.relay);
+  const isTailscalePeer = isTailscaleIpAddress(peer.tailscale_ip);
+  const canZeroPinConnect = !peer.paired && peer.online && isTailscalePeer;
   const selectedPreset =
     presets.find((p) => p.id === options.preset) ?? presets[0] ?? null;
 
@@ -183,25 +187,25 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
                 <span>Taildrop</span>
               </span>
             )}
-            <span
-              className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-medium ${
-                peer.paired
-                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
-                  : "border-amber-500/30 bg-amber-500/10 text-amber-300"
-              }`}
-            >
-              {peer.paired ? (
-                <>
-                  <CheckCircle2 className="h-3 w-3" />
-                  <span>已配对</span>
-                </>
-              ) : (
-                <>
-                  <KeyRound className="h-3 w-3" />
-                  <span>未配对</span>
-                </>
-              )}
-            </span>
+            {peer.paired ? (
+              <span className="inline-flex items-center gap-1 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                <CheckCircle2 className="h-3 w-3" />
+                <span>已配对</span>
+              </span>
+            ) : canZeroPinConnect ? (
+              <span
+                title="同一 Tailscale 账号设备，点击连接桌面自动完成证书交换"
+                className="inline-flex items-center gap-1 rounded-md border border-cyan-400/35 bg-gradient-to-r from-cyan-400/15 to-emerald-400/15 px-2 py-0.5 text-[10px] font-medium text-cyan-200"
+              >
+                <Zap className="h-3 w-3 text-emerald-300" />
+                <span>免 PIN 直连</span>
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-300">
+                <KeyRound className="h-3 w-3" />
+                <span>未配对</span>
+              </span>
+            )}
           </div>
         </div>
 
@@ -380,26 +384,43 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
               仅关闭本机原生串流窗口，保留远端桌面与正在运行的应用
             </p>
           </div>
-        ) : peer.paired ? (
-          <button
-            type="button"
-            disabled={!peer.online || isConnecting}
-            onClick={onConnect}
-            className="flex w-full items-center justify-center gap-2 rounded-xl bg-cyan-400 px-4 py-2.5 text-xs font-semibold text-slate-950 shadow-[0_0_24px_-6px_rgba(34,211,238,0.65)] transition hover:bg-cyan-300 disabled:cursor-not-allowed disabled:bg-slate-800 disabled:text-slate-500 disabled:shadow-none"
-          >
-            {isConnecting ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <Play className="h-3.5 w-3.5 fill-current" />
+        ) : peer.paired || canZeroPinConnect ? (
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={!peer.online || isConnecting}
+              onClick={onConnect}
+              className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-cyan-400 px-4 py-2.5 text-xs font-semibold text-slate-950 shadow-[0_0_24px_-6px_rgba(34,211,238,0.65)] transition hover:bg-cyan-300 disabled:cursor-not-allowed disabled:bg-slate-800 disabled:text-slate-500 disabled:shadow-none"
+            >
+              {isConnecting ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Play className="h-3.5 w-3.5 fill-current" />
+              )}
+              <span>
+                {!peer.online
+                  ? "设备离线"
+                  : isConnecting
+                    ? canZeroPinConnect
+                      ? "自动配对并连接..."
+                      : "正在建立原生串流..."
+                    : "连接桌面"}
+              </span>
+            </button>
+
+            {canZeroPinConnect && (
+              <button
+                type="button"
+                disabled={isConnecting}
+                onClick={onStartPairing}
+                title="目标为其他 Tailscale 账号、关闭免 PIN 或第三方宿主时，点击使用 4 位 PIN 手动配对"
+                className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-white/[0.1] bg-[#0B0E14]/75 px-3 py-2.5 text-xs font-medium text-slate-300 transition hover:border-cyan-400/40 hover:text-cyan-200 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <KeyRound className="h-3.5 w-3.5 text-cyan-300" />
+                <span>PIN 配对</span>
+              </button>
             )}
-            <span>
-              {!peer.online
-                ? "设备离线"
-                : isConnecting
-                  ? "正在建立原生串流..."
-                  : "连接桌面"}
-            </span>
-          </button>
+          </div>
         ) : (
           <button
             type="button"

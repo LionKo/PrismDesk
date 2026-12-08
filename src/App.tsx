@@ -265,7 +265,8 @@ export function App() {
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
-  const autoUpdateCheckedRef = useRef(false);
+  const lastUpdateCheckAtRef = useRef<number>(0);
+  const checkingUpdateRef = useRef(false);
 
   // Action Loading States
   const [isRefreshing, setIsRefreshing] = useState(false);
@@ -1030,6 +1031,8 @@ export function App() {
 
   const handleCheckForUpdates = useCallback(
     async (silent = false) => {
+      if (checkingUpdateRef.current) return;
+      checkingUpdateRef.current = true;
       setCheckingUpdate(true);
       if (!silent) {
         setUpdateError(null);
@@ -1039,6 +1042,7 @@ export function App() {
         const res = await checkForUpdates(
           appConfigRef.current?.include_prerelease
         );
+        lastUpdateCheckAtRef.current = Date.now();
         setUpdateCheck(res);
         setUpdateError(null);
         if (res.update_available) {
@@ -1056,24 +1060,62 @@ export function App() {
           notify(`检查更新失败：${msg}`, "error");
         }
       } finally {
+        checkingUpdateRef.current = false;
         setCheckingUpdate(false);
       }
     },
     [notify]
   );
 
-  // Startup background auto-check for updates (non-blocking, silent on offline/error)
-  useEffect(() => {
-    if (!isTauriRuntime()) return;
-    if (!appConfig || autoUpdateCheckedRef.current) return;
-    autoUpdateCheckedRef.current = true;
-    if (!appConfig.auto_check_updates) return;
+  const configLoaded = appConfig !== null;
+  const autoCheckEnabled = Boolean(appConfig?.auto_check_updates);
 
-    const timer = window.setTimeout(() => {
-      handleCheckForUpdates(true);
-    }, 3000);
-    return () => window.clearTimeout(timer);
-  }, [appConfig, handleCheckForUpdates]);
+  // Background auto-update scheduler for tray-resident lifecycle:
+  // 1) Startup check (3s delay, never cancelled by unrelated appConfig object refreshes)
+  // 2) Periodic check every 30 minutes while running in the tray
+  // 3) Throttled re-check (5 min min gap, immediate retry if prior check failed) on window wake/focus
+  useEffect(() => {
+    if (!isTauriRuntime() || !configLoaded || !autoCheckEnabled) return;
+
+    const PERIODIC_CHECK_MS = 30 * 60 * 1000;
+    const FOCUS_RECHECK_MIN_GAP_MS = 5 * 60 * 1000;
+
+    const triggerIfStale = (minGapMs: number) => {
+      const elapsed = Date.now() - lastUpdateCheckAtRef.current;
+      if (lastUpdateCheckAtRef.current === 0 || elapsed >= minGapMs) {
+        handleCheckForUpdates(true);
+      }
+    };
+
+    const startupTimer =
+      lastUpdateCheckAtRef.current === 0
+        ? window.setTimeout(() => {
+            triggerIfStale(FOCUS_RECHECK_MIN_GAP_MS);
+          }, 3000)
+        : null;
+
+    const periodicTimer = window.setInterval(() => {
+      triggerIfStale(PERIODIC_CHECK_MS - 1000);
+    }, PERIODIC_CHECK_MS);
+
+    const onWakeOrFocus = () => {
+      if (document.visibilityState === "visible") {
+        triggerIfStale(FOCUS_RECHECK_MIN_GAP_MS);
+      }
+    };
+
+    document.addEventListener("visibilitychange", onWakeOrFocus);
+    window.addEventListener("focus", onWakeOrFocus);
+
+    return () => {
+      if (startupTimer !== null) {
+        window.clearTimeout(startupTimer);
+      }
+      window.clearInterval(periodicTimer);
+      document.removeEventListener("visibilitychange", onWakeOrFocus);
+      window.removeEventListener("focus", onWakeOrFocus);
+    };
+  }, [configLoaded, autoCheckEnabled, handleCheckForUpdates]);
 
   const handleStartDownloadUpdate = useCallback(async () => {
     if (!updateCheck?.download_url || !updateCheck.installer_name) {

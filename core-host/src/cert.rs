@@ -733,22 +733,62 @@ impl PairingManager {
     }
 }
 
+pub const MAX_LOCK_ON_DISCONNECT_DELAY_SECS: u32 = 60;
+
 fn default_true() -> bool {
     true
 }
 
 /// Persistent host policy settings stored in `data_dir/host_settings.json`.
+/// All newly added fields use `#[serde(default)]` for backwards compatibility with older files.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostSettings {
     #[serde(default = "default_true")]
     pub auto_pair_same_tailnet: bool,
+    #[serde(default)]
+    pub privacy_blackout_enabled: bool,
+    #[serde(default = "default_true")]
+    pub ensure_only_display: bool,
+    #[serde(default = "default_true")]
+    pub headless_mode: bool,
+    #[serde(default)]
+    pub strict_privacy_mode: bool,
+    #[serde(default)]
+    pub mute_host_audio: bool,
+    #[serde(default = "default_true")]
+    pub mute_prefer_virtual_sink: bool,
+    #[serde(default)]
+    pub lock_on_disconnect: bool,
+    #[serde(default)]
+    pub lock_on_disconnect_delay_secs: u32,
+    #[serde(default)]
+    pub block_local_input: bool,
 }
 
 impl Default for HostSettings {
     fn default() -> Self {
         Self {
             auto_pair_same_tailnet: true,
+            privacy_blackout_enabled: false,
+            ensure_only_display: true,
+            headless_mode: true,
+            strict_privacy_mode: false,
+            mute_host_audio: false,
+            mute_prefer_virtual_sink: true,
+            lock_on_disconnect: false,
+            lock_on_disconnect_delay_secs: 0,
+            block_local_input: false,
         }
+    }
+}
+
+impl HostSettings {
+    /// Clamps numeric policy fields to safe bounds (`lock_on_disconnect_delay_secs` in `0..=60`).
+    pub fn sanitized(mut self) -> Self {
+        self.lock_on_disconnect_delay_secs = self
+            .lock_on_disconnect_delay_secs
+            .min(MAX_LOCK_ON_DISCONNECT_DELAY_SECS);
+        self
     }
 }
 
@@ -764,12 +804,14 @@ pub fn load_host_settings(data_dir: &Path) -> HostSettings {
     fs::read_to_string(&path)
         .ok()
         .and_then(|raw| serde_json::from_str::<HostSettings>(&raw).ok())
+        .map(HostSettings::sanitized)
         .unwrap_or_default()
 }
 
 pub fn save_host_settings(data_dir: &Path, settings: &HostSettings) -> Result<(), String> {
     let path = host_settings_path(data_dir);
-    let bytes = serde_json::to_vec_pretty(settings)
+    let clean = settings.clone().sanitized();
+    let bytes = serde_json::to_vec_pretty(&clean)
         .map_err(|e| format!("Failed to serialize host_settings.json: {e}"))?;
     atomic_write(&path, &bytes)
         .map_err(|e| format!("Failed to persist {}: {e}", path.display()))
@@ -945,17 +987,58 @@ mod tests {
             )
             .is_err());
 
-        // HostSettings roundtrip
+        // HostSettings roundtrip + backwards compatibility + delay clamping
         let default_settings = load_host_settings(&tmp);
         assert!(default_settings.auto_pair_same_tailnet);
+        assert!(!default_settings.privacy_blackout_enabled);
+        assert!(default_settings.ensure_only_display);
+        assert!(default_settings.headless_mode);
+        assert!(!default_settings.strict_privacy_mode);
+        assert!(!default_settings.mute_host_audio);
+        assert!(default_settings.mute_prefer_virtual_sink);
+        assert!(!default_settings.lock_on_disconnect);
+        assert_eq!(default_settings.lock_on_disconnect_delay_secs, 0);
+        assert!(!default_settings.block_local_input);
+
+        // Legacy host_settings.json containing only `auto_pair_same_tailnet` loads cleanly
+        fs::write(
+            host_settings_path(&tmp),
+            r#"{"auto_pair_same_tailnet": false}"#,
+        )
+        .unwrap();
+        let legacy_loaded = load_host_settings(&tmp);
+        assert!(!legacy_loaded.auto_pair_same_tailnet);
+        assert!(legacy_loaded.ensure_only_display);
+        assert!(legacy_loaded.headless_mode);
+        assert!(legacy_loaded.mute_prefer_virtual_sink);
+
+        // Full settings roundtrip + clamp lock_on_disconnect_delay_secs to 0..=60
         save_host_settings(
             &tmp,
             &HostSettings {
                 auto_pair_same_tailnet: false,
+                privacy_blackout_enabled: true,
+                ensure_only_display: true,
+                headless_mode: false,
+                strict_privacy_mode: true,
+                mute_host_audio: true,
+                mute_prefer_virtual_sink: false,
+                lock_on_disconnect: true,
+                lock_on_disconnect_delay_secs: 999,
+                block_local_input: true,
             },
         )
         .unwrap();
-        assert!(!load_host_settings(&tmp).auto_pair_same_tailnet);
+        let reloaded_settings = load_host_settings(&tmp);
+        assert!(!reloaded_settings.auto_pair_same_tailnet);
+        assert!(reloaded_settings.privacy_blackout_enabled);
+        assert!(!reloaded_settings.headless_mode);
+        assert!(reloaded_settings.strict_privacy_mode);
+        assert!(reloaded_settings.mute_host_audio);
+        assert!(!reloaded_settings.mute_prefer_virtual_sink);
+        assert!(reloaded_settings.lock_on_disconnect);
+        assert_eq!(reloaded_settings.lock_on_disconnect_delay_secs, 60);
+        assert!(reloaded_settings.block_local_input);
 
         let _ = fs::remove_dir_all(&tmp);
     }

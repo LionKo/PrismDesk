@@ -1,13 +1,16 @@
 pub mod audio;
+pub mod audio_privacy;
 pub mod capture;
 pub mod cert;
 pub mod encoder;
 pub mod enet_server;
 pub mod input;
+pub mod input_guard;
 pub mod ipc;
 pub mod log_ring;
 pub mod nvhttp;
 pub mod power;
+pub mod privacy;
 pub mod rtsp;
 pub mod session_broker;
 pub mod stream;
@@ -15,17 +18,19 @@ pub mod stream_crypto;
 pub mod tailscale_whois;
 pub mod vda;
 
-use crate::cert::{
-    load_host_settings, save_host_settings, HostIdentity, HostSettings, PairingManager,
-};
+use crate::audio_privacy::AudioPrivacyManager;
+use crate::cert::{load_host_settings, HostIdentity, PairingManager};
 use crate::encoder::{probe_host_encoder_capabilities, HostEncoderCapabilities};
+use crate::input_guard::LocalInputGuard;
 use crate::ipc::{HostStatusSnapshot, DEFAULT_PIPE_NAME};
 use crate::log_ring::HostLogRing;
 use crate::nvhttp::{
     build_tls_acceptor, default_tailscale_verifier, serve_http, serve_https, NvHttpState,
 };
+use crate::power::PowerExecutor;
+use crate::privacy::{HostPrivacyCoordinator, PrivacyPolicyPatch};
 use crate::rtsp::serve_rtsp_with_caps;
-use crate::stream::StreamingSessionManager;
+use crate::stream::{SessionCleanupReason, StreamingSessionManager};
 use crate::vda::VirtualDisplayManager;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -88,9 +93,9 @@ pub struct HostEngine {
     pub pairing: PairingManager,
     pub encoder_caps: HostEncoderCapabilities,
     pub vda: Arc<VirtualDisplayManager>,
+    pub privacy: Arc<HostPrivacyCoordinator>,
     pub sessions: StreamingSessionManager,
     pub logs: HostLogRing,
-    privacy_blackout_enabled: AtomicBool,
     auto_pair_same_tailnet: Arc<AtomicBool>,
     listeners: Mutex<Option<StreamingListenersHandle>>,
 }
@@ -99,20 +104,63 @@ impl HostEngine {
     pub fn new(config: HostConfig) -> Result<Self, String> {
         let log_path = config.data_dir.join("logs").join("prismdesk.log");
         let logs = HostLogRing::new(500, Some(log_path));
+        let settings = load_host_settings(&config.data_dir);
+        let vda = Arc::new(VirtualDisplayManager::new_windows());
+        let privacy = HostPrivacyCoordinator::new_windows(
+            config.data_dir.clone(),
+            settings,
+            vda.clone(),
+            logs.clone(),
+        );
+        Self::build_with_components(config, vda, privacy, logs)
+    }
+
+    /// Constructs a `HostEngine` with injected mock privacy backends for deterministic,
+    /// zero-OS-mutation automated tests.
+    pub fn new_with_mock_privacy(
+        config: HostConfig,
+        vda: Arc<VirtualDisplayManager>,
+        audio_privacy: Arc<AudioPrivacyManager>,
+        input_guard: Arc<LocalInputGuard>,
+        power_executor: PowerExecutor,
+    ) -> Result<Self, String> {
+        let log_path = config.data_dir.join("logs").join("prismdesk.log");
+        let logs = HostLogRing::new(500, Some(log_path));
+        let settings = load_host_settings(&config.data_dir);
+        let privacy = HostPrivacyCoordinator::new_with_backends(
+            config.data_dir.clone(),
+            settings,
+            vda.clone(),
+            audio_privacy,
+            input_guard,
+            power_executor,
+            logs.clone(),
+        );
+        Self::build_with_components(config, vda, privacy, logs)
+    }
+
+    fn build_with_components(
+        config: HostConfig,
+        vda: Arc<VirtualDisplayManager>,
+        privacy: Arc<HostPrivacyCoordinator>,
+        logs: HostLogRing,
+    ) -> Result<Self, String> {
         let certs_dir = config.data_dir.join("host").join("certs");
         let identity = HostIdentity::load_or_generate(&certs_dir)
             .map_err(|e| format!("Failed to initialize host identity: {e}"))?;
         let pairing = PairingManager::load_or_create(&config.data_dir.join("host"))
             .map_err(|e| format!("Failed to initialize pairing store: {e}"))?;
-        let settings = load_host_settings(&config.data_dir);
         let encoder_caps = probe_host_encoder_capabilities();
-        let vda = Arc::new(VirtualDisplayManager::new_windows());
         let sessions = StreamingSessionManager::new(logs.clone());
-        let vda_for_cleanup = vda.clone();
-        sessions.set_cleanup_hook(Arc::new(move || {
-            let _ = vda_for_cleanup.restore_physical_displays();
+
+        let privacy_for_cleanup = privacy.clone();
+        let sessions_for_cleanup = sessions.clone();
+        sessions.set_cleanup_hook(Arc::new(move |reason: SessionCleanupReason| {
+            privacy_for_cleanup
+                .teardown_on_session_end(reason, sessions_for_cleanup.hardware_capture_enabled());
         }));
 
+        let initial_settings = privacy.settings();
         let hostname = std::env::var("COMPUTERNAME")
             .or_else(|_| std::env::var("HOSTNAME"))
             .unwrap_or_else(|_| "PrismDesk-Host".to_string());
@@ -136,10 +184,12 @@ impl HostEngine {
             pairing,
             encoder_caps,
             vda,
+            privacy,
             sessions,
             logs,
-            privacy_blackout_enabled: AtomicBool::new(false),
-            auto_pair_same_tailnet: Arc::new(AtomicBool::new(settings.auto_pair_same_tailnet)),
+            auto_pair_same_tailnet: Arc::new(AtomicBool::new(
+                initial_settings.auto_pair_same_tailnet,
+            )),
             listeners: Mutex::new(None),
         })
     }
@@ -150,20 +200,7 @@ impl HostEngine {
 
     pub fn set_auto_pair_same_tailnet(&self, enabled: bool) {
         self.auto_pair_same_tailnet.store(enabled, Ordering::SeqCst);
-        let settings = HostSettings {
-            auto_pair_same_tailnet: enabled,
-        };
-        if let Err(e) = save_host_settings(&self.config.data_dir, &settings) {
-            self.logs.warn(
-                "pairing",
-                format!("Failed to persist auto_pair_same_tailnet={enabled}: {e}"),
-            );
-        } else {
-            self.logs.info(
-                "pairing",
-                format!("Same-account Tailscale auto-pairing updated: enabled={enabled}"),
-            );
-        }
+        self.privacy.set_auto_pair_same_tailnet(enabled);
     }
 
     pub fn set_privacy_blackout(
@@ -172,19 +209,42 @@ impl HostEngine {
         ensure_only_display: Option<bool>,
         headless_mode: Option<bool>,
     ) {
-        self.privacy_blackout_enabled
-            .store(enabled, Ordering::SeqCst);
-        let cur = self.vda.state();
-        let next_only = ensure_only_display.unwrap_or(cur.ensure_only_display);
-        let next_headless = headless_mode.unwrap_or(cur.headless_mode);
-        let st = self.vda.set_privacy_policy(next_only, next_headless);
-        self.logs.info(
-            "vda",
-            format!(
-                "Privacy blackout updated: enabled={enabled}, ensure_only_display={}, headless_mode={}, ready={}",
-                st.ensure_only_display, st.headless_mode, st.privacy_mode_ready
-            ),
-        );
+        self.update_privacy_policy(PrivacyPolicyPatch {
+            privacy_blackout_enabled: Some(enabled),
+            ensure_only_display,
+            headless_mode,
+            ..Default::default()
+        });
+    }
+
+    pub fn update_privacy_policy(&self, patch: PrivacyPolicyPatch) {
+        let blackout_changed = patch.privacy_blackout_enabled;
+        let audio_or_input_changed = patch.mute_host_audio.is_some()
+            || patch.mute_prefer_virtual_sink.is_some()
+            || patch.block_local_input.is_some();
+
+        let _updated = self.privacy.update_policy(patch);
+
+        // If a remote session is already active, apply live toggles immediately.
+        if self.sessions.active_client_count() > 0 {
+            let allow_os = self.sessions.hardware_capture_enabled();
+            if audio_or_input_changed {
+                self.privacy.sync_live_session_audio_and_input(allow_os);
+            }
+            if let Some(blackout_on) = blackout_changed {
+                let (_, capture_change) = self.privacy.apply_remote_privacy_update(
+                    crate::privacy::RemotePrivacyParams {
+                        blackout: Some(blackout_on),
+                        ..Default::default()
+                    },
+                    self.sessions.active_display_mode(),
+                    allow_os,
+                );
+                if let Some((use_virt, out_name)) = capture_change {
+                    self.sessions.update_capture_target(use_virt, out_name);
+                }
+            }
+        }
     }
 
     /// Starts GameStream HTTP (`47989`), HTTPS (`47984`), and RTSP (`48010`) listeners.
@@ -225,6 +285,7 @@ impl HostEngine {
             pairing: self.pairing.clone(),
             encoder_caps: self.encoder_caps.clone(),
             vda: self.vda.clone(),
+            privacy: self.privacy.clone(),
             sessions: self.sessions.clone(),
             logs: self.logs.clone(),
             pair_wait_timeout_secs: self.config.pair_wait_timeout_secs,
@@ -276,17 +337,22 @@ impl HostEngine {
         Ok(())
     }
 
-    /// Stops GameStream listeners + active sessions and restores physical displays if virtual display was active.
+    /// Stops GameStream listeners + active sessions and restores physical displays, host audio,
+    /// and local input guard in strict teardown order (never locking on `ServiceStopping`).
     pub fn stop_streaming_listeners(&self) {
         let mut guard = self.listeners.lock().expect("listeners mutex poisoned");
         if let Some(handle) = guard.take() {
             let _ = handle.shutdown_tx.send(true);
         }
-        self.sessions.stop_session();
-        let _ = self.vda.restore_physical_displays();
+        self.sessions
+            .stop_session_with_reason(SessionCleanupReason::ServiceStopping);
+        self.privacy.teardown_on_session_end(
+            SessionCleanupReason::ServiceStopping,
+            self.sessions.hardware_capture_enabled(),
+        );
         self.logs.info(
             "engine",
-            "Streaming host listeners stopped and physical display state verified",
+            "Streaming host listeners stopped and display/audio/input privacy state restored",
         );
     }
 
@@ -304,6 +370,9 @@ impl HostEngine {
             }
         };
 
+        let settings = self.privacy.settings();
+        let audio = self.privacy.audio_snapshot();
+
         HostStatusSnapshot {
             service_running: true,
             streaming_host_active: streaming_active,
@@ -316,8 +385,19 @@ impl HostEngine {
             host_unique_id: self.identity.unique_id.clone(),
             host_cert_fingerprint: self.identity.fingerprint_sha256.clone(),
             active_client_count: self.sessions.active_client_count(),
-            privacy_blackout_enabled: self.privacy_blackout_enabled.load(Ordering::Relaxed),
+            privacy_blackout_enabled: settings.privacy_blackout_enabled,
             auto_pair_same_tailnet: self.is_auto_pair_same_tailnet_enabled(),
+            strict_privacy_mode: settings.strict_privacy_mode,
+            mute_host_audio: settings.mute_host_audio,
+            mute_prefer_virtual_sink: settings.mute_prefer_virtual_sink,
+            lock_on_disconnect: settings.lock_on_disconnect,
+            lock_on_disconnect_delay_secs: settings.lock_on_disconnect_delay_secs,
+            block_local_input: settings.block_local_input,
+            local_input_blocked_active: self.privacy.is_input_blocked_active(),
+            virtual_audio_detected: audio.virtual_audio_detected,
+            virtual_audio_name: audio.virtual_audio_name,
+            audio_privacy_active_mode: audio.active_mode.as_str().to_string(),
+            client_audio_preserved: audio.client_audio_preserved,
             vda: self.vda.state(),
             encoder_caps: self.encoder_caps.clone(),
             paired_clients: self.pairing.list_paired_clients(),

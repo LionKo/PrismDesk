@@ -1,6 +1,11 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// Sentinel `dwExtraInfo` tag stamped onto every `SendInput` keyboard and mouse event injected
+/// by `PrismDeskService` ("PRSM" = `0x5052_534D`), allowing `LocalInputGuard`'s `WH_KEYBOARD_LL`
+/// and `WH_MOUSE_LL` hooks to distinguish remote client input from local physical input.
+pub const PRISMDESK_INPUT_EXTRA_INFO: usize = 0x5052_534D;
+
 #[derive(Debug, Error)]
 pub enum InputError {
     #[error("Win32 SendInput failed: injected {sent} of {expected} events")]
@@ -269,7 +274,7 @@ mod windows_impl {
                         mouseData: 0,
                         dwFlags: MOUSEEVENTF_MOVE,
                         time: 0,
-                        dwExtraInfo: 0,
+                        dwExtraInfo: PRISMDESK_INPUT_EXTRA_INFO,
                     },
                 },
             }],
@@ -296,7 +301,7 @@ mod windows_impl {
                                 | MOUSEEVENTF_ABSOLUTE
                                 | MOUSEEVENTF_VIRTUALDESK,
                             time: 0,
-                            dwExtraInfo: 0,
+                            dwExtraInfo: PRISMDESK_INPUT_EXTRA_INFO,
                         },
                     },
                 }]
@@ -323,7 +328,7 @@ mod windows_impl {
                             mouseData: data,
                             dwFlags: flags,
                             time: 0,
-                            dwExtraInfo: 0,
+                            dwExtraInfo: PRISMDESK_INPUT_EXTRA_INFO,
                         },
                     },
                 }]
@@ -337,7 +342,7 @@ mod windows_impl {
                         mouseData: (delta as i32) as u32,
                         dwFlags: MOUSEEVENTF_WHEEL,
                         time: 0,
-                        dwExtraInfo: 0,
+                        dwExtraInfo: PRISMDESK_INPUT_EXTRA_INFO,
                     },
                 },
             }],
@@ -350,7 +355,7 @@ mod windows_impl {
                         mouseData: (delta as i32) as u32,
                         dwFlags: MOUSEEVENTF_HWHEEL,
                         time: 0,
-                        dwExtraInfo: 0,
+                        dwExtraInfo: PRISMDESK_INPUT_EXTRA_INFO,
                     },
                 },
             }],
@@ -382,7 +387,7 @@ mod windows_impl {
                             wScan: scancode,
                             dwFlags: flags,
                             time: 0,
-                            dwExtraInfo: 0,
+                            dwExtraInfo: PRISMDESK_INPUT_EXTRA_INFO,
                         },
                     },
                 }]
@@ -403,7 +408,7 @@ mod windows_impl {
                                 wScan: unit,
                                 dwFlags: KEYEVENTF_UNICODE,
                                 time: 0,
-                                dwExtraInfo: 0,
+                                dwExtraInfo: PRISMDESK_INPUT_EXTRA_INFO,
                             },
                         },
                     });
@@ -415,7 +420,7 @@ mod windows_impl {
                                 wScan: unit,
                                 dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
                                 time: 0,
-                                dwExtraInfo: 0,
+                                dwExtraInfo: PRISMDESK_INPUT_EXTRA_INFO,
                             },
                         },
                     });
@@ -617,5 +622,44 @@ mod tests {
         assert!(is_extended_vk(0x2C)); // PrintScreen
         assert!(is_extended_vk(0x03)); // Cancel
         assert!(!is_extended_vk(0x41)); // 'A'
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stamps_prismdesk_extra_info_on_every_send_input_event() {
+        let events = vec![
+            InputEvent::MouseMoveRelative { dx: 10, dy: -5 },
+            InputEvent::MouseMoveAbsolute {
+                x: 640,
+                y: 360,
+                ref_width: 1920,
+                ref_height: 1080,
+            },
+            InputEvent::MouseButton {
+                button: MouseButton::Left,
+                pressed: true,
+            },
+            InputEvent::MouseScrollVertical { delta: 120 },
+            InputEvent::MouseScrollHorizontal { delta: -60 },
+            InputEvent::Key {
+                vk_code: 0x41,
+                pressed: true,
+            },
+            InputEvent::unicode_text("Hi"),
+        ];
+
+        for ev in events {
+            let inputs = windows_impl::build_win32_inputs(ev, None);
+            assert!(!inputs.is_empty(), "expected inputs for {ev:?}");
+            for inp in inputs {
+                unsafe {
+                    if inp.r#type == windows::Win32::UI::Input::KeyboardAndMouse::INPUT_MOUSE {
+                        assert_eq!(inp.Anonymous.mi.dwExtraInfo, PRISMDESK_INPUT_EXTRA_INFO);
+                    } else {
+                        assert_eq!(inp.Anonymous.ki.dwExtraInfo, PRISMDESK_INPUT_EXTRA_INFO);
+                    }
+                }
+            }
+        }
     }
 }

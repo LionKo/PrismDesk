@@ -180,6 +180,20 @@ export interface PairedHost {
   app_names: string[];
 }
 
+export type HostAudioPrivacyMode = "off" | "virtual_sink" | "endpoint_mute";
+
+export interface HostPrivacyPolicyPatch {
+  privacy_blackout_enabled?: boolean;
+  ensure_only_display?: boolean;
+  headless_mode?: boolean;
+  strict_privacy_mode?: boolean;
+  mute_host_audio?: boolean;
+  mute_prefer_virtual_sink?: boolean;
+  lock_on_disconnect?: boolean;
+  lock_on_disconnect_delay_secs?: number;
+  block_local_input?: boolean;
+}
+
 export interface UnifiedHostStatus {
   service_installed: boolean;
   service_running: boolean;
@@ -192,6 +206,17 @@ export interface UnifiedHostStatus {
   headless_mode: boolean;
   privacy_blackout_enabled: boolean;
   privacy_mode_ready: boolean;
+  strict_privacy_mode: boolean;
+  mute_host_audio: boolean;
+  mute_prefer_virtual_sink: boolean;
+  lock_on_disconnect: boolean;
+  lock_on_disconnect_delay_secs: number;
+  block_local_input: boolean;
+  local_input_blocked_active: boolean;
+  virtual_audio_detected: boolean;
+  virtual_audio_name: string | null;
+  audio_privacy_active_mode: HostAudioPrivacyMode;
+  client_audio_preserved: boolean;
   auto_pair_same_tailnet: boolean;
   active_client_count: number;
   paired_clients: PairedHost[];
@@ -244,6 +269,12 @@ export interface AppConfig {
   host_ensure_only_display: boolean;
   host_headless_mode: boolean;
   host_privacy_blackout: boolean;
+  host_strict_privacy_mode: boolean;
+  host_mute_audio: boolean;
+  host_mute_prefer_virtual_sink: boolean;
+  host_lock_on_disconnect: boolean;
+  host_lock_on_disconnect_delay_secs: number;
+  host_block_local_input: boolean;
   auto_pair_same_tailnet: boolean;
   host_listen_port: number;
   client_cert_path: string | null;

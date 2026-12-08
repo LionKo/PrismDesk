@@ -17,7 +17,10 @@ pub mod input;
 pub mod session;
 pub mod window;
 
-pub use gamestream::AutoPairResult;
+pub use gamestream::{
+    query_remote_privacy, set_remote_privacy, AutoPairResult, RemotePrivacyResponse,
+    RemotePrivacyUpdate,
+};
 
 #[cfg(test)]
 mod tests {
@@ -694,6 +697,10 @@ mod tests {
             input.handle_key_event(0x4D, 0, true, false),
             Some(LocalShortcutAction::ToggleMouseMode)
         );
+        assert_eq!(
+            input.handle_key_event(0x50, 0, true, false),
+            Some(LocalShortcutAction::TogglePrivacy)
+        );
 
         let layout = HudLayout::compute(1920);
         let (dx0, dy0, dx1, dy1) = layout.btn_disconnect;
@@ -705,6 +712,16 @@ mod tests {
         assert_eq!(
             layout.hit_test_button((mx0 + mx1) / 2, (my0 + my1) / 2),
             Some(HudButton::MouseMode)
+        );
+        let (px0, py0, px1, py1) = layout.btn_privacy;
+        assert_eq!(
+            layout.hit_test_button((px0 + px1) / 2, (py0 + py1) / 2),
+            Some(HudButton::Privacy)
+        );
+        let (lx0, ly0, lx1, ly1) = layout.btn_lock;
+        assert_eq!(
+            layout.hit_test_button((lx0 + lx1) / 2, (ly0 + ly1) / 2),
+            Some(HudButton::Lock)
         );
     }
 

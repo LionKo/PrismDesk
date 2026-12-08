@@ -9,6 +9,7 @@
 //!   - `M`: Toggle 1:1 Absolute vs Relative Mouse
 //!   - `S`: Toggle in-window top-center HUD pill
 //!   - `K`: Toggle system key capture (`Alt+Tab` / `Win`)
+//!   - `P`: Toggle remote privacy mode (blackout / host mute / input guard)
 
 use crate::ffi;
 
@@ -19,6 +20,7 @@ pub enum LocalShortcutAction {
     ToggleMouseMode,
     ToggleHud,
     ToggleCaptureSysKeys,
+    TogglePrivacy,
 }
 
 #[derive(Debug, Clone)]
@@ -320,6 +322,7 @@ pub fn match_left_chord_shortcut(vk: u16) -> Option<LocalShortcutAction> {
         0x4D => Some(LocalShortcutAction::ToggleMouseMode),  // 'M'
         0x53 => Some(LocalShortcutAction::ToggleHud),        // 'S'
         0x4B => Some(LocalShortcutAction::ToggleCaptureSysKeys), // 'K'
+        0x50 => Some(LocalShortcutAction::TogglePrivacy),    // 'P'
         _ => None,
     }
 }
@@ -345,5 +348,43 @@ mod tests {
         // Key auto-repeat (bit 30 = 1) is swallowed and does NOT bounce the HUD back visible
         let repeat_lparam = 1isize << 30;
         assert_eq!(input.handle_key_event(0x53, repeat_lparam, true, false), None);
+    }
+
+    #[test]
+    fn toggle_privacy_shortcut_supports_left_and_right_modifiers_and_ignores_auto_repeat() {
+        let mut input = InputState::new(true, false);
+
+        // Left Ctrl + Left Alt + Left Shift + P
+        input.sync_modifiers(true, false, true, false, true, false);
+        assert_eq!(
+            input.handle_key_event(0x50, 0, true, false),
+            Some(LocalShortcutAction::TogglePrivacy)
+        );
+        // Auto-repeat ignored
+        let repeat_lparam = 1isize << 30;
+        assert_eq!(input.handle_key_event(0x50, repeat_lparam, true, false), None);
+
+        // Right Ctrl + Right Alt + Right Shift + P
+        input.reset_modifiers();
+        input.sync_modifiers(false, true, false, true, false, true);
+        assert_eq!(
+            input.handle_key_event(0x50, 0, true, false),
+            Some(LocalShortcutAction::TogglePrivacy)
+        );
+
+        // Mixed Left Ctrl + Right Alt + Right Shift + P via key events
+        input.reset_modifiers();
+        assert_eq!(input.handle_key_event(0x11, 0, true, false), None); // Left Ctrl
+        assert_eq!(input.handle_key_event(0x12, 1isize << 24, true, false), None); // Right Alt (extended)
+        assert_eq!(input.handle_key_event(0x10, 0x0036 << 16, true, false), None); // Right Shift (scancode 0x36)
+        assert_eq!(
+            input.handle_key_event(0x50, 0, true, false),
+            Some(LocalShortcutAction::TogglePrivacy)
+        );
+
+        // Missing Shift -> does NOT trigger TogglePrivacy
+        input.reset_modifiers();
+        input.sync_modifiers(true, false, true, false, false, false);
+        assert_eq!(input.handle_key_event(0x50, 0, true, false), None);
     }
 }

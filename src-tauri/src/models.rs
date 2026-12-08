@@ -237,6 +237,28 @@ pub struct PairedHost {
     pub app_names: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostPrivacyPolicyPatch {
+    #[serde(default)]
+    pub privacy_blackout_enabled: Option<bool>,
+    #[serde(default)]
+    pub ensure_only_display: Option<bool>,
+    #[serde(default)]
+    pub headless_mode: Option<bool>,
+    #[serde(default)]
+    pub strict_privacy_mode: Option<bool>,
+    #[serde(default)]
+    pub mute_host_audio: Option<bool>,
+    #[serde(default)]
+    pub mute_prefer_virtual_sink: Option<bool>,
+    #[serde(default)]
+    pub lock_on_disconnect: Option<bool>,
+    #[serde(default)]
+    pub lock_on_disconnect_delay_secs: Option<u32>,
+    #[serde(default)]
+    pub block_local_input: Option<bool>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnifiedHostStatus {
     pub service_installed: bool,
@@ -250,6 +272,28 @@ pub struct UnifiedHostStatus {
     pub headless_mode: bool,
     pub privacy_blackout_enabled: bool,
     pub privacy_mode_ready: bool,
+    #[serde(default)]
+    pub strict_privacy_mode: bool,
+    #[serde(default)]
+    pub mute_host_audio: bool,
+    #[serde(default = "default_true")]
+    pub mute_prefer_virtual_sink: bool,
+    #[serde(default)]
+    pub lock_on_disconnect: bool,
+    #[serde(default)]
+    pub lock_on_disconnect_delay_secs: u32,
+    #[serde(default)]
+    pub block_local_input: bool,
+    #[serde(default)]
+    pub local_input_blocked_active: bool,
+    #[serde(default)]
+    pub virtual_audio_detected: bool,
+    #[serde(default)]
+    pub virtual_audio_name: Option<String>,
+    #[serde(default = "default_audio_privacy_mode")]
+    pub audio_privacy_active_mode: String,
+    #[serde(default = "default_true")]
+    pub client_audio_preserved: bool,
     #[serde(default = "default_true")]
     pub auto_pair_same_tailnet: bool,
     pub active_client_count: u32,
@@ -317,6 +361,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_audio_privacy_mode() -> String {
+    "off".to_string()
+}
+
 fn default_role_host() -> AppRole {
     AppRole::Host
 }
@@ -333,6 +381,18 @@ pub struct AppConfig {
     pub host_ensure_only_display: bool,
     pub host_headless_mode: bool,
     pub host_privacy_blackout: bool,
+    #[serde(default)]
+    pub host_strict_privacy_mode: bool,
+    #[serde(default)]
+    pub host_mute_audio: bool,
+    #[serde(default = "default_true")]
+    pub host_mute_prefer_virtual_sink: bool,
+    #[serde(default)]
+    pub host_lock_on_disconnect: bool,
+    #[serde(default)]
+    pub host_lock_on_disconnect_delay_secs: u32,
+    #[serde(default)]
+    pub host_block_local_input: bool,
     #[serde(default = "default_true")]
     pub auto_pair_same_tailnet: bool,
     pub host_listen_port: u16,
@@ -354,6 +414,12 @@ impl Default for AppConfig {
             host_ensure_only_display: true,
             host_headless_mode: true,
             host_privacy_blackout: false,
+            host_strict_privacy_mode: false,
+            host_mute_audio: false,
+            host_mute_prefer_virtual_sink: true,
+            host_lock_on_disconnect: false,
+            host_lock_on_disconnect_delay_secs: 0,
+            host_block_local_input: false,
             auto_pair_same_tailnet: true,
             host_listen_port: 47989,
             client_cert_path: None,

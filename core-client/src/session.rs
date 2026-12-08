@@ -562,6 +562,26 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
     let shutdown_identity = gs.identity.clone();
     let shutdown_pinned_cert = req.pinned_server_cert_pem.clone();
 
+    let privacy_in_flight = Arc::new(AtomicBool::new(false));
+    let privacy_host_ip = req.host_ip.clone();
+    let privacy_host_name = req.host_name.clone();
+    let privacy_https_port = gs.https_port;
+    let privacy_identity = gs.identity.clone();
+    let privacy_pinned_cert = req.pinned_server_cert_pem.clone();
+
+    let lock_in_flight = Arc::new(AtomicBool::new(false));
+    let lock_host_ip = req.host_ip.clone();
+    let lock_host_name = req.host_name.clone();
+    let lock_https_port = gs.https_port;
+    let lock_identity = gs.identity.clone();
+    let lock_pinned_cert = req.pinned_server_cert_pem.clone();
+
+    let initial_privacy_host_ip = req.host_ip.clone();
+    let initial_privacy_host_name = req.host_name.clone();
+    let initial_privacy_https_port = gs.https_port;
+    let initial_privacy_identity = gs.identity.clone();
+    let initial_privacy_pinned_cert = req.pinned_server_cert_pem.clone();
+
     let window = Arc::new(spawn_stream_window(
         StreamWindowConfig {
             title: format!("PrismDesk — {} ({})", req.host_name, req.app_name),
@@ -596,6 +616,125 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
                     .spawn(stop_limelight_serialized)
                     .ok();
             }
+        }),
+        Arc::new(move |target_enable: bool| {
+            if privacy_in_flight.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let in_flight = privacy_in_flight.clone();
+            let host_ip = privacy_host_ip.clone();
+            let host_name = privacy_host_name.clone();
+            let identity = privacy_identity.clone();
+            let pinned_cert = privacy_pinned_cert.clone();
+            let https_port = privacy_https_port;
+
+            thread::Builder::new()
+                .name("prismdesk-hud-remote-privacy".to_string())
+                .spawn(move || {
+                    let update = crate::gamestream::RemotePrivacyUpdate::all(target_enable);
+                    let result = crate::gamestream::set_remote_privacy(
+                        &host_ip,
+                        https_port,
+                        &identity,
+                        pinned_cert.as_deref(),
+                        &update,
+                    );
+                    let (active_opt, supported) = match result {
+                        Ok(resp) => {
+                            emit_log(
+                                "info",
+                                format!(
+                                    "远端 {} ({}) 隐私模式已{}: blackout={}, mute_mode={}, input_blocked={} ({})",
+                                    host_name,
+                                    host_ip,
+                                    if resp.privacy_active { "开启" } else { "关闭" },
+                                    resp.blackout_active,
+                                    resp.mute_mode,
+                                    resp.input_blocked,
+                                    resp.message
+                                ),
+                            );
+                            (Some(resp.privacy_active), true)
+                        }
+                        Err(err) if err.is_not_found() => {
+                            emit_log(
+                                "warn",
+                                format!(
+                                    "远端 {} ({}) 不支持 /privacy 隐私控制接口: {err}",
+                                    host_name, host_ip
+                                ),
+                            );
+                            (None, false)
+                        }
+                        Err(err) => {
+                            emit_log(
+                                "error",
+                                format!(
+                                    "向 {} ({}) 切换远端隐私模式失败: {err}",
+                                    host_name, host_ip
+                                ),
+                            );
+                            (None, true)
+                        }
+                    };
+                    if let Ok(active) = active_session_slot().lock() {
+                        if let Some(sess) = active.as_ref() {
+                            sess.window.notify_privacy_toggle_result(active_opt, supported);
+                        }
+                    }
+                    in_flight.store(false, Ordering::Release);
+                })
+                .ok();
+        }),
+        Arc::new(move || {
+            if lock_in_flight.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let in_flight = lock_in_flight.clone();
+            let host_ip = lock_host_ip.clone();
+            let host_name = lock_host_name.clone();
+            let identity = lock_identity.clone();
+            let pinned_cert = lock_pinned_cert.clone();
+            let https_port = lock_https_port;
+
+            thread::Builder::new()
+                .name("prismdesk-hud-remote-lock".to_string())
+                .spawn(move || {
+                    let result = crate::gamestream::send_remote_power(
+                        &host_ip,
+                        https_port,
+                        &identity,
+                        pinned_cert.as_deref(),
+                        "lock",
+                        0,
+                    );
+                    let ok = match result {
+                        Ok(resp) => {
+                            emit_log(
+                                "info",
+                                format!(
+                                    "已向 {} ({}) 发送远端锁屏指令: {}",
+                                    host_name, host_ip, resp.message
+                                ),
+                            );
+                            resp.accepted
+                        }
+                        Err(err) => {
+                            emit_log(
+                                "error",
+                                format!("向 {} ({}) 发送远端锁屏指令失败: {err}", host_name, host_ip),
+                            );
+                            false
+                        }
+                    };
+                    if let Ok(active) = active_session_slot().lock() {
+                        if let Some(sess) = active.as_ref() {
+                            sess.window.notify_lock_result(ok);
+                        }
+                    }
+                    in_flight.store(false, Ordering::Release);
+                })
+                .ok();
         }),
         Arc::new(move || {
             if shutdown_in_flight.swap(true, Ordering::AcqRel) {
@@ -805,7 +944,63 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
         .map_err(|e| format!("failed to spawn limelight connection thread: {e}"))?;
 
     match conn_rx.recv_timeout(Duration::from_secs(25)) {
-        Ok(Ok(())) => Ok(session_info),
+        Ok(Ok(())) => {
+            // Best-effort non-blocking initial /privacy status sync so HUD reflects active host privacy immediately.
+            let window_for_privacy = window.clone();
+            thread::Builder::new()
+                .name("prismdesk-hud-privacy-query".to_string())
+                .spawn(move || {
+                    thread::sleep(Duration::from_millis(150));
+                    if window_for_privacy.is_closed() {
+                        return;
+                    }
+                    match crate::gamestream::query_remote_privacy(
+                        &initial_privacy_host_ip,
+                        initial_privacy_https_port,
+                        &initial_privacy_identity,
+                        initial_privacy_pinned_cert.as_deref(),
+                    ) {
+                        Ok(resp) => {
+                            window_for_privacy
+                                .sync_initial_privacy_state(resp.privacy_active, true);
+                            if resp.privacy_active {
+                                emit_log(
+                                    "info",
+                                    format!(
+                                        "检测到 {} ({}) 已处于隐私防窥模式 (blackout={}, mute_mode={}, input_blocked={})",
+                                        initial_privacy_host_name,
+                                        initial_privacy_host_ip,
+                                        resp.blackout_active,
+                                        resp.mute_mode,
+                                        resp.input_blocked
+                                    ),
+                                );
+                            }
+                        }
+                        Err(err) if err.is_not_found() => {
+                            window_for_privacy.sync_initial_privacy_state(false, false);
+                            emit_log(
+                                "debug",
+                                format!(
+                                    "远端 {} ({}) 未提供 /privacy 接口（旧版主机）",
+                                    initial_privacy_host_name, initial_privacy_host_ip
+                                ),
+                            );
+                        }
+                        Err(err) => {
+                            emit_log(
+                                "debug",
+                                format!(
+                                    "查询 {} ({}) 初始隐私状态失败（已忽略）: {err}",
+                                    initial_privacy_host_name, initial_privacy_host_ip
+                                ),
+                            );
+                        }
+                    }
+                })
+                .ok();
+            Ok(session_info)
+        }
         Ok(Err(err)) => {
             window.join();
             Err(err)

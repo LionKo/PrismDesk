@@ -47,6 +47,13 @@ pub enum GameStreamError {
     Cert(#[from] CertError),
 }
 
+impl GameStreamError {
+    /// Returns true if the remote host responded with HTTP 404 (endpoint unsupported).
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, Self::Http { status: 404, .. })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerInfo {
     pub hostname: String,
@@ -110,6 +117,45 @@ pub struct RemotePowerResponse {
     pub action: String,
     pub accepted: bool,
     pub delay_secs: u32,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemotePrivacyUpdate {
+    pub blackout: Option<bool>,
+    pub mute: Option<bool>,
+    pub block_input: Option<bool>,
+    pub lock_on_disconnect: Option<bool>,
+    pub all: Option<bool>,
+}
+
+impl RemotePrivacyUpdate {
+    pub fn all(enabled: bool) -> Self {
+        Self {
+            all: Some(enabled),
+            ..Self::default()
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.blackout.is_none()
+            && self.mute.is_none()
+            && self.block_input.is_none()
+            && self.lock_on_disconnect.is_none()
+            && self.all.is_none()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemotePrivacyResponse {
+    pub privacy_active: bool,
+    pub blackout_active: bool,
+    pub blackout_ready: bool,
+    pub mute_active: bool,
+    pub mute_mode: String,
+    pub client_audio_preserved: bool,
+    pub input_blocked: bool,
+    pub lock_on_disconnect: bool,
     pub message: String,
 }
 
@@ -611,6 +657,56 @@ impl GameStreamClient {
             Err(err) => return Err(err),
         };
         parse_remote_power_xml(&xml, canonical, effective_delay)
+    }
+
+    /// Queries current host remote privacy status via mTLS HTTPS `GET /privacy`.
+    pub fn query_remote_privacy(&self) -> Result<RemotePrivacyResponse, GameStreamError> {
+        self.send_privacy_request(None)
+    }
+
+    /// Updates remote host privacy controls live via mTLS HTTPS `GET /privacy?...`.
+    pub fn set_remote_privacy(
+        &self,
+        update: &RemotePrivacyUpdate,
+    ) -> Result<RemotePrivacyResponse, GameStreamError> {
+        self.send_privacy_request(Some(update))
+    }
+
+    fn send_privacy_request(
+        &self,
+        update: Option<&RemotePrivacyUpdate>,
+    ) -> Result<RemotePrivacyResponse, GameStreamError> {
+        let uuid = random_uuid_v4();
+        let path = build_remote_privacy_path(&self.identity.unique_id, &uuid, update);
+        let xml = match self.https_get(&path, self.io_timeout) {
+            Ok(body) => body,
+            Err(GameStreamError::Http { status: 404, .. }) => {
+                return Err(GameStreamError::Http {
+                    status: 404,
+                    message: "remote host does not support /privacy (legacy Apollo/Sunshine host)"
+                        .to_string(),
+                });
+            }
+            Err(GameStreamError::Http { status, message }) => {
+                let status_msg = extract_xml_attr(&message, "status_message")
+                    .map(|s| decode_xml_entities(s.trim()))
+                    .filter(|s| !s.is_empty());
+                let detail = status_msg.unwrap_or_else(|| {
+                    let trimmed = message.trim();
+                    if trimmed.is_empty() {
+                        format!("host rejected remote privacy request with HTTP {status}")
+                    } else {
+                        trimmed.to_string()
+                    }
+                });
+                return Err(GameStreamError::Http {
+                    status,
+                    message: detail,
+                });
+            }
+            Err(err) => return Err(err),
+        };
+        parse_remote_privacy_xml(&xml)
     }
 
     fn connect_tcp(&self, port: u16, io_timeout: Duration) -> Result<TcpStream, GameStreamError> {
@@ -1202,6 +1298,176 @@ pub fn send_remote_power(
         .map_err(|e| e.to_string())
 }
 
+fn parse_xml_bool(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes"
+    )
+}
+
+/// Builds the `/privacy` request path & query string for status queries or live updates.
+pub fn build_remote_privacy_path(
+    unique_id: &str,
+    uuid: &str,
+    update: Option<&RemotePrivacyUpdate>,
+) -> String {
+    let mut params: Vec<String> = Vec::new();
+    if let Some(u) = update {
+        if let Some(v) = u.blackout {
+            params.push(format!("blackout={}", if v { 1 } else { 0 }));
+        }
+        if let Some(v) = u.mute {
+            params.push(format!("mute={}", if v { 1 } else { 0 }));
+        }
+        if let Some(v) = u.block_input {
+            params.push(format!("block_input={}", if v { 1 } else { 0 }));
+        }
+        if let Some(v) = u.lock_on_disconnect {
+            params.push(format!("lock_on_disconnect={}", if v { 1 } else { 0 }));
+        }
+        if let Some(v) = u.all {
+            params.push(format!("all={}", if v { 1 } else { 0 }));
+        }
+    }
+    params.push(format!("uniqueid={}", url_encode(unique_id)));
+    params.push(format!("uuid={}", url_encode(uuid)));
+    format!("/privacy?{}", params.join("&"))
+}
+
+/// Parses PrismDesk `/privacy` XML response into a structured `RemotePrivacyResponse`.
+pub fn parse_remote_privacy_xml(xml: &str) -> Result<RemotePrivacyResponse, GameStreamError> {
+    if let Some(code_str) = extract_xml_attr(xml, "status_code") {
+        if let Ok(code) = code_str.trim().parse::<i32>() {
+            if code == 404 {
+                let msg = extract_xml_attr(xml, "status_message")
+                    .map(|s| decode_xml_entities(s.trim()))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        "remote host does not support /privacy (legacy Apollo/Sunshine host)"
+                            .to_string()
+                    });
+                return Err(GameStreamError::Http {
+                    status: 404,
+                    message: msg,
+                });
+            }
+            if code != 200 {
+                let msg = extract_xml_attr(xml, "status_message")
+                    .map(|s| decode_xml_entities(s.trim()))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "host rejected remote privacy request".to_string());
+                return Err(GameStreamError::Xml(format!(
+                    "status_code={code}: {msg}"
+                )));
+            }
+        }
+    }
+
+    let privacy_active = match extract_xml_tag(xml, "privacy_active") {
+        Some(raw) => parse_xml_bool(&raw),
+        None => {
+            return Err(GameStreamError::Xml(
+                "missing <privacy_active> in /privacy response".to_string(),
+            ));
+        }
+    };
+
+    let blackout_active = extract_xml_tag(xml, "blackout_active")
+        .map(|s| parse_xml_bool(&s))
+        .unwrap_or(false);
+    let blackout_ready = extract_xml_tag(xml, "blackout_ready")
+        .map(|s| parse_xml_bool(&s))
+        .unwrap_or(false);
+    let mute_active = extract_xml_tag(xml, "mute_active")
+        .map(|s| parse_xml_bool(&s))
+        .unwrap_or(false);
+    let mute_mode = extract_xml_tag(xml, "mute_mode")
+        .map(|s| decode_xml_entities(s.trim()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "off".to_string());
+    let client_audio_preserved = extract_xml_tag(xml, "client_audio_preserved")
+        .map(|s| parse_xml_bool(&s))
+        .unwrap_or(false);
+    let input_blocked = extract_xml_tag(xml, "input_blocked")
+        .map(|s| parse_xml_bool(&s))
+        .unwrap_or(false);
+    let lock_on_disconnect = extract_xml_tag(xml, "lock_on_disconnect")
+        .map(|s| parse_xml_bool(&s))
+        .unwrap_or(false);
+    let message = extract_xml_tag(xml, "message")
+        .map(|s| decode_xml_entities(s.trim()))
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            extract_xml_attr(xml, "status_message")
+                .map(|s| decode_xml_entities(s.trim()))
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default();
+
+    Ok(RemotePrivacyResponse {
+        privacy_active,
+        blackout_active,
+        blackout_ready,
+        mute_active,
+        mute_mode,
+        client_audio_preserved,
+        input_blocked,
+        lock_on_disconnect,
+        message,
+    })
+}
+
+/// Queries remote privacy status (`GET /privacy`) on a paired PrismDesk host over pinned mTLS HTTPS.
+pub fn query_remote_privacy(
+    host_ip: &str,
+    https_port: u16,
+    identity: &ClientIdentity,
+    pinned_server_cert_pem: Option<&str>,
+) -> Result<RemotePrivacyResponse, GameStreamError> {
+    let effective_https_port = if https_port == 0 {
+        DEFAULT_HTTPS_PORT
+    } else {
+        https_port
+    };
+    let effective_http_port = effective_https_port
+        .checked_add(5)
+        .unwrap_or(DEFAULT_HTTP_PORT);
+    let client = GameStreamClient::new(
+        host_ip,
+        effective_http_port,
+        effective_https_port,
+        identity.clone(),
+        pinned_server_cert_pem,
+    )?;
+    client.query_remote_privacy()
+}
+
+/// Updates remote privacy settings (`GET /privacy?...`) on a paired PrismDesk host over pinned mTLS HTTPS.
+pub fn set_remote_privacy(
+    host_ip: &str,
+    https_port: u16,
+    identity: &ClientIdentity,
+    pinned_server_cert_pem: Option<&str>,
+    update: &RemotePrivacyUpdate,
+) -> Result<RemotePrivacyResponse, GameStreamError> {
+    let effective_https_port = if https_port == 0 {
+        DEFAULT_HTTPS_PORT
+    } else {
+        https_port
+    };
+    let effective_http_port = effective_https_port
+        .checked_add(5)
+        .unwrap_or(DEFAULT_HTTP_PORT);
+    let client = GameStreamClient::new(
+        host_ip,
+        effective_http_port,
+        effective_https_port,
+        identity.clone(),
+        pinned_server_cert_pem,
+    )?;
+    client.set_remote_privacy(update)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1251,5 +1517,83 @@ mod tests {
 
         let missing_accepted = r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"></root>"#;
         assert!(parse_remote_power_xml(missing_accepted, "shutdown", 5).is_err());
+    }
+
+    #[test]
+    fn builds_remote_privacy_query_paths_cleanly() {
+        let query_only = build_remote_privacy_path("0123456789abcdef", "uuid-1", None);
+        assert_eq!(query_only, "/privacy?uniqueid=0123456789abcdef&uuid=uuid-1");
+
+        let all_on = build_remote_privacy_path(
+            "0123456789abcdef",
+            "uuid-2",
+            Some(&RemotePrivacyUpdate::all(true)),
+        );
+        assert_eq!(
+            all_on,
+            "/privacy?all=1&uniqueid=0123456789abcdef&uuid=uuid-2"
+        );
+
+        let selective = build_remote_privacy_path(
+            "0123456789abcdef",
+            "uuid-3",
+            Some(&RemotePrivacyUpdate {
+                blackout: Some(true),
+                mute: Some(true),
+                block_input: Some(false),
+                lock_on_disconnect: Some(true),
+                all: None,
+            }),
+        );
+        assert_eq!(
+            selective,
+            "/privacy?blackout=1&mute=1&block_input=0&lock_on_disconnect=1&uniqueid=0123456789abcdef&uuid=uuid-3"
+        );
+    }
+
+    #[test]
+    fn parses_remote_privacy_xml_active_inactive_and_errors() {
+        let active_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<root status_code="200">
+  <privacy_active>1</privacy_active>
+  <blackout_active>1</blackout_active>
+  <blackout_ready>1</blackout_ready>
+  <mute_active>1</mute_active>
+  <mute_mode>virtual_sink</mute_mode>
+  <client_audio_preserved>1</client_audio_preserved>
+  <input_blocked>1</input_blocked>
+  <lock_on_disconnect>1</lock_on_disconnect>
+  <message>隐私防窥模式已开启 &amp; 音频已切换至虚拟声卡</message>
+</root>"#;
+        let parsed = parse_remote_privacy_xml(active_xml).unwrap();
+        assert!(parsed.privacy_active);
+        assert!(parsed.blackout_active);
+        assert!(parsed.blackout_ready);
+        assert!(parsed.mute_active);
+        assert_eq!(parsed.mute_mode, "virtual_sink");
+        assert!(parsed.client_audio_preserved);
+        assert!(parsed.input_blocked);
+        assert!(parsed.lock_on_disconnect);
+        assert_eq!(parsed.message, "隐私防窥模式已开启 & 音频已切换至虚拟声卡");
+
+        let inactive_xml = r#"<root status_code="200"><privacy_active>0</privacy_active><blackout_active>0</blackout_active><blackout_ready>0</blackout_ready><mute_active>0</mute_active><mute_mode>off</mute_mode><client_audio_preserved>0</client_audio_preserved><input_blocked>0</input_blocked><lock_on_disconnect>0</lock_on_disconnect><message>隐私模式已关闭</message></root>"#;
+        let parsed_off = parse_remote_privacy_xml(inactive_xml).unwrap();
+        assert!(!parsed_off.privacy_active);
+        assert!(!parsed_off.blackout_active);
+        assert_eq!(parsed_off.mute_mode, "off");
+        assert_eq!(parsed_off.message, "隐私模式已关闭");
+
+        let not_found_xml = r#"<root status_code="404" status_message="Not Found"></root>"#;
+        let err_404 = parse_remote_privacy_xml(not_found_xml).unwrap_err();
+        assert!(err_404.is_not_found());
+
+        let forbidden_xml = r#"<root status_code="403" status_message="Client certificate not paired"></root>"#;
+        let err_403 = parse_remote_privacy_xml(forbidden_xml).unwrap_err();
+        assert!(!err_403.is_not_found());
+        assert!(err_403.to_string().contains("403"));
+        assert!(err_403.to_string().contains("Client certificate not paired"));
+
+        let missing_tag = r#"<root status_code="200"><message>ok</message></root>"#;
+        assert!(parse_remote_privacy_xml(missing_tag).is_err());
     }
 }

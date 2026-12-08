@@ -161,6 +161,7 @@ pub fn run() {
             host_ipc::reject_incoming_pair,
             host_ipc::get_pending_pair_requests,
             host_ipc::set_host_privacy_mode,
+            host_ipc::update_host_privacy_policy,
             host_ipc::set_host_auto_pair_same_tailnet,
             // Unified Config, Unified Log Center & System Tray
             config::get_app_config,

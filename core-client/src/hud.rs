@@ -95,6 +95,10 @@ pub struct HudState {
     pub is_fullscreen: bool,
     pub capture_sys_keys: bool,
     pub status_text: String,
+    pub privacy_active: bool,
+    pub privacy_supported: bool,
+    pub privacy_feedback: Option<(String, u64)>,
+    pub lock_feedback: Option<(String, u64)>,
     previous_visible_mode: HudVisibilityMode,
     collapse_deadline_ms: Option<u64>,
     shutdown_confirm_until_ms: Option<u64>,
@@ -132,6 +136,10 @@ impl HudState {
             is_fullscreen,
             capture_sys_keys,
             status_text: "连接中...".to_string(),
+            privacy_active: false,
+            privacy_supported: true,
+            privacy_feedback: None,
+            lock_feedback: None,
             previous_visible_mode: HudVisibilityMode::AutoHide,
             collapse_deadline_ms: Some(HUD_INITIAL_PEEK_MS),
             shutdown_confirm_until_ms: None,
@@ -205,6 +213,64 @@ impl HudState {
     pub fn set_shutdown_feedback(&mut self, label: impl Into<String>, now_ms: u64) {
         self.shutdown_confirm_until_ms = None;
         self.shutdown_feedback = Some((label.into(), now_ms.saturating_add(HUD_FEEDBACK_MS)));
+    }
+
+    /// Returns the active label to display on the Remote Privacy button.
+    pub fn privacy_button_label(&self) -> &str {
+        if let Some((ref label, _)) = self.privacy_feedback {
+            label.as_str()
+        } else if self.privacy_active {
+            "隐私中"
+        } else {
+            "隐私"
+        }
+    }
+
+    /// Sets a brief status label on the Privacy button (e.g., `"隐私开"`, `"隐私关"`, `"不支持"`, `"失败"`).
+    pub fn set_privacy_feedback(&mut self, label: impl Into<String>, now_ms: u64) {
+        self.privacy_feedback = Some((label.into(), now_ms.saturating_add(HUD_FEEDBACK_MS)));
+    }
+
+    /// Applies a host-confirmed privacy active state and optionally displays brief badge feedback.
+    pub fn apply_privacy_state(&mut self, active: bool, show_feedback: bool, now_ms: u64) {
+        self.privacy_supported = true;
+        self.privacy_active = active;
+        if show_feedback {
+            self.set_privacy_feedback(if active { "隐私开" } else { "隐私关" }, now_ms);
+        }
+    }
+
+    /// Marks the remote host as not supporting `/privacy` (HTTP 404) and optionally shows `"不支持"`.
+    pub fn mark_privacy_unsupported(&mut self, show_feedback: bool, now_ms: u64) {
+        self.privacy_supported = false;
+        self.privacy_active = false;
+        if show_feedback {
+            self.set_privacy_feedback("不支持", now_ms);
+        }
+    }
+
+    /// Returns the active label to display on the Remote Lock button.
+    pub fn lock_button_label(&self) -> &str {
+        if let Some((ref label, _)) = self.lock_feedback {
+            label.as_str()
+        } else {
+            "锁屏"
+        }
+    }
+
+    /// Sets a brief status label on the Remote Lock button (e.g., `"已锁屏"` / `"失败"`).
+    pub fn set_lock_feedback(&mut self, label: impl Into<String>, now_ms: u64) {
+        self.lock_feedback = Some((label.into(), now_ms.saturating_add(HUD_FEEDBACK_MS)));
+    }
+
+    /// Briefly expands the HUD in `AutoHide` mode to display hotkey/action feedback without overriding `Hidden`.
+    pub fn peek_for_feedback(&mut self, now_ms: u64) {
+        if self.mode == HudVisibilityMode::AutoHide {
+            self.expanded = true;
+            if !self.hovered && self.shutdown_confirm_until_ms.is_none() {
+                self.collapse_deadline_ms = Some(now_ms.saturating_add(HUD_FEEDBACK_MS));
+            }
+        }
     }
 
     /// Resets the initial peek timer (e.g., when the stream connects / first frame appears).
@@ -426,6 +492,22 @@ impl HudState {
             }
         }
 
+        // Expire brief privacy feedback badge
+        if let Some((_, until)) = self.privacy_feedback {
+            if now_ms > until {
+                self.privacy_feedback = None;
+                needs_repaint = true;
+            }
+        }
+
+        // Expire brief lock feedback badge
+        if let Some((_, until)) = self.lock_feedback {
+            if now_ms > until {
+                self.lock_feedback = None;
+                needs_repaint = true;
+            }
+        }
+
         // Top-center edge dwell restore while completely Hidden (works even if cursor is held still)
         if self.mode == HudVisibilityMode::Hidden {
             if !cursor_in_top_edge {
@@ -469,6 +551,8 @@ impl HudState {
 pub enum HudButton {
     Fullscreen,
     MouseMode,
+    Privacy,
+    Lock,
     Shutdown,
     Pin,
     Hide,
@@ -483,6 +567,8 @@ pub struct HudLayout {
     pub pill_bottom: i32,
     pub btn_fullscreen: (i32, i32, i32, i32),
     pub btn_mouse: (i32, i32, i32, i32),
+    pub btn_privacy: (i32, i32, i32, i32),
+    pub btn_lock: (i32, i32, i32, i32),
     pub btn_shutdown: (i32, i32, i32, i32),
     pub btn_pin: (i32, i32, i32, i32),
     pub btn_hide: (i32, i32, i32, i32),
@@ -494,7 +580,7 @@ fn scale_px(logical: i32, scale: f32) -> i32 {
 }
 
 impl HudLayout {
-    pub const PILL_WIDTH: i32 = 420;
+    pub const PILL_WIDTH: i32 = 528;
     pub const PILL_HEIGHT: i32 = 32;
     pub const TOP_MARGIN: i32 = 6;
 
@@ -514,7 +600,7 @@ impl HudLayout {
     pub fn compute_scaled(client_width: i32, scale: f32) -> Self {
         let s = scale.clamp(1.0, 2.5);
         let desired_w = scale_px(Self::PILL_WIDTH, s);
-        let min_w = scale_px(360, s);
+        let min_w = scale_px(460, s);
         let margin_x = scale_px(24, s);
         let width = desired_w.min((client_width - margin_x).max(min_w));
         let height = scale_px(Self::PILL_HEIGHT, s);
@@ -580,6 +666,8 @@ impl HudLayout {
         let hide_w = scale_px(38, scale);
         let pin_w = scale_px(38, scale);
         let shut_w = scale_px(62, scale);
+        let lock_w = scale_px(44, scale);
+        let priv_w = scale_px(50, scale);
         let mouse_w = scale_px(46, scale);
         let fs_w = scale_px(40, scale);
         let gap = scale_px(5, scale);
@@ -597,7 +685,13 @@ impl HudLayout {
         let shut_r = pin_l - gap;
         let shut_l = shut_r - shut_w;
 
-        let mouse_r = shut_l - gap;
+        let lock_r = shut_l - gap;
+        let lock_l = lock_r - lock_w;
+
+        let priv_r = lock_l - gap;
+        let priv_l = priv_r - priv_w;
+
+        let mouse_r = priv_l - gap;
         let mouse_l = mouse_r - mouse_w;
 
         let fs_r = mouse_l - gap;
@@ -610,6 +704,8 @@ impl HudLayout {
             pill_bottom: bottom,
             btn_fullscreen: (fs_l, btn_top, fs_r, btn_bottom),
             btn_mouse: (mouse_l, btn_top, mouse_r, btn_bottom),
+            btn_privacy: (priv_l, btn_top, priv_r, btn_bottom),
+            btn_lock: (lock_l, btn_top, lock_r, btn_bottom),
             btn_shutdown: (shut_l, btn_top, shut_r, btn_bottom),
             btn_pin: (pin_l, btn_top, pin_r, btn_bottom),
             btn_hide: (hide_l, btn_top, hide_r, btn_bottom),
@@ -630,6 +726,10 @@ impl HudLayout {
             Some(HudButton::Pin)
         } else if point_in_rect(x, y, self.btn_shutdown) {
             Some(HudButton::Shutdown)
+        } else if point_in_rect(x, y, self.btn_lock) {
+            Some(HudButton::Lock)
+        } else if point_in_rect(x, y, self.btn_privacy) {
+            Some(HudButton::Privacy)
         } else if point_in_rect(x, y, self.btn_mouse) {
             Some(HudButton::MouseMode)
         } else if point_in_rect(x, y, self.btn_fullscreen) {
@@ -823,6 +923,11 @@ unsafe fn paint_expanded_pill(
     let pin_active_bg = COLORREF(0x00423117); // subtle cyan-tinted dark surface
     let pin_active_border = COLORREF(0x008A7422);
 
+    let privacy_active_bg = COLORREF(0x00263A17); // deep emerald-obsidian surface
+    let privacy_active_hover_bg = COLORREF(0x00304B1D);
+    let privacy_active_border = COLORREF(0x004E9A2E);
+    let privacy_active_fg = COLORREF(0x0088EF6E); // crisp mint-emerald
+
     let danger_bg = COLORREF(0x00261D42); // deep crimson surface
     let danger_hover_bg = COLORREF(0x0032245C);
     let danger_border = COLORREF(0x003E3175);
@@ -835,6 +940,7 @@ unsafe fn paint_expanded_pill(
 
     let text_primary = COLORREF(0x00F5F0EB); // crisp off-white
     let text_secondary = COLORREF(0x00C9BCB0); // muted slate-white
+    let text_muted = COLORREF(0x0085786D); // dimmed unsupported slate
 
     let rc = RECT {
         left: 0,
@@ -990,6 +1096,60 @@ unsafe fn paint_expanded_pill(
         if m_hov { btn_hover_border } else { btn_border },
         if state.absolute_mouse {
             accent_cyan
+        } else {
+            text_secondary
+        },
+    );
+
+    // Remote Privacy toggle (blackout / host mute / local input guard)
+    let priv_hov = hovered == Some(HudButton::Privacy);
+    let (priv_fill, priv_outline, priv_fg) = if state.privacy_active {
+        (
+            if priv_hov {
+                privacy_active_hover_bg
+            } else {
+                privacy_active_bg
+            },
+            privacy_active_border,
+            privacy_active_fg,
+        )
+    } else if !state.privacy_supported {
+        (
+            if priv_hov { btn_hover_bg } else { btn_bg },
+            btn_border,
+            text_muted,
+        )
+    } else {
+        (
+            if priv_hov { btn_hover_bg } else { btn_bg },
+            if priv_hov { btn_hover_border } else { btn_border },
+            if priv_hov { text_primary } else { text_secondary },
+        )
+    };
+    draw_btn(
+        layout.btn_privacy,
+        state.privacy_button_label(),
+        priv_fill,
+        priv_outline,
+        priv_fg,
+    );
+
+    // Remote Lock workstation button
+    let lock_hov = hovered == Some(HudButton::Lock);
+    let lock_ok_feedback = state
+        .lock_feedback
+        .as_ref()
+        .map(|(lbl, _)| lbl == "已锁屏")
+        .unwrap_or(false);
+    draw_btn(
+        layout.btn_lock,
+        state.lock_button_label(),
+        if lock_hov { btn_hover_bg } else { btn_bg },
+        if lock_hov { btn_hover_border } else { btn_border },
+        if lock_ok_feedback {
+            accent_cyan
+        } else if lock_hov {
+            text_primary
         } else {
             text_secondary
         },
@@ -1268,6 +1428,8 @@ mod tests {
         let buttons = [
             (local.btn_fullscreen, HudButton::Fullscreen),
             (local.btn_mouse, HudButton::MouseMode),
+            (local.btn_privacy, HudButton::Privacy),
+            (local.btn_lock, HudButton::Lock),
             (local.btn_shutdown, HudButton::Shutdown),
             (local.btn_pin, HudButton::Pin),
             (local.btn_hide, HudButton::Hide),
@@ -1302,7 +1464,74 @@ mod tests {
 
         // High-DPI scaling (1.5x)
         let scaled = HudLayout::compute_scaled(2560, 1.5);
-        assert_eq!(scaled.pill_right - scaled.pill_left, 630);
+        assert_eq!(scaled.pill_right - scaled.pill_left, 792);
         assert_eq!(scaled.pill_bottom - scaled.pill_top, 48);
+    }
+
+    #[test]
+    fn privacy_and_lock_feedback_badges_update_and_expire_cleanly() {
+        let mut state = sample_state();
+        assert!(!state.privacy_active);
+        assert!(state.privacy_supported);
+        assert_eq!(state.privacy_button_label(), "隐私");
+        assert_eq!(state.lock_button_label(), "锁屏");
+
+        // Enable privacy with brief badge feedback (hovering keeps pill expanded during test)
+        state.hovered = true;
+        state.apply_privacy_state(true, true, 1_000);
+        assert!(state.privacy_active);
+        assert!(state.privacy_supported);
+        assert_eq!(state.privacy_button_label(), "隐私开");
+
+        // Still showing feedback right at deadline
+        let (_, repaint) = state.tick(1_000 + HUD_FEEDBACK_MS, true, false);
+        assert!(!repaint);
+        assert_eq!(state.privacy_button_label(), "隐私开");
+
+        // Expires after HUD_FEEDBACK_MS -> settles on steady "隐私中"
+        let (_, repaint) = state.tick(1_000 + HUD_FEEDBACK_MS + 1, true, false);
+        assert!(repaint);
+        assert!(state.privacy_feedback.is_none());
+        assert_eq!(state.privacy_button_label(), "隐私中");
+
+        // Disable privacy with feedback -> expires back to "隐私"
+        state.apply_privacy_state(false, true, 5_000);
+        assert!(!state.privacy_active);
+        assert_eq!(state.privacy_button_label(), "隐私关");
+        let (_, repaint) = state.tick(5_000 + HUD_FEEDBACK_MS + 1, true, false);
+        assert!(repaint);
+        assert_eq!(state.privacy_button_label(), "隐私");
+
+        // Legacy 404 host flips privacy_supported = false and shows "不支持"
+        state.mark_privacy_unsupported(true, 9_000);
+        assert!(!state.privacy_supported);
+        assert!(!state.privacy_active);
+        assert_eq!(state.privacy_button_label(), "不支持");
+        let (_, repaint) = state.tick(9_000 + HUD_FEEDBACK_MS + 1, true, false);
+        assert!(repaint);
+        assert!(state.privacy_feedback.is_none());
+        assert_eq!(state.privacy_button_label(), "隐私");
+
+        // Lock button feedback ("已锁屏") and expiry
+        state.set_lock_feedback("已锁屏", 12_000);
+        assert_eq!(state.lock_button_label(), "已锁屏");
+        let (_, repaint) = state.tick(12_000 + HUD_FEEDBACK_MS + 1, true, false);
+        assert!(repaint);
+        assert!(state.lock_feedback.is_none());
+        assert_eq!(state.lock_button_label(), "锁屏");
+
+        // Peek for feedback expands collapsed AutoHide pill, but respects Hidden mode
+        state.hovered = false;
+        state.expanded = false;
+        assert_eq!(state.visual_state(), HudVisualState::CollapsedTab);
+        state.peek_for_feedback(20_000);
+        assert_eq!(state.visual_state(), HudVisualState::Expanded);
+        let (vis_changed, _) = state.tick(20_000 + HUD_FEEDBACK_MS, false, false);
+        assert!(vis_changed);
+        assert_eq!(state.visual_state(), HudVisualState::CollapsedTab);
+
+        state.hide_explicitly();
+        state.peek_for_feedback(25_000);
+        assert_eq!(state.visual_state(), HudVisualState::Hidden);
     }
 }

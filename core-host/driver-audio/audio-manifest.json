@@ -1,0 +1,33 @@
+{
+  "schema_version": "1.0.0",
+  "component": "prismdesk-virtual-audio",
+  "purpose": "Host local mute while preserving remote client audio via WASAPI Loopback",
+  "default_driver_family": "Steam Streaming Speakers (Microsoft WHQL Signed)",
+  "hardware_id": "ROOT\\SteamStreamingSpeakers",
+  "device_class": "MEDIA",
+  "class_guid": "{4d36e96c-e325-11ce-bfc1-08002be10318}",
+  "compatible_existing_sinks": [
+    "Steam Streaming Speakers",
+    "VB-Audio Virtual Cable",
+    "CABLE Input",
+    "VoiceMeeter",
+    "Virtual Audio Driver",
+    "PrismDesk Virtual Audio"
+  ],
+  "personal_use_policy": {
+    "reuse_existing_healthy_sink": true,
+    "require_windows_trusted_whql_signature": true,
+    "silent_root_cert_import": false,
+    "ownership_manifest_path": "%ProgramData%\\PrismDesk\\audio-ownership.json"
+  },
+  "recovery_policy": {
+    "restore_default_endpoint_on_disconnect": true,
+    "restore_default_endpoint_on_drop": true,
+    "fallback_mode_without_sink": "endpoint_mute"
+  },
+  "expected_payload_files": [
+    "SteamStreamingSpeakers.inf",
+    "SteamStreamingSpeakers.cat",
+    "SteamStreamingSpeakers.sys"
+  ]
+}

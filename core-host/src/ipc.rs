@@ -1,6 +1,7 @@
 use crate::cert::{PairedClientRecord, PendingPairRequestInfo};
 use crate::encoder::HostEncoderCapabilities;
 use crate::log_ring::HostLogEntry;
+use crate::privacy::PrivacyPolicyPatch;
 use crate::vda::VirtualDisplayState;
 use crate::HostEngine;
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_audio_privacy_mode() -> String {
+    "off".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostStatusSnapshot {
     pub service_running: bool,
@@ -39,6 +44,28 @@ pub struct HostStatusSnapshot {
     pub privacy_blackout_enabled: bool,
     #[serde(default = "default_true")]
     pub auto_pair_same_tailnet: bool,
+    #[serde(default)]
+    pub strict_privacy_mode: bool,
+    #[serde(default)]
+    pub mute_host_audio: bool,
+    #[serde(default = "default_true")]
+    pub mute_prefer_virtual_sink: bool,
+    #[serde(default)]
+    pub lock_on_disconnect: bool,
+    #[serde(default)]
+    pub lock_on_disconnect_delay_secs: u32,
+    #[serde(default)]
+    pub block_local_input: bool,
+    #[serde(default)]
+    pub local_input_blocked_active: bool,
+    #[serde(default)]
+    pub virtual_audio_detected: bool,
+    #[serde(default)]
+    pub virtual_audio_name: Option<String>,
+    #[serde(default = "default_audio_privacy_mode")]
+    pub audio_privacy_active_mode: String,
+    #[serde(default = "default_true")]
+    pub client_audio_preserved: bool,
     pub vda: VirtualDisplayState,
     pub encoder_caps: HostEncoderCapabilities,
     pub paired_clients: Vec<PairedClientRecord>,
@@ -67,6 +94,26 @@ pub enum IpcRequest {
         enabled: bool,
         ensure_only_display: Option<bool>,
         headless_mode: Option<bool>,
+    },
+    UpdatePrivacyPolicy {
+        #[serde(default)]
+        privacy_blackout_enabled: Option<bool>,
+        #[serde(default)]
+        ensure_only_display: Option<bool>,
+        #[serde(default)]
+        headless_mode: Option<bool>,
+        #[serde(default)]
+        strict_privacy_mode: Option<bool>,
+        #[serde(default)]
+        mute_host_audio: Option<bool>,
+        #[serde(default)]
+        mute_prefer_virtual_sink: Option<bool>,
+        #[serde(default)]
+        lock_on_disconnect: Option<bool>,
+        #[serde(default)]
+        lock_on_disconnect_delay_secs: Option<u32>,
+        #[serde(default)]
+        block_local_input: Option<bool>,
     },
     SetAutoPairSameTailnet {
         enabled: bool,
@@ -368,6 +415,30 @@ pub async fn dispatch_ipc_request(
             engine.set_privacy_blackout(enabled, ensure_only_display, headless_mode);
             IpcEnvelopeResponse::ok(id, IpcResponseData::HostStatus(engine.status_snapshot()))
         }
+        IpcRequest::UpdatePrivacyPolicy {
+            privacy_blackout_enabled,
+            ensure_only_display,
+            headless_mode,
+            strict_privacy_mode,
+            mute_host_audio,
+            mute_prefer_virtual_sink,
+            lock_on_disconnect,
+            lock_on_disconnect_delay_secs,
+            block_local_input,
+        } => {
+            engine.update_privacy_policy(PrivacyPolicyPatch {
+                privacy_blackout_enabled,
+                ensure_only_display,
+                headless_mode,
+                strict_privacy_mode,
+                mute_host_audio,
+                mute_prefer_virtual_sink,
+                lock_on_disconnect,
+                lock_on_disconnect_delay_secs,
+                block_local_input,
+            });
+            IpcEnvelopeResponse::ok(id, IpcResponseData::HostStatus(engine.status_snapshot()))
+        }
         IpcRequest::SetAutoPairSameTailnet { enabled } => {
             engine.set_auto_pair_same_tailnet(enabled);
             IpcEnvelopeResponse::ok(id, IpcResponseData::HostStatus(engine.status_snapshot()))
@@ -595,7 +666,7 @@ mod tests {
         }
         assert!(!engine.is_auto_pair_same_tailnet_enabled());
 
-        // 3. SetPrivacyBlackout roundtrip
+        // 3. SetPrivacyBlackout roundtrip + backwards-compatible persistence
         let resp = send_ipc_request_async(
             &pipe_name,
             IpcRequest::SetPrivacyBlackout {
@@ -612,9 +683,57 @@ mod tests {
                 assert!(st.privacy_blackout_enabled);
                 assert!(st.vda.ensure_only_display);
                 assert!(st.vda.headless_mode);
+                assert!(!st.auto_pair_same_tailnet); // preserved from step 2
             }
             other => panic!("unexpected response: {other:?}"),
         }
+
+        // 3b. UpdatePrivacyPolicy partial update + clamping + persistence
+        let resp = send_ipc_request_async(
+            &pipe_name,
+            IpcRequest::UpdatePrivacyPolicy {
+                privacy_blackout_enabled: None,
+                ensure_only_display: None,
+                headless_mode: Some(false),
+                strict_privacy_mode: Some(true),
+                mute_host_audio: Some(true),
+                mute_prefer_virtual_sink: Some(false),
+                lock_on_disconnect: Some(true),
+                lock_on_disconnect_delay_secs: Some(120),
+                block_local_input: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(resp.ok);
+        match resp.data.unwrap() {
+            IpcResponseData::HostStatus(st) => {
+                assert!(st.privacy_blackout_enabled); // unchanged by None
+                assert!(st.vda.ensure_only_display);
+                assert!(!st.vda.headless_mode);
+                assert!(st.strict_privacy_mode);
+                assert!(st.mute_host_audio);
+                assert!(!st.mute_prefer_virtual_sink);
+                assert!(st.lock_on_disconnect);
+                assert_eq!(st.lock_on_disconnect_delay_secs, 60); // clamped 0..=60
+                assert!(st.block_local_input);
+                assert!(!st.local_input_blocked_active); // idle: never locks local user while no client connected
+                assert_eq!(st.audio_privacy_active_mode, "off");
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        // Verify persisted settings reload cleanly on a fresh HostEngine instance
+        let reloaded_settings = crate::cert::load_host_settings(&tmp);
+        assert!(reloaded_settings.privacy_blackout_enabled);
+        assert!(!reloaded_settings.headless_mode);
+        assert!(reloaded_settings.strict_privacy_mode);
+        assert!(reloaded_settings.mute_host_audio);
+        assert!(!reloaded_settings.mute_prefer_virtual_sink);
+        assert!(reloaded_settings.lock_on_disconnect);
+        assert_eq!(reloaded_settings.lock_on_disconnect_delay_secs, 60);
+        assert!(reloaded_settings.block_local_input);
+        assert!(!reloaded_settings.auto_pair_same_tailnet);
 
         // 3. GetRecentLogs roundtrip
         let resp = send_ipc_request_async(&pipe_name, IpcRequest::GetRecentLogs { limit: 20 })

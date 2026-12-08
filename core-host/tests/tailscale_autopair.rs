@@ -4,6 +4,7 @@ use prismdesk_host::log_ring::HostLogRing;
 use prismdesk_host::nvhttp::{
     build_tls_acceptor, serve_http, serve_https, NvHttpState, TailscaleOwnerVerifier,
 };
+use prismdesk_host::privacy::HostPrivacyCoordinator;
 use prismdesk_host::stream::StreamingSessionManager;
 use prismdesk_host::tailscale_whois::VerifiedTailscalePeer;
 use prismdesk_host::vda::{VirtualDisplayManager, WindowsDisplayBackend};
@@ -138,6 +139,7 @@ fn make_test_state(
     let logs = HostLogRing::new(128, None);
     let sessions = StreamingSessionManager::new(logs.clone());
     let vda = Arc::new(VirtualDisplayManager::new(Arc::new(WindowsDisplayBackend)));
+    let privacy = HostPrivacyCoordinator::new_noop_for_tests(tmp.to_path_buf(), vda.clone(), logs.clone());
 
     NvHttpState {
         hostname: "PrismDesk-AutoPair-Host".to_string(),
@@ -151,6 +153,7 @@ fn make_test_state(
         pairing,
         encoder_caps: evaluate_gpu_encoder_truth("NVIDIA GeForce RTX 4090", vec![]),
         vda,
+        privacy,
         sessions,
         logs,
         pair_wait_timeout_secs: 5,

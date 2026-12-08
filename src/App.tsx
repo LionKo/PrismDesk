@@ -15,6 +15,7 @@ import type {
   ActiveSession,
   AppConfig,
   DevicePresetOverride,
+  HostPrivacyPolicyPatch,
   PairedHost,
   PendingPairRequest,
   PreflightReport,
@@ -44,10 +45,10 @@ import {
   revokePairedHost,
   runPreflightDiagnostics,
   setHostAutoPairSameTailnet,
-  setHostPrivacyMode,
   startHostService,
   stopHostService,
   updateAppConfig,
+  updateHostPrivacyPolicy,
 } from "./lib/tauri";
 import { Sidebar, type NavTab, type ThemeMode } from "./components/Sidebar";
 import { DevicesView } from "./components/DevicesView";
@@ -242,7 +243,7 @@ export function App() {
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [diagLoading, setDiagLoading] = useState(false);
   const [togglingService, setTogglingService] = useState(false);
-  const [togglingPrivacy, setTogglingPrivacy] = useState(false);
+  const [updatingPrivacyPolicy, setUpdatingPrivacyPolicy] = useState(false);
   const [togglingAutoPair, setTogglingAutoPair] = useState(false);
   const [pingingIps, setPingingIps] = useState<Record<string, boolean>>({});
   const [connectingIps, setConnectingIps] = useState<Record<string, boolean>>(
@@ -821,23 +822,41 @@ export function App() {
     [notify, persistConfigPatch, refreshDiagnostics]
   );
 
-  const handleTogglePrivacy = useCallback(
-    async (enabled: boolean) => {
-      setTogglingPrivacy(true);
+  const handleUpdatePrivacyPolicy = useCallback(
+    async (patch: HostPrivacyPolicyPatch, successMessage?: string) => {
+      setUpdatingPrivacyPolicy(true);
       try {
-        const updated = await setHostPrivacyMode(enabled);
+        const updated = await updateHostPrivacyPolicy(patch);
         setHostStatus(updated);
+        setAppConfig((prev) => {
+          if (!prev) return prev;
+          const next: AppConfig = {
+            ...prev,
+            host_privacy_blackout: updated.privacy_blackout_enabled,
+            host_ensure_only_display: updated.ensure_only_display,
+            host_headless_mode: updated.headless_mode,
+            host_strict_privacy_mode: updated.strict_privacy_mode,
+            host_mute_audio: updated.mute_host_audio,
+            host_mute_prefer_virtual_sink: updated.mute_prefer_virtual_sink,
+            host_lock_on_disconnect: updated.lock_on_disconnect,
+            host_lock_on_disconnect_delay_secs:
+              updated.lock_on_disconnect_delay_secs,
+            host_block_local_input: updated.block_local_input,
+          };
+          appConfigRef.current = next;
+          return next;
+        });
         notify(
-          enabled ? "已开启物理屏防窥黑屏" : "已关闭物理屏防窥黑屏",
+          successMessage ?? "已更新远程隐私策略并同步至宿主服务",
           "success"
         );
       } catch (err) {
         notify(
-          `切换防窥模式失败：${err instanceof Error ? err.message : String(err)}`,
+          `更新隐私策略失败：${err instanceof Error ? err.message : String(err)}`,
           "error"
         );
       } finally {
-        setTogglingPrivacy(false);
+        setUpdatingPrivacyPolicy(false);
       }
     },
     [notify]
@@ -1147,14 +1166,11 @@ export function App() {
                 tailscaleStatus={mergedTailscaleStatus}
                 appConfig={appConfig}
                 togglingService={togglingService}
-                togglingPrivacy={togglingPrivacy}
+                updatingPrivacyPolicy={updatingPrivacyPolicy}
                 togglingAutoPair={togglingAutoPair}
                 onToggleAllowRemote={handleSetAllowRemoteControl}
-                onTogglePrivacy={handleTogglePrivacy}
+                onUpdatePrivacyPolicy={handleUpdatePrivacyPolicy}
                 onToggleAutoPair={handleToggleAutoPair}
-                onUpdateVirtualDisplayConfig={(key, value) =>
-                  persistConfigPatch({ [key]: value }, "已更新虚拟显示器配置")
-                }
                 onReviewPendingPair={(req) => setReviewingPairRequest(req)}
                 onPairRejected={(req) => {
                   notify(`已拒绝「${req.client_name}」的配对请求`, "info");

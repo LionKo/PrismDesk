@@ -26,13 +26,19 @@ param(
 
     [string]$VdaDriverSourceDir = '',
 
+    [string]$AudioDriverSourceDir = '',
+
     [string]$OwnershipManifestPath = (Join-Path $env:ProgramData 'PrismDesk\ownership.json'),
+
+    [string]$AudioOwnershipManifestPath = (Join-Path $env:ProgramData 'PrismDesk\audio-ownership.json'),
 
     [switch]$ClientOnly,
 
     [switch]$NoAutoStart,
 
     [switch]$InstallVda,
+
+    [switch]$SkipVirtualAudio,
 
     [switch]$AllowExperimentalSelfSignedCert,
 
@@ -56,6 +62,8 @@ $repoRoot = Split-Path -Parent $installerRoot
 $firewallScript = Join-Path $scriptsDir 'configure-firewall.ps1'
 $installVdaScript = Join-Path $scriptsDir 'install-sudovda.ps1'
 $uninstallVdaScript = Join-Path $scriptsDir 'uninstall-sudovda.ps1'
+$installAudioScript = Join-Path $scriptsDir 'install-virtual-audio.ps1'
+$uninstallAudioScript = Join-Path $scriptsDir 'uninstall-virtual-audio.ps1'
 $runRegPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $runRegName = 'PrismDesk'
 $serviceName = 'PrismDeskService'
@@ -204,6 +212,7 @@ if ($Uninstall) {
         $steps = @(
             "1. Remove HKCU Run auto-start entry '$runRegName' from '$runRegPath' (if present).",
             "2. Invoke uninstall-sudovda.ps1 -OwnershipManifestPath `"$OwnershipManifestPath`" -ServiceName `"$serviceName`" (drain -> DisplaySwitch /extend physical monitor restore -> remove ONLY exact PrismDesk-owned PnP Instance IDs & INFs).",
+            "2b. Invoke uninstall-virtual-audio.ps1 -OwnershipManifestPath `"$AudioOwnershipManifestPath`" (remove ONLY PrismDesk-owned virtual audio instances & INFs).",
             "3. Invoke configure-firewall.ps1 -Action Remove -OwnershipManifestPath `"$OwnershipManifestPath`" (remove ONLY PrismDesk-owned firewall rules).",
             "4. Stop & delete Windows service '$serviceName' ONLY if ownership.json marks service.owned_by_prismdesk=true (currently=$serviceOwned).",
             "5. Remove installation directory `"$InstallDir`".",
@@ -228,6 +237,11 @@ if ($Uninstall) {
     # 2. Drain sessions, restore physical displays, remove owned VDA instances
     if (Test-Path -LiteralPath $uninstallVdaScript -PathType Leaf) {
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $uninstallVdaScript -OwnershipManifestPath $OwnershipManifestPath -ServiceName $serviceName | Out-Null
+    }
+
+    # 2b. Remove ONLY PrismDesk-owned virtual audio instances
+    if (Test-Path -LiteralPath $uninstallAudioScript -PathType Leaf) {
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $uninstallAudioScript -OwnershipManifestPath $AudioOwnershipManifestPath | Out-Null
     }
 
     # 3. Remove owned firewall rules
@@ -307,8 +321,10 @@ $destDesktopExe = Join-Path $InstallDir 'PrismDesk.exe'
 $destServiceExe = Join-Path $InstallDir 'PrismDeskService.exe'
 $destScriptsDir = Join-Path $InstallDir 'scripts'
 $destVdaDir = Join-Path $InstallDir 'driver-vda'
+$destAudioDir = Join-Path $InstallDir 'driver-audio'
 $enableHostService = -not [bool]$ClientOnly
 $enableAutoStart = -not [bool]$NoAutoStart
+$enableVirtualAudio = $enableHostService -and (-not [bool]$SkipVirtualAudio)
 
 $vdaAction = if (-not $enableHostService) {
     'skipped_client_only'
@@ -335,6 +351,7 @@ if ($isDryRun) {
         $plannedSteps += "5. Register Windows service '$serviceName' (`"$destServiceExe`" --service) with start=auto (IPC over \\.\pipe\PrismDeskHostIPC; zero WebUI)."
         $plannedSteps += "6. Apply scoped Windows Firewall rules for `"$destServiceExe`" (TCP 47984,47989,48010; UDP 47998-48000,48002,48010 on Private + Tailscale)."
         $plannedSteps += "7. Virtual Display policy: $vdaAction (existing healthy SudoVDA=$($vdaCheck.healthy))."
+        $plannedSteps += $(if ($enableVirtualAudio) { "7b. Virtual Audio policy: KeepExisting via install-virtual-audio.ps1 (reuses existing virtual sink or installs staged WHQL driver)." } else { "7b. Virtual Audio: skipped (-SkipVirtualAudio)." })
     }
     $plannedSteps += "8. Persist ownership manifest to `"$OwnershipManifestPath`"."
 
@@ -380,7 +397,7 @@ if ($enableHostService) {
     Copy-Item -LiteralPath $serviceSrc -Destination $destServiceExe -Force
 }
 
-foreach ($s in @('deploy-personal.ps1', 'configure-firewall.ps1', 'install-sudovda.ps1', 'uninstall-sudovda.ps1')) {
+foreach ($s in @('deploy-personal.ps1', 'configure-firewall.ps1', 'install-sudovda.ps1', 'uninstall-sudovda.ps1', 'install-virtual-audio.ps1', 'uninstall-virtual-audio.ps1')) {
     $srcScript = Join-Path $scriptsDir $s
     if (Test-Path -LiteralPath $srcScript -PathType Leaf) {
         Copy-Item -LiteralPath $srcScript -Destination (Join-Path $destScriptsDir $s) -Force
@@ -429,6 +446,15 @@ if ($enableHostService) {
         }
     } elseif ($vdaCheck.healthy) {
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installVdaScript -DriverDir $destVdaDir -OwnershipManifestPath $OwnershipManifestPath -ExistingInventoryPolicy KeepExisting | Out-Null
+    }
+
+    # Virtual audio sink: reuse existing healthy sink or install staged WHQL driver
+    if ($enableVirtualAudio -and (Test-Path -LiteralPath $installAudioScript -PathType Leaf)) {
+        if (-not [string]::IsNullOrWhiteSpace($AudioDriverSourceDir) -and (Test-Path -LiteralPath $AudioDriverSourceDir -PathType Container)) {
+            New-Item -ItemType Directory -Path $destAudioDir -Force | Out-Null
+            Copy-Item -Path (Join-Path $AudioDriverSourceDir '*') -Destination $destAudioDir -Recurse -Force
+        }
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installAudioScript -DriverDir $destAudioDir -OwnershipManifestPath $AudioOwnershipManifestPath -ExistingInventoryPolicy KeepExisting | Out-Null
     }
 }
 

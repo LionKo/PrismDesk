@@ -1,24 +1,59 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="none">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="256" y2="256" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#111622"/>
-      <stop offset="100%" stop-color="#0B0E14"/>
+    <linearGradient id="rim" x1="109" y1="5" x2="395" y2="503" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#91B2FF"/>
+      <stop offset=".38" stop-color="#5269CD"/>
+      <stop offset=".72" stop-color="#253B96"/>
+      <stop offset="1" stop-color="#6F82FF"/>
     </linearGradient>
-    <linearGradient id="prism" x1="48" y1="36" x2="208" y2="220" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#67E8F9"/>
-      <stop offset="50%" stop-color="#22D3EE"/>
-      <stop offset="100%" stop-color="#0891B2"/>
+    <linearGradient id="shell" x1="103" y1="24" x2="441" y2="494" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#222E70"/>
+      <stop offset=".5" stop-color="#101643"/>
+      <stop offset="1" stop-color="#263FB2"/>
     </linearGradient>
-    <linearGradient id="facet" x1="128" y1="42" x2="202" y2="206" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#22D3EE" stop-opacity="0.38"/>
-      <stop offset="100%" stop-color="#0E7490" stop-opacity="0.12"/>
+    <radialGradient id="light" cx="312" cy="255" r="229" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#3A63F5" stop-opacity=".78"/>
+      <stop offset="1" stop-color="#3A63F5" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="shadow" cx="253" cy="411" r="176" gradientTransform="matrix(1 0 0 .24 0 312.36)" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#070A2C" stop-opacity=".75"/>
+      <stop offset="1" stop-color="#070A2C" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="side" x1="269" y1="78" x2="399" y2="408" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#D2F5FF"/>
+      <stop offset=".3" stop-color="#749DFF"/>
+      <stop offset=".63" stop-color="#503DDF"/>
+      <stop offset="1" stop-color="#BBA5FF"/>
+    </linearGradient>
+    <linearGradient id="left" x1="153" y1="128" x2="223" y2="356" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#F4FEFF"/>
+      <stop offset=".46" stop-color="#90F0FF"/>
+      <stop offset="1" stop-color="#38B5FF"/>
+    </linearGradient>
+    <linearGradient id="front" x1="188" y1="121" x2="317" y2="382" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#B5F6FF"/>
+      <stop offset=".47" stop-color="#54C7FF"/>
+      <stop offset="1" stop-color="#4D63EE"/>
+    </linearGradient>
+    <linearGradient id="base" x1="116" y1="326" x2="302" y2="419" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#318AF3"/>
+      <stop offset=".53" stop-color="#507BF8"/>
+      <stop offset="1" stop-color="#A096FF"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="220" y1="105" x2="342" y2="424" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#F4FEFF"/>
+      <stop offset=".46" stop-color="#B7E8FF" stop-opacity=".86"/>
+      <stop offset="1" stop-color="#D5B9FF" stop-opacity=".72"/>
     </linearGradient>
   </defs>
-  <rect x="8" y="8" width="240" height="240" rx="52" fill="url(#bg)" stroke="#22D3EE" stroke-opacity="0.28" stroke-width="4"/>
-  <polygon points="128,42 206,192 50,192" fill="url(#facet)" stroke="url(#prism)" stroke-width="8" stroke-linejoin="round"/>
-  <polygon points="128,42 206,192 128,160" fill="#22D3EE" fill-opacity="0.22"/>
-  <line x1="128" y1="42" x2="128" y2="160" stroke="#67E8F9" stroke-width="4" stroke-opacity="0.85"/>
-  <line x1="50" y1="192" x2="128" y2="160" stroke="#22D3EE" stroke-width="4" stroke-opacity="0.65"/>
-  <line x1="206" y1="192" x2="128" y2="160" stroke="#22D3EE" stroke-width="4" stroke-opacity="0.65"/>
-  <circle cx="128" cy="160" r="8" fill="#67E8F9"/>
+  <rect x="12" y="12" width="488" height="488" rx="119" fill="url(#rim)"/>
+  <rect x="17" y="17" width="478" height="478" rx="114" fill="url(#shell)"/>
+  <rect x="17" y="17" width="478" height="478" rx="114" fill="url(#light)"/>
+  <ellipse cx="253" cy="411" rx="176" ry="43" fill="url(#shadow)"/>
+  <path d="M80 355 220 102 308 65 432 385 342 425Z" fill="url(#side)" stroke="url(#edge)" stroke-width="5" stroke-linejoin="round"/>
+  <path d="M220 102 342 425 432 385 377 324Z" fill="#C7A9FF" fill-opacity=".37"/>
+  <path d="M220 102 80 355 342 425Z" fill="url(#front)"/>
+  <path d="M220 102 80 355 211 288Z" fill="url(#left)"/>
+  <path d="M80 355 211 288 342 425Z" fill="url(#base)"/>
+  <path d="M80 355 220 102 342 425 80 355Z" fill="none" stroke="url(#edge)" stroke-width="5" stroke-linejoin="round"/>
 </svg>

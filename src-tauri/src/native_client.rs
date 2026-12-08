@@ -926,6 +926,11 @@ pub fn get_shortcut_cheatsheet() -> Result<Vec<ShortcutItem>, String> {
             action: "切换系统键捕获 (Alt+Tab / Win)".to_string(),
             description: "默认关闭，确保本地切窗顺手；开启后可将 Alt+Tab 与 Win 键发送至远端主机。".to_string(),
         },
+        ShortcutItem {
+            keys: "Ctrl + Alt + Shift + P".to_string(),
+            action: "远程隐私防窥开关（黑屏 / 静音 / 键鼠锁定）".to_string(),
+            description: "一键切换远端物理屏防窥黑屏、被控端静音与本地键鼠输入拦截；物理端可随时按 Ctrl+Alt+Esc 或 Ctrl+Alt+Del 紧急解锁。".to_string(),
+        },
     ])
 }
 
@@ -950,10 +955,11 @@ mod tests {
     }
 
     #[test]
-    fn shortcuts_cover_all_five_left_chord_actions() {
+    fn shortcuts_cover_all_six_chord_actions_including_privacy() {
         let items = get_shortcut_cheatsheet().expect("shortcuts");
-        assert_eq!(items.len(), 5);
+        assert_eq!(items.len(), 6);
         assert!(items.iter().all(|s| s.keys.starts_with("Ctrl + Alt + Shift + ")));
+        assert!(items.iter().any(|s| s.keys == "Ctrl + Alt + Shift + P"));
     }
 
     #[test]

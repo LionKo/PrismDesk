@@ -2,7 +2,8 @@ use crate::cert::{der_to_pem_certificate, sha256_fingerprint_hex, HostIdentity, 
 use crate::encoder::{HostEncoderCapabilities, HostVideoCodec};
 use crate::log_ring::HostLogRing;
 use crate::power::{default_power_executor, PowerAction, PowerExecutor};
-use crate::stream::{StreamSessionConfig, StreamingSessionManager};
+use crate::privacy::{HostPrivacyCoordinator, RemotePrivacyParams};
+use crate::stream::{SessionCleanupReason, StreamSessionConfig, StreamingSessionManager};
 use crate::tailscale_whois::{verify_same_tailscale_owner_live, VerifiedTailscalePeer};
 use crate::vda::VirtualDisplayManager;
 use rustls::client::danger::HandshakeSignatureValid;
@@ -45,6 +46,7 @@ pub struct NvHttpState {
     pub pairing: PairingManager,
     pub encoder_caps: HostEncoderCapabilities,
     pub vda: Arc<VirtualDisplayManager>,
+    pub privacy: Arc<HostPrivacyCoordinator>,
     pub sessions: StreamingSessionManager,
     pub logs: HostLogRing,
     pub pair_wait_timeout_secs: u64,
@@ -451,16 +453,23 @@ pub async fn dispatch_gamestream_request_with_power_executor(
                         .to_string(),
                 );
             }
-            state.sessions.stop_session_async().await;
-            let _ = state.vda.restore_physical_displays();
             state
-                .logs
-                .info("nvhttp", format!("Stream cancelled by {}; physical displays restored", peer.ip()));
+                .sessions
+                .stop_session_with_reason_async(SessionCleanupReason::Cancelled)
+                .await;
+            state.logs.info(
+                "nvhttp",
+                format!("Stream cancelled by {}; teardown completed", peer.ip()),
+            );
             (
                 200,
                 r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"><cancel>1</cancel></root>"#
                     .to_string(),
             )
+        }
+        "/privacy" => {
+            handle_privacy_endpoint(query, peer, is_https, client_cert_fp, client_paired, state)
+                .await
         }
         "/power" => {
             handle_power_endpoint(
@@ -768,25 +777,82 @@ async fn handle_launch_or_resume(
         .unwrap_or(0);
     let hdr = query.get("hdrMode").map(String::as_str) == Some("1");
 
+    // A new session is starting: cancel any pending delayed disconnect auto-lock and cleanly
+    // stop any previous session with `ReplacedByNewSession` (never triggering auto-lock) BEFORE
+    // activating displays, host audio privacy, or local input guard for the new session.
+    state.privacy.cancel_pending_lock();
+    state
+        .sessions
+        .stop_session_with_reason_async(SessionCleanupReason::ReplacedByNewSession)
+        .await;
+
     let mut target_output_name: Option<String> = None;
     let mut effective_use_virtual = use_virtual;
 
-    if state.sessions.hardware_capture_enabled() {
+    let allow_hw_ops = state.sessions.hardware_capture_enabled();
+    let run_privacy_ops = allow_hw_ops || state.privacy.is_mock_backend();
+    let privacy_settings = state.privacy.settings();
+
+    if run_privacy_ops {
         let vda_report = state.vda.refresh_detection();
         let vda_state = state.vda.state();
-        if vda_state.sudovda_ok {
+        let want_exclusive_blackout = privacy_settings.privacy_blackout_enabled
+            && vda_state.ensure_only_display
+            && vda_state.headless_mode;
+        let strict_blackout_required =
+            privacy_settings.privacy_blackout_enabled && privacy_settings.strict_privacy_mode;
+
+        if strict_blackout_required {
+            if !vda_state.sudovda_ok {
+                let reason = "Strict privacy mode blocked stream launch: SudoVDA virtual display adapter is unavailable";
+                state.logs.warn("vda", reason);
+                return (403, strict_privacy_error_xml(reason));
+            }
+            if !want_exclusive_blackout {
+                let reason = "Strict privacy mode blocked stream launch: exclusive virtual display policy (ensure_only_display & headless_mode) is disabled";
+                state.logs.warn("vda", reason);
+                return (403, strict_privacy_error_xml(reason));
+            }
+            match state.vda.ensure_virtual_display(width, height, fps, true) {
+                Ok(st) if st.exclusive_active => {
+                    target_output_name = state.vda.active_virtual_output_name();
+                    effective_use_virtual = true;
+                    state.logs.info(
+                        "vda",
+                        format!(
+                            "Activated strict exclusive SudoVDA blackout display {}x{}@{}Hz (output={})",
+                            width,
+                            height,
+                            fps,
+                            target_output_name.as_deref().unwrap_or("auto"),
+                        ),
+                    );
+                }
+                Ok(_) => {
+                    let reason = "Strict privacy mode blocked stream launch: virtual display could not enter exclusive blackout mode";
+                    state.logs.warn("vda", reason);
+                    return (403, strict_privacy_error_xml(reason));
+                }
+                Err(e) => {
+                    let reason = format!(
+                        "Strict privacy mode blocked stream launch: SudoVDA exclusive virtual display failed ({e})"
+                    );
+                    state.logs.warn("vda", &reason);
+                    return (403, strict_privacy_error_xml(&reason));
+                }
+            }
+        } else if vda_state.sudovda_ok {
             let primary_smaller_than_requested = vda_report
                 .active_displays
                 .first()
                 .map(|d| d.width < width || d.height < height)
                 .unwrap_or(true);
-            let want_privacy_virtual = vda_state.ensure_only_display && vda_state.headless_mode;
-            if use_virtual || want_privacy_virtual || primary_smaller_than_requested {
+            if use_virtual || want_exclusive_blackout || primary_smaller_than_requested {
                 match state.vda.ensure_virtual_display(
                     width,
                     height,
                     fps,
-                    want_privacy_virtual,
+                    want_exclusive_blackout,
                 ) {
                     Ok(_) => {
                         target_output_name = state.vda.active_virtual_output_name();
@@ -799,7 +865,7 @@ async fn handle_launch_or_resume(
                                 height,
                                 fps,
                                 target_output_name.as_deref().unwrap_or("auto"),
-                                want_privacy_virtual
+                                want_exclusive_blackout
                             ),
                         );
                     }
@@ -815,6 +881,9 @@ async fn handle_launch_or_resume(
             }
         }
     }
+
+    // Engage configured host audio privacy & local input guard for this session.
+    state.privacy.engage_session_audio_and_input(allow_hw_ops);
 
     let cfg = StreamSessionConfig {
         app_id,
@@ -834,7 +903,7 @@ async fn handle_launch_or_resume(
         audio_port: state.audio_port,
         ..StreamSessionConfig::default()
     };
-    state.sessions.prepare_session_async(cfg).await;
+    state.sessions.install_session_config(cfg);
 
     state.logs.info(
         "nvhttp",
@@ -999,6 +1068,142 @@ async fn handle_autopair_endpoint(
         plaincert_hex,
         xml_escape(&state.hostname),
         xml_escape(&state.identity.fingerprint_sha256),
+    );
+    (200, xml)
+}
+
+fn strict_privacy_error_xml(reason: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><root status_code="403" status_message="{}"><gamesession>0</gamesession></root>"#,
+        xml_escape(reason)
+    )
+}
+
+fn privacy_error_xml(status_code: u16, reason: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><root status_code="{status_code}" status_message="{}"><privacy_active>0</privacy_active><message>{}</message></root>"#,
+        xml_escape(reason),
+        xml_escape(reason)
+    )
+}
+
+fn parse_optional_bool_param(
+    query: &HashMap<String, String>,
+    key: &str,
+) -> Result<Option<bool>, String> {
+    let Some(raw) = query.get(key) else {
+        return Ok(None);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" => Ok(Some(true)),
+        "0" | "false" => Ok(Some(false)),
+        other => Err(format!(
+            "Invalid boolean query parameter '{key}={other}' (expected 0 or 1)"
+        )),
+    }
+}
+
+async fn handle_privacy_endpoint(
+    query: &HashMap<String, String>,
+    peer: SocketAddr,
+    is_https: bool,
+    client_cert_fp: Option<&str>,
+    client_paired: bool,
+    state: &NvHttpState,
+) -> (u16, String) {
+    let peer_ip = peer.ip();
+    if !is_https || !client_paired {
+        let reason = if !is_https {
+            "HTTPS mTLS is required for remote privacy controls"
+        } else {
+            "Client certificate not paired"
+        };
+        state.logs.warn(
+            "privacy",
+            format!(
+                "Rejected unauthorized /privacy request from {peer_ip} (https={is_https}, paired={client_paired})"
+            ),
+        );
+        return (403, privacy_error_xml(403, reason));
+    }
+
+    let params = match (
+        parse_optional_bool_param(query, "all"),
+        parse_optional_bool_param(query, "blackout"),
+        parse_optional_bool_param(query, "mute"),
+        parse_optional_bool_param(query, "block_input"),
+        parse_optional_bool_param(query, "lock_on_disconnect"),
+    ) {
+        (Ok(all), Ok(blackout), Ok(mute), Ok(block_input), Ok(lock_on_disconnect)) => {
+            RemotePrivacyParams {
+                all,
+                blackout,
+                mute,
+                block_input,
+                lock_on_disconnect,
+            }
+        }
+        (Err(e), _, _, _, _)
+        | (_, Err(e), _, _, _)
+        | (_, _, Err(e), _, _)
+        | (_, _, _, Err(e), _)
+        | (_, _, _, _, Err(e)) => {
+            return (400, privacy_error_xml(400, &e));
+        }
+    };
+
+    let fp_prefix = client_cert_fp
+        .map(|s| &s[..16.min(s.len())])
+        .unwrap_or("none");
+    let active_mode = state.sessions.active_display_mode();
+    let allow_hw = state.sessions.hardware_capture_enabled();
+    let privacy = state.privacy.clone();
+    let params_for_log = params.clone();
+
+    let (status, capture_change) = match tokio::task::spawn_blocking(move || {
+        privacy.apply_remote_privacy_update(params, active_mode, allow_hw)
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(e) => {
+            let msg = format!("Failed to join remote privacy task: {e}");
+            state.logs.error("privacy", &msg);
+            return (500, privacy_error_xml(500, &msg));
+        }
+    };
+
+    if let Some((use_virtual, target_output)) = capture_change {
+        state
+            .sessions
+            .update_capture_target(use_virtual, target_output);
+    }
+
+    state.logs.info(
+        "privacy",
+        format!(
+            "Authorized /privacy ({params_for_log:?}) from {peer_ip} (fp={fp_prefix}): active={}, blackout={}, mute={}({}), input_blocked={}, lock_on_disconnect={}",
+            status.privacy_active,
+            status.blackout_active,
+            status.mute_active,
+            status.mute_mode.as_str(),
+            status.input_blocked,
+            status.lock_on_disconnect,
+        ),
+    );
+
+    let b = |v: bool| if v { 1 } else { 0 };
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"><privacy_active>{}</privacy_active><blackout_active>{}</blackout_active><blackout_ready>{}</blackout_ready><mute_active>{}</mute_active><mute_mode>{}</mute_mode><client_audio_preserved>{}</client_audio_preserved><input_blocked>{}</input_blocked><lock_on_disconnect>{}</lock_on_disconnect><message>{}</message></root>"#,
+        b(status.privacy_active),
+        b(status.blackout_active),
+        b(status.blackout_ready),
+        b(status.mute_active),
+        status.mute_mode.as_str(),
+        b(status.client_audio_preserved),
+        b(status.input_blocked),
+        b(status.lock_on_disconnect),
+        xml_escape(&status.message),
     );
     (200, xml)
 }
@@ -1185,6 +1390,7 @@ mod tests {
         let logs = HostLogRing::new(64, None);
         let sessions = StreamingSessionManager::new(logs.clone());
         let vda = Arc::new(VirtualDisplayManager::new(Arc::new(WindowsDisplayBackend)));
+        let privacy = HostPrivacyCoordinator::new_noop_for_tests(tmp.clone(), vda.clone(), logs.clone());
 
         let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http_addr = http_listener.local_addr().unwrap();
@@ -1201,6 +1407,7 @@ mod tests {
             pairing,
             encoder_caps: evaluate_gpu_encoder_truth("AMD Radeon RX 6800", vec![]),
             vda,
+            privacy,
             sessions,
             logs,
             pair_wait_timeout_secs: 5,
@@ -1276,6 +1483,7 @@ mod tests {
         let logs = HostLogRing::new(128, None);
         let sessions = StreamingSessionManager::new(logs.clone());
         let vda = Arc::new(VirtualDisplayManager::new(Arc::new(WindowsDisplayBackend)));
+        let privacy = HostPrivacyCoordinator::new_noop_for_tests(tmp.clone(), vda.clone(), logs.clone());
 
         // Generate two client identities: one paired, one unpaired.
         let paired_client = ClientIdentity::generate_in(&tmp.join("client_paired")).unwrap();
@@ -1307,6 +1515,7 @@ mod tests {
             pairing,
             encoder_caps: evaluate_gpu_encoder_truth("AMD Radeon RX 6800", vec![]),
             vda,
+            privacy,
             sessions,
             logs: logs.clone(),
             pair_wait_timeout_secs: 5,

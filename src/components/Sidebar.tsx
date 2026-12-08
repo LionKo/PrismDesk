@@ -15,6 +15,8 @@ import type {
   UnifiedHostStatus,
 } from "../types/prismdesk";
 
+const prismDeskIcon = new URL("../../src-tauri/icons/icon.svg", import.meta.url).href;
+
 export type NavTab = "devices" | "host" | "diagnostics" | "settings";
 export type ThemeMode = "light" | "dark";
 
@@ -118,28 +120,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
     <aside className="flex h-full w-[216px] shrink-0 flex-col border-r border-[#E5E9F0] bg-white select-none dark:border-white/[0.07] dark:bg-[#141720]">
       {/* Brand Header */}
       <div className="flex items-center gap-2.5 px-4 pt-5 pb-5">
-        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-blue-600 to-indigo-600 shadow-sm shadow-blue-600/25">
-          <svg
-            viewBox="0 0 24 24"
-            fill="none"
-            className="h-5 w-5 text-white"
-            aria-hidden="true"
-          >
-            <path
-              d="M12 3L20.5 8V16L12 21L3.5 16V8L12 3Z"
-              stroke="currentColor"
-              strokeWidth="1.8"
-              strokeLinejoin="round"
-            />
-            <path
-              d="M12 3V12M12 12L20.5 8M12 12L3.5 8M12 12V21"
-              stroke="currentColor"
-              strokeWidth="1.5"
-              strokeOpacity="0.65"
-              strokeLinejoin="round"
-            />
-          </svg>
-        </div>
+        <img
+          src={prismDeskIcon}
+          alt=""
+          width={36}
+          height={36}
+          className="h-9 w-9 shrink-0"
+        />
         <div className="min-w-0">
           <div className="text-[15px] font-bold tracking-tight text-slate-900 dark:text-slate-100">
             PrismDesk

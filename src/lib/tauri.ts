@@ -2,6 +2,8 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   ActiveSession,
   AppConfig,
+  HostAudioPrivacyMode,
+  HostPrivacyPolicyPatch,
   LogComponent,
   PairedHost,
   PairingSession,
@@ -152,6 +154,12 @@ const DEMO_SHORTCUTS: ShortcutItem[] = [
     description:
       "默认关闭，确保本地切窗顺手；开启后可将 Alt+Tab 与 Win 键发送至远端主机。",
   },
+  {
+    keys: "Ctrl + Alt + Shift + P",
+    action: "远程隐私防窥开关（黑屏 / 静音 / 键鼠锁定）",
+    description:
+      "一键切换远端物理屏防窥黑屏、被控端静音与本地键鼠输入拦截；物理端可随时按 Ctrl+Alt+Esc 或 Ctrl+Alt+Del 紧急解锁。",
+  },
 ];
 
 const DEMO_TAILSCALE_STATUS: TailscaleStatus = {
@@ -252,6 +260,8 @@ let demoPendingPairs: PendingPairRequest[] = [
 let demoHostRunning = true;
 let demoPrivacyBlackout = false;
 let demoAutoPairSameTailnet = true;
+const demoVirtualAudioDetected = true;
+const demoVirtualAudioName: string | null = "Steam Streaming Speakers";
 let demoAppConfig: AppConfig = {
   version: 1,
   role: "host",
@@ -261,6 +271,12 @@ let demoAppConfig: AppConfig = {
   host_ensure_only_display: true,
   host_headless_mode: true,
   host_privacy_blackout: false,
+  host_strict_privacy_mode: false,
+  host_mute_audio: false,
+  host_mute_prefer_virtual_sink: true,
+  host_lock_on_disconnect: false,
+  host_lock_on_disconnect_delay_secs: 0,
+  host_block_local_input: false,
   auto_pair_same_tailnet: true,
   host_listen_port: 47989,
   client_cert_path: "%LOCALAPPDATA%\\PrismDesk\\certs\\client.pem",
@@ -678,6 +694,12 @@ export async function getShortcutCheatsheet(): Promise<ShortcutItem[]> {
 export async function getUnifiedHostStatus(): Promise<UnifiedHostStatus> {
   if (!isTauriRuntime()) {
     await demoDelay(140);
+    const muteActive = demoHostRunning && demoAppConfig.host_mute_audio;
+    const audioMode: HostAudioPrivacyMode = !muteActive
+      ? "off"
+      : demoAppConfig.host_mute_prefer_virtual_sink && demoVirtualAudioDetected
+        ? "virtual_sink"
+        : "endpoint_mute";
     return {
       service_installed: true,
       service_running: demoHostRunning,
@@ -693,6 +715,21 @@ export async function getUnifiedHostStatus(): Promise<UnifiedHostStatus> {
         demoHostRunning &&
         demoAppConfig.host_ensure_only_display &&
         demoAppConfig.host_headless_mode,
+      strict_privacy_mode: demoAppConfig.host_strict_privacy_mode,
+      mute_host_audio: demoAppConfig.host_mute_audio,
+      mute_prefer_virtual_sink: demoAppConfig.host_mute_prefer_virtual_sink,
+      lock_on_disconnect: demoAppConfig.host_lock_on_disconnect,
+      lock_on_disconnect_delay_secs:
+        demoAppConfig.host_lock_on_disconnect_delay_secs,
+      block_local_input: demoAppConfig.host_block_local_input,
+      local_input_blocked_active:
+        demoHostRunning &&
+        demoActiveSessions.length > 0 &&
+        demoAppConfig.host_block_local_input,
+      virtual_audio_detected: demoVirtualAudioDetected,
+      virtual_audio_name: demoVirtualAudioName,
+      audio_privacy_active_mode: audioMode,
+      client_audio_preserved: audioMode !== "endpoint_mute",
       auto_pair_same_tailnet: demoAutoPairSameTailnet,
       active_client_count: demoActiveSessions.length,
       paired_clients: [...demoPairedHosts],
@@ -812,6 +849,68 @@ export async function setHostPrivacyMode(
   return invoke<UnifiedHostStatus>("set_host_privacy_mode", { enabled });
 }
 
+export async function updateHostPrivacyPolicy(
+  policy: HostPrivacyPolicyPatch
+): Promise<UnifiedHostStatus> {
+  if (!isTauriRuntime()) {
+    await demoDelay(150);
+    const changes: string[] = [];
+
+    if (typeof policy.privacy_blackout_enabled === "boolean") {
+      demoPrivacyBlackout = policy.privacy_blackout_enabled;
+      demoAppConfig.host_privacy_blackout = policy.privacy_blackout_enabled;
+      changes.push(`防窥黑屏=${policy.privacy_blackout_enabled}`);
+    }
+    if (typeof policy.ensure_only_display === "boolean") {
+      demoAppConfig.host_ensure_only_display = policy.ensure_only_display;
+      changes.push(`独占虚拟屏=${policy.ensure_only_display}`);
+    }
+    if (typeof policy.headless_mode === "boolean") {
+      demoAppConfig.host_headless_mode = policy.headless_mode;
+      changes.push(`无头兼容=${policy.headless_mode}`);
+    }
+    if (typeof policy.strict_privacy_mode === "boolean") {
+      demoAppConfig.host_strict_privacy_mode = policy.strict_privacy_mode;
+      changes.push(`严格防窥=${policy.strict_privacy_mode}`);
+    }
+    if (typeof policy.mute_host_audio === "boolean") {
+      demoAppConfig.host_mute_audio = policy.mute_host_audio;
+      changes.push(`被控静音=${policy.mute_host_audio}`);
+    }
+    if (typeof policy.mute_prefer_virtual_sink === "boolean") {
+      demoAppConfig.host_mute_prefer_virtual_sink =
+        policy.mute_prefer_virtual_sink;
+      changes.push(`优先虚拟声卡=${policy.mute_prefer_virtual_sink}`);
+    }
+    if (typeof policy.lock_on_disconnect === "boolean") {
+      demoAppConfig.host_lock_on_disconnect = policy.lock_on_disconnect;
+      changes.push(`断连锁屏=${policy.lock_on_disconnect}`);
+    }
+    if (typeof policy.lock_on_disconnect_delay_secs === "number") {
+      demoAppConfig.host_lock_on_disconnect_delay_secs = Math.min(
+        60,
+        Math.max(0, Math.round(policy.lock_on_disconnect_delay_secs))
+      );
+      changes.push(
+        `锁屏延迟=${demoAppConfig.host_lock_on_disconnect_delay_secs}s`
+      );
+    }
+    if (typeof policy.block_local_input === "boolean") {
+      demoAppConfig.host_block_local_input = policy.block_local_input;
+      changes.push(`禁本地键鼠=${policy.block_local_input}`);
+    }
+
+    pushDemoLog(
+      "info",
+      "host",
+      "prismdesk-service::privacy",
+      `已同步远程隐私策略至宿主服务（${changes.join("，") || "无变更"}）`
+    );
+    return getUnifiedHostStatus();
+  }
+  return invoke<UnifiedHostStatus>("update_host_privacy_policy", { policy });
+}
+
 export async function setHostAutoPairSameTailnet(
   enabled: boolean
 ): Promise<UnifiedHostStatus> {
@@ -863,6 +962,8 @@ export async function getAppConfig(): Promise<AppConfig> {
 export async function updateAppConfig(config: AppConfig): Promise<AppConfig> {
   if (!isTauriRuntime()) {
     await demoDelay(100);
+    demoPrivacyBlackout = config.host_privacy_blackout;
+    demoAutoPairSameTailnet = config.auto_pair_same_tailnet;
     demoAppConfig = {
       ...config,
       paired_hosts: [...demoAppConfig.paired_hosts],

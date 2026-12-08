@@ -110,6 +110,8 @@ try {
     $deployRaw = Get-Content -LiteralPath (Join-Path $scriptsDir 'deploy-personal.ps1') -Raw -Encoding UTF8
     $installVdaRaw = Get-Content -LiteralPath (Join-Path $scriptsDir 'install-sudovda.ps1') -Raw -Encoding UTF8
     $uninstallVdaRaw = Get-Content -LiteralPath (Join-Path $scriptsDir 'uninstall-sudovda.ps1') -Raw -Encoding UTF8
+    $installAudioRaw = Get-Content -LiteralPath (Join-Path $scriptsDir 'install-virtual-audio.ps1') -Raw -Encoding UTF8
+    $uninstallAudioRaw = Get-Content -LiteralPath (Join-Path $scriptsDir 'uninstall-virtual-audio.ps1') -Raw -Encoding UTF8
     $firewallRaw = Get-Content -LiteralPath (Join-Path $scriptsDir 'configure-firewall.ps1') -Raw -Encoding UTF8
     $buildRaw = Get-Content -LiteralPath (Join-Path $installerRoot 'build-installer.ps1') -Raw -Encoding UTF8
     $nsiRaw = Get-Content -LiteralPath $nsiPath -Raw -Encoding UTF8
@@ -122,7 +124,9 @@ try {
         @{ Name = 'deploy-personal.ps1'; Text = $deployRaw },
         @{ Name = 'configure-firewall.ps1'; Text = $firewallRaw },
         @{ Name = 'install-sudovda.ps1'; Text = $installVdaRaw },
-        @{ Name = 'uninstall-sudovda.ps1'; Text = $uninstallVdaRaw }
+        @{ Name = 'uninstall-sudovda.ps1'; Text = $uninstallVdaRaw },
+        @{ Name = 'install-virtual-audio.ps1'; Text = $installAudioRaw },
+        @{ Name = 'uninstall-virtual-audio.ps1'; Text = $uninstallAudioRaw }
     )
     $legacyHits = @()
     foreach ($entry in $activeInstallerTexts) {
@@ -163,7 +167,7 @@ try {
     )
     Add-TestResult -Name 'Security Lint: Firewall scoped to PrismDeskService.exe (zero WebUI)' -Passed $fwChecksOk -Detail 'Streaming ports bound to PrismDeskService.exe on Private + Tailscale'
 
-    # Check NSIS unified artifacts, tray autostart --minimized, PrismDeskService, Tailscale prerequisite hint, clean uninstaller
+    # Check NSIS unified artifacts, tray autostart --minimized, PrismDeskService, virtual audio integration, Tailscale prerequisite hint, clean uninstaller
     $nsiChecksOk = (
         $nsiRaw -match 'PrismDesk\.exe' -and
         $nsiRaw -match 'PrismDeskService\.exe' -and
@@ -171,9 +175,12 @@ try {
         $nsiRaw -match 'PrismDeskHostIPC' -and
         $nsiRaw -match 'tailscale\.com/download/windows' -and
         $nsiRaw -match 'uninstall-sudovda\.ps1' -and
+        $nsiRaw -match 'install-virtual-audio\.ps1' -and
+        $nsiRaw -match 'uninstall-virtual-audio\.ps1' -and
+        $nsiRaw -match 'driver-audio' -and
         $nsiRaw -match 'configure-firewall\.ps1'
     )
-    Add-TestResult -Name 'NSIS Unified Coverage Check' -Passed $nsiChecksOk -Detail 'PrismDesk.exe, PrismDeskService.exe, --minimized autostart, Tailscale prerequisite check, clean uninstaller'
+    Add-TestResult -Name 'NSIS Unified Coverage Check' -Passed $nsiChecksOk -Detail 'PrismDesk.exe, PrismDeskService.exe, driver-vda, driver-audio, --minimized autostart, Tailscale prerequisite check, clean uninstaller'
 
     # Check BOM & Unified Architecture Docs exist and cover key requirements
     $docsExist = (Test-Path -LiteralPath $unifiedDocPath -PathType Leaf) -and (Test-Path -LiteralPath $readmePath -PathType Leaf)
@@ -317,8 +324,54 @@ try {
     # 4i. build-installer.ps1 -DryRun
     $r9 = Invoke-ScriptCapture -ScriptPath (Join-Path $installerRoot 'build-installer.ps1') -Arguments @('-DryRun')
     $j9 = $r9.Output | ConvertFrom-Json
-    $ok9 = ($r9.ExitCode -eq 0 -and $j9.status -eq 'dry_run_plan' -and $j9.architecture -eq 'unified_4in1_single_product')
-    Add-TestResult -Name 'DryRun: build-installer.ps1' -Passed $ok9 -Detail "exit=$($r9.ExitCode), arch=$($j9.architecture), devEnvFound=$($j9.dev_env_script_found)"
+    $ok9 = ($r9.ExitCode -eq 0 -and $j9.status -eq 'dry_run_plan' -and $j9.architecture -eq 'unified_4in1_single_product' -and ($null -ne $j9.virtual_audio_payload))
+    Add-TestResult -Name 'DryRun: build-installer.ps1' -Passed $ok9 -Detail "exit=$($r9.ExitCode), arch=$($j9.architecture), audioPayloadFound=$($j9.virtual_audio_payload.found), source=$($j9.virtual_audio_payload.source)"
+
+    # 4j. install-virtual-audio.ps1 -DryRun (Managed mode with mock ROOT\SteamStreamingSpeakers INF in payload\)
+    $mockAudioDir = Join-Path $tempTestDir 'driver-audio'
+    $mockAudioPayloadDir = Join-Path $mockAudioDir 'payload'
+    New-Item -ItemType Directory -Path $mockAudioPayloadDir -Force | Out-Null
+    @(
+        '[Version]'
+        'Class=MEDIA'
+        'ClassGUID={4d36e96c-e325-11ce-bfc1-08002be10318}'
+        '[SteamStreamingSpeakersDevice.NTamd64]'
+        '%Desc%=SteamStreamingSpeakers,ROOT\SteamStreamingSpeakers'
+    ) | Set-Content -LiteralPath (Join-Path $mockAudioPayloadDir 'SteamStreamingSpeakers.inf') -Encoding ASCII
+    $r10 = Invoke-ScriptCapture -ScriptPath (Join-Path $scriptsDir 'install-virtual-audio.ps1') -Arguments @('-DriverDir', $mockAudioDir, '-ExistingInventoryPolicy', 'Managed', '-DryRun')
+    $j10 = $r10.Output | ConvertFrom-Json
+    $ok10 = ($r10.ExitCode -eq 0 -and $j10.status -eq 'DRY_RUN_PLAN' -and $j10.hardware_id -eq 'ROOT\SteamStreamingSpeakers')
+    Add-TestResult -Name 'DryRun: install-virtual-audio.ps1 (payload INF + ROOT HardwareId)' -Passed $ok10 -Detail "exit=$($r10.ExitCode), status=$($j10.status), hwid=$($j10.hardware_id)"
+
+    # 4k. uninstall-virtual-audio.ps1 -DryRun (exact owned IDs + wildcard rejection)
+    $mockAudioOwnValid = Join-Path $tempTestDir 'audio-ownership-valid.json'
+    @{
+        schema_version = 1
+        product        = 'PrismDesk'
+        audio_driver   = @{
+            owned_by_prismdesk  = $true
+            pnp_instance_ids    = @('ROOT\STEAMSTREAMINGSPEAKERS\0000')
+            inf_published_names = @('oem99.inf')
+        }
+    } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $mockAudioOwnValid -Encoding UTF8
+    $r11 = Invoke-ScriptCapture -ScriptPath (Join-Path $scriptsDir 'uninstall-virtual-audio.ps1') -Arguments @('-OwnershipManifestPath', $mockAudioOwnValid, '-DryRun')
+    $j11 = $r11.Output | ConvertFrom-Json
+    $ok11 = ($r11.ExitCode -eq 0 -and $j11.status -eq 'DRY_RUN_PLAN' -and ($j11.exact_instance_ids -contains 'ROOT\STEAMSTREAMINGSPEAKERS\0000'))
+    Add-TestResult -Name 'DryRun: uninstall-virtual-audio.ps1 (exact owned audio IDs)' -Passed $ok11 -Detail "exit=$($r11.ExitCode), status=$($j11.status)"
+
+    $mockAudioOwnWildcard = Join-Path $tempTestDir 'audio-ownership-wildcard.json'
+    @{
+        schema_version = 1
+        audio_driver   = @{
+            owned_by_prismdesk  = $true
+            pnp_instance_ids    = @('ROOT\STEAMSTREAMINGSPEAKERS\*')
+            inf_published_names = @('oem99.inf')
+        }
+    } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $mockAudioOwnWildcard -Encoding UTF8
+    $r12 = Invoke-ScriptCapture -ScriptPath (Join-Path $scriptsDir 'uninstall-virtual-audio.ps1') -Arguments @('-OwnershipManifestPath', $mockAudioOwnWildcard, '-DryRun')
+    $j12 = $r12.Output | ConvertFrom-Json
+    $ok12 = ($r12.ExitCode -eq 3 -and $j12.status -eq 'REJECTED_UNSAFE_INSTANCE_ID')
+    Add-TestResult -Name 'DryRun: uninstall-virtual-audio.ps1 rejects wildcard Instance ID' -Passed $ok12 -Detail "exit=$($r12.ExitCode), status=$($j12.status)"
 
     # Summary
     $failed = @($results | Where-Object { $_.Status -eq 'FAIL' })

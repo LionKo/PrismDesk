@@ -7,7 +7,8 @@
 ;       1. PrismDesk.exe        (Desktop UI + Native Embedded core-client + System Tray)
 ;       2. PrismDeskService.exe (Unified Headless core-host Service over Named Pipe)
 ;       3. driver-vda\          (Integrated PrismDeskVDA / SudoVDA virtual display driver)
-;       4. scripts\             (Ownership-tracked firewall, VDA, and personal deploy scripts)
+;       4. driver-audio\        (Integrated WHQL-signed virtual audio sink for host-mute privacy)
+;       5. scripts\             (Ownership-tracked firewall, VDA, virtual audio, and deploy scripts)
 ;   - ZERO external standalone streaming clients or external WebUI servers bundled.
 ;   - Tailscale is checked strictly as a read-only external prerequisite (with link/hint if absent).
 ;   - Supports auto-start minimized to system tray ("$INSTDIR\PrismDesk.exe" --minimized).
@@ -34,7 +35,7 @@ RequestExecutionLevel admin
   !define PRODUCT_NAME "PrismDesk"
 !endif
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "0.1.3"
+  !define PRODUCT_VERSION "0.1.4"
 !endif
 !ifndef PRODUCT_PUBLISHER
   !define PRODUCT_PUBLISHER "PrismDesk Open Source Contributors"
@@ -67,8 +68,10 @@ Var AutoStartMinimized        ; 1 = Start minimized to system tray on Windows lo
 Var TailscaleFound            ; 1 = System Tailscale detected (read-only)
 Var TailscaleStatusText       ; Human-readable prerequisite hint
 Var VdaReuseExisting          ; 1 = Reuse existing healthy SudoVDA if present (default)
+Var InstallVirtualAudio       ; 1 = Reuse existing or install bundled WHQL virtual audio sink (default)
 Var ProgramDataDir            ; Resolved %ProgramData%\PrismDesk (runtime env lookup)
 Var OwnershipJsonPath         ; Resolved %ProgramData%\PrismDesk\ownership.json
+Var AudioOwnershipJsonPath    ; Resolved %ProgramData%\PrismDesk\audio-ownership.json
 
 ; Dialog Control Handles
 Var hOptionsDialog
@@ -76,6 +79,7 @@ Var hRadioUnified
 Var hRadioClientOnly
 Var hChkAutoStart
 Var hChkReuseVda
+Var hChkVirtualAudio
 Var hLblTailscale
 
 ; ----------------------------------------------------------------------------
@@ -128,11 +132,13 @@ Function .onInit
   ${EndIf}
   StrCpy $ProgramDataDir "$0\PrismDesk"
   StrCpy $OwnershipJsonPath "$ProgramDataDir\ownership.json"
+  StrCpy $AudioOwnershipJsonPath "$ProgramDataDir\audio-ownership.json"
 
   ; Defaults for personal multi-PC deployment
   StrCpy $RoleHostMode "1"
   StrCpy $AutoStartMinimized "1"
   StrCpy $VdaReuseExisting "1"
+  StrCpy $InstallVirtualAudio "1"
   StrCpy $TailscaleFound "0"
 
   ; Optional CLI flags for unattended deployment
@@ -156,6 +162,13 @@ Function .onInit
     StrCpy $VdaReuseExisting "0"
   ${ElseIf} $1 == "keep"
     StrCpy $VdaReuseExisting "1"
+  ${EndIf}
+
+  ${GetOptions} $0 "/AUDIO_INSTALL=" $1
+  ${If} $1 == "0"
+    StrCpy $InstallVirtualAudio "0"
+  ${ElseIf} $1 == "1"
+    StrCpy $InstallVirtualAudio "1"
   ${EndIf}
 
   Call CheckTailscalePrerequisite
@@ -193,15 +206,15 @@ Function OptionsPageCreate
     Abort
   ${EndIf}
 
-  ${NSD_CreateGroupBox} 0u 0u 100% 66u "部署角色"
+  ${NSD_CreateGroupBox} 0u 0u 100% 58u "部署角色"
   Pop $0
 
-  ${NSD_CreateRadioButton} 10u 12u 280u 14u "完整模式：控制端 + 本机被控服务（推荐个人主机）"
+  ${NSD_CreateRadioButton} 10u 11u 280u 12u "完整模式：控制端 + 本机被控服务（推荐个人主机）"
   Pop $hRadioUnified
-  ${NSD_CreateLabel} 22u 26u 266u 14u "安装 PrismDesk.exe + PrismDeskService.exe（本地命名管道控管，无 WebUI）+ 精细防火墙。"
+  ${NSD_CreateLabel} 22u 24u 266u 13u "安装 PrismDesk.exe + PrismDeskService.exe（本地命名管道控管，无 WebUI）+ 精细防火墙。"
   Pop $0
 
-  ${NSD_CreateRadioButton} 10u 42u 280u 14u "仅控制端模式（Client-only，零系统服务 / 零驱动 / 零防火墙改动）"
+  ${NSD_CreateRadioButton} 10u 40u 280u 12u "仅控制端模式（Client-only，零系统服务 / 零驱动 / 零防火墙改动）"
   Pop $hRadioClientOnly
 
   ${If} $RoleHostMode == "1"
@@ -210,24 +223,30 @@ Function OptionsPageCreate
     ${NSD_Check} $hRadioClientOnly
   ${EndIf}
 
-  ${NSD_CreateGroupBox} 0u 70u 100% 40u "常驻与虚拟屏策略"
+  ${NSD_CreateGroupBox} 0u 61u 100% 52u "常驻与隐私虚拟驱动策略"
   Pop $0
 
-  ${NSD_CreateCheckbox} 10u 81u 280u 12u "开机自启并最小化到系统托盘（PrismDesk.exe --minimized）"
+  ${NSD_CreateCheckbox} 10u 72u 280u 12u "开机自启并最小化到系统托盘（PrismDesk.exe --minimized）"
   Pop $hChkAutoStart
   ${If} $AutoStartMinimized == "1"
     ${NSD_Check} $hChkAutoStart
   ${EndIf}
 
-  ${NSD_CreateCheckbox} 10u 95u 280u 12u "优先复用本机已就绪的 SudoMaker 虚拟显示器（KeepExisting，避免重复装驱动）"
+  ${NSD_CreateCheckbox} 10u 85u 280u 12u "优先复用本机已就绪的 SudoMaker 虚拟显示器（KeepExisting）"
   Pop $hChkReuseVda
   ${If} $VdaReuseExisting == "1"
     ${NSD_Check} $hChkReuseVda
   ${EndIf}
 
-  ${NSD_CreateGroupBox} 0u 114u 100% 28u "Tailscale 网络前置检测（只读）"
+  ${NSD_CreateCheckbox} 10u 98u 280u 12u "自动配置隐私静音虚拟声卡（远程静音本机且保留控制端声音）"
+  Pop $hChkVirtualAudio
+  ${If} $InstallVirtualAudio == "1"
+    ${NSD_Check} $hChkVirtualAudio
+  ${EndIf}
+
+  ${NSD_CreateGroupBox} 0u 116u 100% 26u "Tailscale 网络前置检测（只读）"
   Pop $0
-  ${NSD_CreateLabel} 10u 124u 280u 16u "$TailscaleStatusText"
+  ${NSD_CreateLabel} 10u 125u 280u 15u "$TailscaleStatusText"
   Pop $hLblTailscale
 
   nsDialogs::Show
@@ -253,6 +272,13 @@ Function OptionsPageLeave
     StrCpy $VdaReuseExisting "1"
   ${Else}
     StrCpy $VdaReuseExisting "0"
+  ${EndIf}
+
+  ${NSD_GetState} $hChkVirtualAudio $0
+  ${If} $0 == ${BST_CHECKED}
+    StrCpy $InstallVirtualAudio "1"
+  ${Else}
+    StrCpy $InstallVirtualAudio "0"
   ${EndIf}
 FunctionEnd
 
@@ -285,6 +311,8 @@ Section "PrismDesk Unified Core" SEC_CORE
   File "scripts\configure-firewall.ps1"
   File "scripts\install-sudovda.ps1"
   File "scripts\uninstall-sudovda.ps1"
+  File "scripts\install-virtual-audio.ps1"
+  File "scripts\uninstall-virtual-audio.ps1"
 
   ; Ensure unified per-user config & log directories exist (%LOCALAPPDATA%\PrismDesk\logs)
   SetShellVarContext current
@@ -330,6 +358,11 @@ Section "PrismDesk Unified Core" SEC_CORE
       File /r "${STAGING_DIR}\driver-vda\*.*"
     !endif
 
+    !if /FileExists "${STAGING_DIR}\driver-audio\audio-manifest.json"
+      SetOutPath "$INSTDIR\driver-audio"
+      File /r "${STAGING_DIR}\driver-audio\*.*"
+    !endif
+
     CreateDirectory "$ProgramDataDir"
 
     ; Register PrismDeskService (Named Pipe \\.\pipe\PrismDeskHostIPC control plane; zero WebUI)
@@ -357,6 +390,16 @@ Section "PrismDesk Unified Core" SEC_CORE
       DetailPrint "正在以事务化签名策略安装 PrismDeskVDA..."
       nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\scripts\install-sudovda.ps1" -DriverDir "$INSTDIR\driver-vda" -OwnershipManifestPath "$OwnershipJsonPath" -ExistingInventoryPolicy Managed -SignedDriverMode'
       Pop $1
+    ${EndIf}
+
+    ; Integrated Virtual Audio Sink handling (reuses existing healthy sink by default,
+    ; or installs bundled Microsoft WHQL-signed virtual audio driver on clean PCs)
+    ${If} $InstallVirtualAudio == "1"
+      DetailPrint "正在检测并配置隐私静音虚拟声卡（优先复用现有虚拟声卡）..."
+      nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\scripts\install-virtual-audio.ps1" -DriverDir "$INSTDIR\driver-audio" -OwnershipManifestPath "$AudioOwnershipJsonPath" -ExistingInventoryPolicy KeepExisting'
+      Pop $1
+    ${Else}
+      DetailPrint "已跳过虚拟声卡配置（远程静音将自动回退为系统端点静音模式）。"
     ${EndIf}
 
     ; Record PrismDeskService ownership in ownership.json
@@ -413,6 +456,7 @@ Function un.onInit
   ${EndIf}
   StrCpy $ProgramDataDir "$0\PrismDesk"
   StrCpy $OwnershipJsonPath "$ProgramDataDir\ownership.json"
+  StrCpy $AudioOwnershipJsonPath "$ProgramDataDir\audio-ownership.json"
 FunctionEnd
 
 Section "Uninstall"
@@ -427,6 +471,13 @@ Section "Uninstall"
   ${If} ${FileExists} "$INSTDIR\scripts\uninstall-sudovda.ps1"
     DetailPrint "正在排空会话、恢复物理显示器并清理 PrismDesk 自有虚拟屏实例..."
     nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\scripts\uninstall-sudovda.ps1" -OwnershipManifestPath "$OwnershipJsonPath" -ServiceName "${SERVICE_NAME}"'
+    Pop $1
+  ${EndIf}
+
+  ; 2b. Remove ONLY PrismDesk-owned virtual audio sink instances & INFs from audio-ownership.json
+  ${If} ${FileExists} "$INSTDIR\scripts\uninstall-virtual-audio.ps1"
+    DetailPrint "正在清理 PrismDesk 自有虚拟声卡实例（保留用户原有声卡）..."
+    nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\scripts\uninstall-virtual-audio.ps1" -OwnershipManifestPath "$AudioOwnershipJsonPath"'
     Pop $1
   ${EndIf}
 
@@ -460,6 +511,7 @@ Section "Uninstall"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir /r "$INSTDIR\scripts"
   RMDir /r "$INSTDIR\driver-vda"
+  RMDir /r "$INSTDIR\driver-audio"
   RMDir "$INSTDIR"
 
   DeleteRegKey HKLM "${UNINST_REG_KEY}"

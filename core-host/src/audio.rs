@@ -39,9 +39,23 @@ pub fn probe_default_loopback_format() -> Result<AudioFormatInfo, AudioError> {
     }
 }
 
+/// Probes the default Windows render endpoint ID (read-only) so the WASAPI loopback loop can
+/// detect default endpoint changes (e.g. switching to/from a virtual audio sink) and reopen.
+pub fn get_default_render_endpoint_id() -> Option<String> {
+    #[cfg(windows)]
+    {
+        windows_impl::get_default_render_endpoint_id_live()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// Live Windows WASAPI Loopback audio capturer (`AUDCLNT_STREAMFLAGS_LOOPBACK`).
 pub struct WasapiLoopbackCapturer {
     pub format: AudioFormatInfo,
+    pub endpoint_id: Option<String>,
     #[cfg(windows)]
     inner: windows_impl::WasapiLoopbackInner,
 }
@@ -50,8 +64,12 @@ impl WasapiLoopbackCapturer {
     pub fn open() -> Result<Self, AudioError> {
         #[cfg(windows)]
         {
-            let (format, inner) = windows_impl::WasapiLoopbackInner::start()?;
-            Ok(Self { format, inner })
+            let (format, endpoint_id, inner) = windows_impl::WasapiLoopbackInner::start()?;
+            Ok(Self {
+                format,
+                endpoint_id,
+                inner,
+            })
         }
         #[cfg(not(windows))]
         {
@@ -130,6 +148,22 @@ mod windows_impl {
         }
     }
 
+    pub fn get_default_render_endpoint_id_live() -> Option<String> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+            let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+            let id_pwstr = device.GetId().ok()?;
+            if id_pwstr.is_null() {
+                return None;
+            }
+            let id = id_pwstr.to_string().ok();
+            CoTaskMemFree(Some(id_pwstr.0 as *const _));
+            id.filter(|s| !s.is_empty())
+        }
+    }
+
     pub struct WasapiLoopbackInner {
         audio_client: IAudioClient,
         capture_client: IAudioCaptureClient,
@@ -137,7 +171,7 @@ mod windows_impl {
     }
 
     impl WasapiLoopbackInner {
-        pub fn start() -> Result<(AudioFormatInfo, Self), AudioError> {
+        pub fn start() -> Result<(AudioFormatInfo, Option<String>, Self), AudioError> {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                 let enumerator: IMMDeviceEnumerator =
@@ -146,6 +180,14 @@ mod windows_impl {
                 let device = enumerator
                     .GetDefaultAudioEndpoint(eRender, eConsole)
                     .map_err(|e| AudioError::Wasapi(format!("GetDefaultAudioEndpoint: {e}")))?;
+                let endpoint_id = device.GetId().ok().and_then(|pwstr| {
+                    if pwstr.is_null() {
+                        return None;
+                    }
+                    let id = pwstr.to_string().ok();
+                    CoTaskMemFree(Some(pwstr.0 as *const _));
+                    id.filter(|s| !s.is_empty())
+                });
                 let audio_client: IAudioClient = device
                     .Activate(CLSCTX_ALL, None)
                     .map_err(|e| AudioError::Wasapi(format!("Activate IAudioClient: {e}")))?;
@@ -177,6 +219,7 @@ mod windows_impl {
 
                 Ok((
                     info,
+                    endpoint_id,
                     Self {
                         audio_client,
                         capture_client,

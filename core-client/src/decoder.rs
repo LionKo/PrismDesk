@@ -308,6 +308,169 @@ fn unpack_u64_pair(packed: u64) -> (u32, u32) {
     ((packed >> 32) as u32, (packed & 0xFFFF_FFFF) as u32)
 }
 
+#[cfg(windows)]
+struct HighResTimerGuard {
+    active: bool,
+}
+
+#[cfg(windows)]
+impl HighResTimerGuard {
+    fn acquire() -> Self {
+        #[repr(C)]
+        struct ProcessPowerThrottlingState {
+            version: u32,
+            control_mask: u32,
+            state_mask: u32,
+        }
+        const PROCESS_POWER_THROTTLING: u32 = 4;
+        const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+        const PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION: u32 = 0x4;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn SetProcessInformation(
+                h_process: *mut std::ffi::c_void,
+                process_information_class: u32,
+                process_information: *const std::ffi::c_void,
+                process_information_size: u32,
+            ) -> i32;
+        }
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeBeginPeriod(u_period: u32) -> u32;
+        }
+
+        unsafe {
+            let state = ProcessPowerThrottlingState {
+                version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                control_mask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+                state_mask: 0,
+            };
+            let _ = SetProcessInformation(
+                GetCurrentProcess(),
+                PROCESS_POWER_THROTTLING,
+                &state as *const _ as *const std::ffi::c_void,
+                std::mem::size_of::<ProcessPowerThrottlingState>() as u32,
+            );
+            Self {
+                active: timeBeginPeriod(1) == 0,
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        if self.active {
+            #[link(name = "winmm")]
+            extern "system" {
+                fn timeEndPeriod(u_period: u32) -> u32;
+            }
+            unsafe {
+                let _ = timeEndPeriod(1);
+            }
+            self.active = false;
+        }
+    }
+}
+
+#[cfg(windows)]
+struct HighResWaitableTimer {
+    handle: *mut std::ffi::c_void,
+}
+
+#[cfg(windows)]
+unsafe impl Send for HighResWaitableTimer {}
+#[cfg(windows)]
+unsafe impl Sync for HighResWaitableTimer {}
+
+#[cfg(windows)]
+impl HighResWaitableTimer {
+    fn new() -> Self {
+        const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+        const SYNCHRONIZE_AND_MODIFY: u32 = 0x0010_0002;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateWaitableTimerExW(
+                lp_timer_attributes: *const std::ffi::c_void,
+                lp_timer_name: *const u16,
+                dw_flags: u32,
+                dw_desired_access: u32,
+            ) -> *mut std::ffi::c_void;
+        }
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                SYNCHRONIZE_AND_MODIFY,
+            )
+        };
+        Self { handle }
+    }
+
+    fn sleep(&self, duration: std::time::Duration) {
+        if duration.is_zero() {
+            return;
+        }
+        if !self.handle.is_null() {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn SetWaitableTimer(
+                    h_timer: *mut std::ffi::c_void,
+                    lp_due_time: *const i64,
+                    l_period: i32,
+                    pfn_completion_routine: *const std::ffi::c_void,
+                    lp_arg_to_completion_routine: *const std::ffi::c_void,
+                    f_resume: i32,
+                ) -> i32;
+                fn WaitForSingleObject(
+                    h_handle: *mut std::ffi::c_void,
+                    dw_milliseconds: u32,
+                ) -> u32;
+            }
+            const INFINITE: u32 = 0xFFFF_FFFF;
+            let ticks_100ns = (duration.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64;
+            let due_time = -ticks_100ns;
+            let ok = unsafe {
+                SetWaitableTimer(
+                    self.handle,
+                    &due_time,
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                )
+            };
+            if ok != 0 {
+                unsafe {
+                    let _ = WaitForSingleObject(self.handle, INFINITE);
+                }
+                return;
+            }
+        }
+        std::thread::sleep(duration);
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HighResWaitableTimer {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+            }
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
 /// Live Direct3D 11 + Media Foundation video decoder & swapchain presenter bound to a Win32 `HWND`.
 pub struct D3d11MftVideoRenderer {
     width: u32,
@@ -358,6 +521,10 @@ pub struct D3d11MftVideoRenderer {
     event_gen: Option<IMFMediaEventGenerator>,
     #[cfg(windows)]
     mf_started: bool,
+    #[cfg(windows)]
+    _high_res_timer: HighResTimerGuard,
+    #[cfg(windows)]
+    wait_timer: HighResWaitableTimer,
 }
 
 // D3D11 multithread protection is explicitly enabled on device creation (`ID3D11Multithread`).
@@ -440,6 +607,10 @@ impl D3d11MftVideoRenderer {
             event_gen: None,
             #[cfg(windows)]
             mf_started: false,
+            #[cfg(windows)]
+            _high_res_timer: HighResTimerGuard::acquire(),
+            #[cfg(windows)]
+            wait_timer: HighResWaitableTimer::new(),
         };
 
         #[cfg(windows)]
@@ -1058,13 +1229,11 @@ impl D3d11MftVideoRenderer {
             if self.is_async_mft {
                 self.pump_async_mft_events(&mft, true)?;
                 if self.async_need_input_count == 0 {
-                    // Wait briefly for the async MFT to request input (up to ~16ms)
-                    for _ in 0..8 {
-                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    // Wait briefly for the async MFT to request input (up to ~16ms) with sub-ms wakeup
+                    let deadline = Instant::now() + std::time::Duration::from_millis(16);
+                    while self.async_need_input_count == 0 && Instant::now() < deadline {
+                        self.wait_timer.sleep(std::time::Duration::from_micros(500));
                         self.pump_async_mft_events(&mft, false)?;
-                        if self.async_need_input_count > 0 {
-                            break;
-                        }
                     }
                 }
                 if self.async_need_input_count > 0 {
@@ -1072,7 +1241,15 @@ impl D3d11MftVideoRenderer {
                     mft.ProcessInput(0, &sample, 0)
                         .map_err(|e| format!("Async MFT ProcessInput failed: {e}"))?;
                 }
+                let decoded_before = self.metrics.lock().map(|m| m.frames_decoded).unwrap_or(0);
                 self.pump_async_mft_events(&mft, false)?;
+                let out_deadline = Instant::now() + std::time::Duration::from_millis(4);
+                while self.metrics.lock().map(|m| m.frames_decoded).unwrap_or(0) == decoded_before
+                    && Instant::now() < out_deadline
+                {
+                    self.wait_timer.sleep(std::time::Duration::from_micros(500));
+                    self.pump_async_mft_events(&mft, false)?;
+                }
             } else {
                 if let Err(e) = mft.ProcessInput(0, &sample, 0) {
                     if e.code() == MF_E_NOTACCEPTING {

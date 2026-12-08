@@ -2,21 +2,29 @@ import React, { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
+  Clock,
   Copy,
   EyeOff,
   Fingerprint,
+  Info,
   KeyRound,
+  KeyboardOff,
   Laptop,
   Loader2,
   Lock,
   MonitorSmartphone,
+  Shield,
+  ShieldAlert,
   ShieldCheck,
   Trash2,
+  Volume2,
+  VolumeX,
   XCircle,
   Zap,
 } from "lucide-react";
 import type {
   AppConfig,
+  HostPrivacyPolicyPatch,
   PendingPairRequest,
   TailscaleStatus,
   UnifiedHostStatus,
@@ -28,20 +36,26 @@ interface HostViewProps {
   tailscaleStatus: TailscaleStatus | null;
   appConfig: AppConfig | null;
   togglingService: boolean;
-  togglingPrivacy: boolean;
+  updatingPrivacyPolicy: boolean;
   togglingAutoPair: boolean;
   onToggleAllowRemote: (enabled: boolean) => void;
-  onTogglePrivacy: (enabled: boolean) => void;
-  onToggleAutoPair: (enabled: boolean) => void;
-  onUpdateVirtualDisplayConfig: (
-    key: "host_ensure_only_display" | "host_headless_mode",
-    value: boolean
+  onUpdatePrivacyPolicy: (
+    patch: HostPrivacyPolicyPatch,
+    successMessage?: string
   ) => void;
+  onToggleAutoPair: (enabled: boolean) => void;
   onReviewPendingPair: (req: PendingPairRequest) => void;
   onPairRejected: (req: PendingPairRequest) => void;
   onRevokePairedClient: (hostIp: string) => Promise<void>;
   onNotify: (msg: string) => void;
 }
+
+const LOCK_DELAY_OPTIONS: { value: number; label: string }[] = [
+  { value: 0, label: "立即锁屏" },
+  { value: 5, label: "5 秒" },
+  { value: 15, label: "15 秒" },
+  { value: 30, label: "30 秒" },
+];
 
 function shortenFingerprint(fp: string): string {
   if (fp.length <= 28) return fp;
@@ -53,12 +67,11 @@ export const HostView: React.FC<HostViewProps> = ({
   tailscaleStatus,
   appConfig,
   togglingService,
-  togglingPrivacy,
+  updatingPrivacyPolicy,
   togglingAutoPair,
   onToggleAllowRemote,
-  onTogglePrivacy,
+  onUpdatePrivacyPolicy,
   onToggleAutoPair,
-  onUpdateVirtualDisplayConfig,
   onReviewPendingPair,
   onPairRejected,
   onRevokePairedClient,
@@ -85,14 +98,52 @@ export const HostView: React.FC<HostViewProps> = ({
   const allowRemote = appConfig?.allow_remote_control ?? running;
   const vdaOk = Boolean(hostStatus?.vda_ok);
   const ensureOnly =
+    hostStatus?.ensure_only_display ??
     appConfig?.host_ensure_only_display ??
-    Boolean(hostStatus?.ensure_only_display);
+    true;
   const headless =
-    appConfig?.host_headless_mode ?? Boolean(hostStatus?.headless_mode);
-  const privacyEnabled = Boolean(hostStatus?.privacy_blackout_enabled);
+    hostStatus?.headless_mode ?? appConfig?.host_headless_mode ?? true;
+  const privacyEnabled =
+    hostStatus?.privacy_blackout_enabled ??
+    appConfig?.host_privacy_blackout ??
+    false;
   const privacyReady = Boolean(
     hostStatus?.privacy_mode_ready && vdaOk && ensureOnly && headless
   );
+  const strictPrivacyMode =
+    hostStatus?.strict_privacy_mode ??
+    appConfig?.host_strict_privacy_mode ??
+    false;
+  const muteHostAudio =
+    hostStatus?.mute_host_audio ?? appConfig?.host_mute_audio ?? false;
+  const mutePreferVirtualSink =
+    hostStatus?.mute_prefer_virtual_sink ??
+    appConfig?.host_mute_prefer_virtual_sink ??
+    true;
+  const lockOnDisconnect =
+    hostStatus?.lock_on_disconnect ??
+    appConfig?.host_lock_on_disconnect ??
+    false;
+  const lockDelaySecs =
+    hostStatus?.lock_on_disconnect_delay_secs ??
+    appConfig?.host_lock_on_disconnect_delay_secs ??
+    0;
+  const blockLocalInput =
+    hostStatus?.block_local_input ?? appConfig?.host_block_local_input ?? false;
+  const localInputBlockedActive = Boolean(
+    hostStatus?.local_input_blocked_active
+  );
+  const virtualAudioDetected = Boolean(hostStatus?.virtual_audio_detected);
+  const virtualAudioName = hostStatus?.virtual_audio_name ?? null;
+  const audioPrivacyMode = hostStatus?.audio_privacy_active_mode ?? "off";
+
+  const enabledPrivacyCount = [
+    privacyEnabled,
+    muteHostAudio,
+    lockOnDisconnect,
+    blockLocalInput,
+  ].filter(Boolean).length;
+
   const autoPairSameTailnet =
     hostStatus?.auto_pair_same_tailnet ??
     appConfig?.auto_pair_same_tailnet ??
@@ -150,7 +201,7 @@ export const HostView: React.FC<HostViewProps> = ({
           本机被控
         </h1>
         <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-          管理本机的远程访问权限、隐私防窥与已授权控制设备
+          管理本机的远程访问权限、隐私防窥套件与已授权控制设备
         </p>
       </div>
 
@@ -340,31 +391,339 @@ export const HostView: React.FC<HostViewProps> = ({
 
       {/* Main 2-Column Settings & Paired Clients */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-        {/* Left 7 Cols: Security, Privacy & Display Controls */}
+        {/* Left 7 Cols: Privacy Suite, Display & Pairing Controls */}
         <div className="space-y-5 lg:col-span-7">
+          {/* UU-Style Remote Privacy Suite Card */}
+          <div className="pd-card overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 px-5 py-3.5 dark:border-white/[0.06]">
+              <div className="flex items-center gap-2">
+                <Shield className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+                <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  远程隐私防窥套件
+                </h2>
+                {updatingPrivacyPolicy && (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-500" />
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  className={`tabular-metric inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
+                    enabledPrivacyCount > 0
+                      ? "bg-blue-50 text-blue-700 dark:bg-blue-500/15 dark:text-blue-300"
+                      : "bg-slate-100 text-slate-500 dark:bg-white/[0.06] dark:text-slate-400"
+                  }`}
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      enabledPrivacyCount > 0 ? "bg-blue-500" : "bg-slate-400"
+                    }`}
+                  />
+                  <span>
+                    {enabledPrivacyCount > 0
+                      ? `已启用 ${enabledPrivacyCount} 项防窥保护`
+                      : "未启用防窥保护"}
+                  </span>
+                </span>
+                <kbd
+                  title="串流中快捷键一键切换防窥状态"
+                  className="hidden rounded-md border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-500 sm:inline-block dark:border-white/[0.1] dark:bg-[#1E222E] dark:text-slate-400"
+                >
+                  Ctrl+Alt+Shift+P
+                </kbd>
+              </div>
+            </div>
+
+            <div className="divide-y divide-slate-100 dark:divide-white/[0.06]">
+              {/* 1. Privacy Blackout + Strict Privacy Sub-option */}
+              <div className="px-5 py-4">
+                <SettingToggleHeader
+                  icon={
+                    <EyeOff className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+                  }
+                  title="隐私防窥黑屏"
+                  badges={
+                    privacyEnabled ? (
+                      privacyReady ? (
+                        <StatusPill tone="emerald">
+                          虚拟屏就绪 · 连入熄灭物理屏
+                        </StatusPill>
+                      ) : (
+                        <StatusPill tone="amber">
+                          需开启独占虚拟屏与无头模式
+                        </StatusPill>
+                      )
+                    ) : !privacyReady ? (
+                      <StatusPill tone="slate">虚拟屏待就绪</StatusPill>
+                    ) : null
+                  }
+                  description="远程连接时自动熄灭本机物理屏幕，仅在虚拟显示器上渲染并传输画面，保护办公与个人隐私"
+                  checked={privacyEnabled}
+                  disabled={updatingPrivacyPolicy}
+                  onChange={(next) =>
+                    onUpdatePrivacyPolicy(
+                      { privacy_blackout_enabled: next },
+                      next ? "已开启物理屏防窥黑屏" : "已关闭物理屏防窥黑屏"
+                    )
+                  }
+                />
+
+                {/* Sub-option: Strict Privacy Verification */}
+                <div className="pd-inset mt-3 ml-11 flex items-center justify-between gap-3 px-3.5 py-2.5">
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500 dark:text-amber-400" />
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                        严格防窥校验
+                      </div>
+                      <p className="mt-0.5 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                        SudoVDA 虚拟显示器不可用时拒绝回退至物理显示器，彻底杜绝意外露屏
+                      </p>
+                    </div>
+                  </div>
+                  <ToggleSwitch
+                    checked={strictPrivacyMode}
+                    disabled={updatingPrivacyPolicy}
+                    size="sm"
+                    onChange={(next) =>
+                      onUpdatePrivacyPolicy(
+                        { strict_privacy_mode: next },
+                        next
+                          ? "已开启严格防窥校验（虚拟屏异常时禁止回退物理屏）"
+                          : "已关闭严格防窥校验"
+                      )
+                    }
+                  />
+                </div>
+              </div>
+
+              {/* 2. Mute Host Audio + Capability Badge + Virtual Sink Sub-toggle */}
+              <div className="px-5 py-4">
+                <SettingToggleHeader
+                  icon={
+                    muteHostAudio ? (
+                      <VolumeX className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+                    ) : (
+                      <Volume2 className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+                    )
+                  }
+                  title="被控端远程静音"
+                  badges={
+                    <>
+                      {virtualAudioDetected ? (
+                        <StatusPill
+                          tone="emerald"
+                          title={virtualAudioName ?? undefined}
+                        >
+                          虚拟声卡就绪 · 控制端有声
+                        </StatusPill>
+                      ) : (
+                        <StatusPill tone="amber">
+                          纯静音模式（无虚拟声卡）
+                        </StatusPill>
+                      )}
+                      {muteHostAudio && audioPrivacyMode !== "off" && (
+                        <StatusPill
+                          tone={
+                            audioPrivacyMode === "virtual_sink"
+                              ? "blue"
+                              : "slate"
+                          }
+                        >
+                          {audioPrivacyMode === "virtual_sink"
+                            ? "虚拟声卡路由中"
+                            : "扬声器已静音"}
+                        </StatusPill>
+                      )}
+                    </>
+                  }
+                  description={
+                    virtualAudioDetected && virtualAudioName
+                      ? `远程控制期间抑制本机物理扬声器外放（已识别虚拟声卡：${virtualAudioName}）`
+                      : "远程控制期间抑制本机物理扬声器外放，断连后自动恢复原音频设备"
+                  }
+                  checked={muteHostAudio}
+                  disabled={updatingPrivacyPolicy}
+                  onChange={(next) =>
+                    onUpdatePrivacyPolicy(
+                      { mute_host_audio: next },
+                      next ? "已开启被控端远程静音" : "已关闭被控端远程静音"
+                    )
+                  }
+                />
+
+                {!virtualAudioDetected && (
+                  <div className="mt-3 ml-11 flex items-start gap-2 rounded-xl border border-amber-200/80 bg-amber-50/70 px-3 py-2 text-[11px] leading-relaxed text-amber-800 dark:border-amber-500/25 dark:bg-amber-500/10 dark:text-amber-200">
+                    <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500" />
+                    <span>
+                      当前未检测到虚拟声卡，开启静音将直接静音物理输出（控制端亦无声）。安装{" "}
+                      <span className="font-medium">VB-Cable</span>、
+                      <span className="font-medium">
+                        Steam Streaming Speakers
+                      </span>{" "}
+                      或运行内置脚本{" "}
+                      <code className="rounded bg-amber-100/80 px-1 py-0.5 font-mono text-[10px] dark:bg-amber-500/20">
+                        install-virtual-audio.ps1
+                      </code>{" "}
+                      即可实现本机静音同时保留控制端声音。
+                    </span>
+                  </div>
+                )}
+
+                {muteHostAudio && (
+                  <div className="pd-inset mt-3 ml-11 flex items-center justify-between gap-3 px-3.5 py-2.5">
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                        优先使用虚拟声卡保留控制端声音
+                      </div>
+                      <p className="mt-0.5 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                        {virtualAudioDetected
+                          ? "连入时切换默认播放至虚拟声卡，本机无外放而控制端正常听音；关闭则直接静音物理扬声器"
+                          : "已设为优先路由；安装虚拟声卡后自动生效，当前回退为物理端点纯静音"}
+                      </p>
+                    </div>
+                    <ToggleSwitch
+                      checked={mutePreferVirtualSink}
+                      disabled={updatingPrivacyPolicy}
+                      size="sm"
+                      onChange={(next) =>
+                        onUpdatePrivacyPolicy(
+                          { mute_prefer_virtual_sink: next },
+                          next
+                            ? "已设为优先使用虚拟声卡保留控制端声音"
+                            : "已设为纯物理端点静音模式"
+                        )
+                      }
+                    />
+                  </div>
+                )}
+              </div>
+
+              {/* 3. Lock on Disconnect + Delay Selector */}
+              <div className="px-5 py-4">
+                <SettingToggleHeader
+                  icon={
+                    <Lock className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                  }
+                  title="断开连接后自动锁屏"
+                  badges={
+                    lockOnDisconnect ? (
+                      <StatusPill tone="emerald">
+                        {lockDelaySecs === 0
+                          ? "断连立即锁屏"
+                          : `断连 ${lockDelaySecs} 秒后锁屏`}
+                      </StatusPill>
+                    ) : null
+                  }
+                  description="最后一台远程控制端断开会话后，自动锁定 Windows 桌面（等同 Win + L），防止人走露屏"
+                  checked={lockOnDisconnect}
+                  disabled={updatingPrivacyPolicy}
+                  onChange={(next) =>
+                    onUpdatePrivacyPolicy(
+                      { lock_on_disconnect: next },
+                      next
+                        ? "已开启断开连接后自动锁屏"
+                        : "已关闭断开连接后自动锁屏"
+                    )
+                  }
+                />
+
+                {lockOnDisconnect && (
+                  <div className="pd-inset mt-3 ml-11 flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5">
+                    <div className="flex items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-300">
+                      <Clock className="h-3.5 w-3.5 text-slate-400" />
+                      <span>断连锁屏延迟</span>
+                    </div>
+                    <div className="inline-flex items-center rounded-lg border border-slate-200/80 bg-white p-0.5 dark:border-white/[0.08] dark:bg-[#171A21]">
+                      {LOCK_DELAY_OPTIONS.map((opt) => {
+                        const active = lockDelaySecs === opt.value;
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            disabled={updatingPrivacyPolicy}
+                            onClick={() => {
+                              if (active) return;
+                              onUpdatePrivacyPolicy(
+                                { lock_on_disconnect_delay_secs: opt.value },
+                                opt.value === 0
+                                  ? "已设为断连后立即锁屏"
+                                  : `已设为断连 ${opt.value} 秒后自动锁屏`
+                              );
+                            }}
+                            className={`tabular-metric rounded-md px-2.5 py-1 text-[11px] font-medium transition disabled:opacity-50 ${
+                              active
+                                ? "bg-blue-600 text-white shadow-sm dark:bg-blue-500"
+                                : "text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-white/[0.06] dark:hover:text-slate-200"
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* 4. Block Local Input + Physical Escape Safety Note */}
+              <div className="px-5 py-4">
+                <SettingToggleHeader
+                  icon={
+                    <KeyboardOff className="h-4 w-4 text-rose-600 dark:text-rose-400" />
+                  }
+                  title="禁止被控端本地键鼠输入"
+                  badges={
+                    localInputBlockedActive ? (
+                      <StatusPill tone="rose">本地输入拦截中</StatusPill>
+                    ) : blockLocalInput ? (
+                      <StatusPill tone="blue">连入时生效</StatusPill>
+                    ) : null
+                  }
+                  description="远程控制期间屏蔽被控端本机物理键盘与鼠标输入，防止旁人误触或抢夺焦点"
+                  checked={blockLocalInput}
+                  disabled={updatingPrivacyPolicy}
+                  onChange={(next) =>
+                    onUpdatePrivacyPolicy(
+                      { block_local_input: next },
+                      next
+                        ? "已开启禁止被控端本地键鼠输入（物理端可按 Ctrl+Alt+Esc 或 Ctrl+Alt+Del 紧急解锁）"
+                        : "已关闭禁止被控端本地键鼠输入"
+                    )
+                  }
+                />
+
+                <div className="mt-3 ml-11 flex items-start gap-2 rounded-xl border border-slate-200/80 bg-slate-50/90 px-3 py-2 text-[11px] leading-relaxed text-slate-600 dark:border-white/[0.07] dark:bg-[#111319] dark:text-slate-400">
+                  <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                  <span>
+                    物理端安全逃生通道：任意时刻在本机按下{" "}
+                    <kbd className="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-700 dark:border-white/[0.12] dark:bg-[#1E222E] dark:text-slate-200">
+                      Ctrl+Alt+Esc
+                    </kbd>{" "}
+                    或{" "}
+                    <kbd className="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-700 dark:border-white/[0.12] dark:bg-[#1E222E] dark:text-slate-200">
+                      Ctrl+Alt+Del
+                    </kbd>{" "}
+                    均可立即解除本地键鼠锁定；远端断连或服务退出时也会自动释放。
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Display & Pairing Policy Card */}
           <div className="pd-card overflow-hidden">
             <div className="border-b border-slate-100 px-5 py-3.5 dark:border-white/[0.06]">
               <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                隐私与配对策略
+                显示与配对策略
               </h2>
             </div>
 
             <div className="divide-y divide-slate-100 dark:divide-white/[0.06]">
               <SettingToggleRow
-                icon={<EyeOff className="h-4 w-4 text-blue-600 dark:text-blue-400" />}
-                title="隐私防窥黑屏"
-                description={
-                  privacyReady
-                    ? "远程连接时自动熄灭本机物理屏幕，保护办公隐私"
-                    : "需开启被控服务且虚拟显示器处于独占无头模式后方可启用"
+                icon={
+                  <Zap className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
                 }
-                checked={privacyEnabled}
-                disabled={togglingPrivacy || (!privacyReady && !privacyEnabled)}
-                onChange={onTogglePrivacy}
-              />
-
-              <SettingToggleRow
-                icon={<Zap className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />}
                 title="同账号免密配对"
                 description="同一 Tailscale 账号下的自有设备首次连接时自动完成证书绑定，无需手动输入 PIN"
                 checked={autoPairSameTailnet}
@@ -379,18 +738,32 @@ export const HostView: React.FC<HostViewProps> = ({
                 title="自动匹配控制端分辨率"
                 description="连接时由虚拟显示器独占输出，断连后自动恢复本机物理屏幕排列"
                 checked={ensureOnly}
+                disabled={updatingPrivacyPolicy}
                 onChange={(v) =>
-                  onUpdateVirtualDisplayConfig("host_ensure_only_display", v)
+                  onUpdatePrivacyPolicy(
+                    { ensure_only_display: v },
+                    v
+                      ? "已开启自动匹配控制端分辨率并同步至宿主服务"
+                      : "已关闭自动匹配控制端分辨率并同步至宿主服务"
+                  )
                 }
               />
 
               <SettingToggleRow
-                icon={<Laptop className="h-4 w-4 text-slate-500 dark:text-slate-400" />}
+                icon={
+                  <Laptop className="h-4 w-4 text-slate-500 dark:text-slate-400" />
+                }
                 title="无头熄屏兼容模式"
                 description="本机未接显示器或合盖熄屏时保持虚拟桌面正常渲染"
                 checked={headless}
+                disabled={updatingPrivacyPolicy}
                 onChange={(v) =>
-                  onUpdateVirtualDisplayConfig("host_headless_mode", v)
+                  onUpdatePrivacyPolicy(
+                    { headless_mode: v },
+                    v
+                      ? "已开启无头熄屏兼容模式并同步至宿主服务"
+                      : "已关闭无头熄屏兼容模式并同步至宿主服务"
+                  )
                 }
               />
             </div>
@@ -514,7 +887,8 @@ export const HostView: React.FC<HostViewProps> = ({
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 bg-slate-50/60 px-5 py-3 text-[11px] text-slate-500 dark:border-white/[0.06] dark:bg-[#13161D] dark:text-slate-400">
               <span className="tabular-metric">
                 端口 TCP {hostStatus?.listen_port ?? 47989} · 虚拟屏{" "}
-                {vdaOk ? "就绪" : "待检"}
+                {vdaOk ? "就绪" : "待检"} · 虚拟声卡{" "}
+                {virtualAudioDetected ? "就绪" : "无"}
               </span>
               <span>零外部管理后台 · 本地证书绑定</span>
             </div>
@@ -524,6 +898,105 @@ export const HostView: React.FC<HostViewProps> = ({
     </div>
   );
 };
+
+type PillTone = "emerald" | "amber" | "blue" | "rose" | "slate";
+
+const PILL_TONE_CLASSES: Record<PillTone, string> = {
+  emerald:
+    "bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300",
+  amber:
+    "bg-amber-50 text-amber-700 dark:bg-amber-500/15 dark:text-amber-300",
+  blue: "bg-blue-50 text-blue-700 dark:bg-blue-500/15 dark:text-blue-300",
+  rose: "bg-rose-50 text-rose-700 dark:bg-rose-500/15 dark:text-rose-300",
+  slate:
+    "bg-slate-100 text-slate-600 dark:bg-white/[0.07] dark:text-slate-300",
+};
+
+const StatusPill: React.FC<{
+  tone: PillTone;
+  title?: string;
+  children: React.ReactNode;
+}> = ({ tone, title, children }) => (
+  <span
+    title={title}
+    className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-medium ${PILL_TONE_CLASSES[tone]}`}
+  >
+    {children}
+  </span>
+);
+
+const ToggleSwitch: React.FC<{
+  checked: boolean;
+  disabled?: boolean;
+  size?: "md" | "sm";
+  onChange: (next: boolean) => void;
+}> = ({ checked, disabled, size = "md", onChange }) => (
+  <button
+    type="button"
+    role="switch"
+    aria-checked={checked}
+    disabled={disabled}
+    onClick={() => onChange(!checked)}
+    className={`relative inline-flex shrink-0 cursor-pointer items-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
+      size === "sm" ? "h-5 w-9" : "h-6 w-10"
+    } ${
+      checked
+        ? "bg-blue-600 dark:bg-blue-500"
+        : "bg-slate-200 dark:bg-slate-700"
+    }`}
+  >
+    <span
+      className={`inline-block transform rounded-full bg-white shadow-sm transition-transform ${
+        size === "sm"
+          ? `h-3.5 w-3.5 ${checked ? "translate-x-[19px]" : "translate-x-[3px]"}`
+          : `h-4 w-4 ${checked ? "translate-x-[21px]" : "translate-x-[3px]"}`
+      }`}
+    />
+  </button>
+);
+
+interface SettingToggleHeaderProps {
+  icon: React.ReactNode;
+  title: string;
+  badges?: React.ReactNode;
+  description: string;
+  checked: boolean;
+  disabled?: boolean;
+  onChange: (next: boolean) => void;
+}
+
+const SettingToggleHeader: React.FC<SettingToggleHeaderProps> = ({
+  icon,
+  title,
+  badges,
+  description,
+  checked,
+  disabled,
+  onChange,
+}) => (
+  <div className="flex items-start justify-between gap-4">
+    <div className="flex items-start gap-3 min-w-0">
+      <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-slate-100/90 dark:bg-white/[0.05]">
+        {icon}
+      </div>
+      <div className="min-w-0">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-[13px] font-semibold text-slate-900 dark:text-slate-100">
+            {title}
+          </span>
+          {badges}
+        </div>
+        <p className="mt-0.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+          {description}
+        </p>
+      </div>
+    </div>
+
+    <div className="mt-0.5 shrink-0">
+      <ToggleSwitch checked={checked} disabled={disabled} onChange={onChange} />
+    </div>
+  </div>
+);
 
 interface SettingToggleRowProps {
   icon: React.ReactNode;
@@ -542,38 +1015,14 @@ const SettingToggleRow: React.FC<SettingToggleRowProps> = ({
   disabled,
   onChange,
 }) => (
-  <div className="flex items-center justify-between gap-4 px-5 py-4">
-    <div className="flex items-start gap-3">
-      <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-slate-100/90 dark:bg-white/[0.05]">
-        {icon}
-      </div>
-      <div>
-        <div className="text-[13px] font-semibold text-slate-900 dark:text-slate-100">
-          {title}
-        </div>
-        <p className="mt-0.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-          {description}
-        </p>
-      </div>
-    </div>
-
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
+  <div className="px-5 py-4">
+    <SettingToggleHeader
+      icon={icon}
+      title={title}
+      description={description}
+      checked={checked}
       disabled={disabled}
-      onClick={() => onChange(!checked)}
-      className={`relative inline-flex h-6 w-10 shrink-0 cursor-pointer items-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
-        checked
-          ? "bg-blue-600 dark:bg-blue-500"
-          : "bg-slate-200 dark:bg-slate-700"
-      }`}
-    >
-      <span
-        className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-sm transition-transform ${
-          checked ? "translate-x-[21px]" : "translate-x-[3px]"
-        }`}
-      />
-    </button>
+      onChange={onChange}
+    />
   </div>
 );

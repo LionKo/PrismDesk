@@ -637,6 +637,7 @@ pub fn normalize_encoded_frame_with_headers(
     let mut has_vps = false;
     let mut has_sps = false;
     let mut has_pps = false;
+    let mut has_filler = false;
 
     for &nal in &nals {
         if let Some(t) = annex_b_nal_type(nal, codec) {
@@ -645,7 +646,8 @@ pub fn normalize_encoded_frame_with_headers(
                     32 => has_vps = true,
                     33 => has_sps = true,
                     34 => has_pps = true,
-                    35 | 38 | 39 | 40 => {} // AUD / Filler / SEI
+                    38 => has_filler = true, // FD_NUT (CBR padding)
+                    35 | 39 | 40 => {}       // AUD / SEI
                     16..=21 => {
                         has_vcl = true;
                         is_idr_slice = true;
@@ -658,7 +660,8 @@ pub fn normalize_encoded_frame_with_headers(
                 HostVideoCodec::H264 => match t {
                     7 => has_sps = true,
                     8 => has_pps = true,
-                    6 | 9 | 12 => {} // SEI / AUD / Filler
+                    12 => has_filler = true, // Filler Data (CBR padding)
+                    6 | 9 => {}              // SEI / AUD
                     5 => {
                         has_vcl = true;
                         is_idr_slice = true;
@@ -698,13 +701,13 @@ pub fn normalize_encoded_frame_with_headers(
         };
 
         if let Some(hdrs) = header_bytes {
-            // Reassemble cleanly as [VPS/SPS/PPS] + [VCL IDR slices], dropping duplicate partial headers/AUD/SEI.
+            // Reassemble cleanly as [VPS/SPS/PPS] + [VCL IDR slices], dropping duplicate partial headers/AUD/SEI/Filler.
             let mut out = Vec::with_capacity(hdrs.len() + raw_frame.len());
             out.extend_from_slice(hdrs);
             for &nal in &nals {
                 let keep = match (codec, annex_b_nal_type(nal, codec)) {
-                    (HostVideoCodec::Hevc, Some(32 | 33 | 34 | 35 | 39 | 40)) => false,
-                    (HostVideoCodec::H264, Some(6 | 7 | 8 | 9)) => false,
+                    (HostVideoCodec::Hevc, Some(32 | 33 | 34 | 35 | 38 | 39 | 40)) => false,
+                    (HostVideoCodec::H264, Some(6 | 7 | 8 | 9 | 12)) => false,
                     _ => true,
                 };
                 if keep {
@@ -716,7 +719,7 @@ pub fn normalize_encoded_frame_with_headers(
         }
 
         // Frame already carries complete headers; ensure no oversized SEI/AUD precedes VPS/SPS
-        // so packet 0 always triggers VideoDepacketizer.c::isIdrFrameStart().
+        // so packet 0 always triggers VideoDepacketizer.c::isIdrFrameStart(), and strip CBR Filler NALUs.
         let first_type = annex_b_nal_type(nals[0], codec);
         let starts_clean = match codec {
             HostVideoCodec::Hevc => first_type == Some(32),
@@ -729,8 +732,8 @@ pub fn normalize_encoded_frame_with_headers(
                 out.extend_from_slice(&hdrs);
                 for &nal in &nals {
                     let keep = match (codec, annex_b_nal_type(nal, codec)) {
-                        (HostVideoCodec::Hevc, Some(32 | 33 | 34 | 35 | 39 | 40)) => false,
-                        (HostVideoCodec::H264, Some(6 | 7 | 8 | 9)) => false,
+                        (HostVideoCodec::Hevc, Some(32 | 33 | 34 | 35 | 38 | 39 | 40)) => false,
+                        (HostVideoCodec::H264, Some(6 | 7 | 8 | 9 | 12)) => false,
                         _ => true,
                     };
                     if keep {
@@ -740,10 +743,36 @@ pub fn normalize_encoded_frame_with_headers(
                 return Some(out);
             }
         }
+        if has_filler {
+            let mut out = Vec::with_capacity(raw_frame.len());
+            for &nal in &nals {
+                let is_filler = match (codec, annex_b_nal_type(nal, codec)) {
+                    (HostVideoCodec::Hevc, Some(38)) | (HostVideoCodec::H264, Some(12)) => true,
+                    _ => false,
+                };
+                if !is_filler {
+                    out.extend_from_slice(nal);
+                }
+            }
+            return Some(out);
+        }
         return Some(raw_frame);
     }
 
     pending_prefix.clear();
+    if has_filler {
+        let mut out = Vec::with_capacity(raw_frame.len());
+        for &nal in &nals {
+            let is_filler = match (codec, annex_b_nal_type(nal, codec)) {
+                (HostVideoCodec::Hevc, Some(38)) | (HostVideoCodec::H264, Some(12)) => true,
+                _ => false,
+            };
+            if !is_filler {
+                out.extend_from_slice(nal);
+            }
+        }
+        return Some(out);
+    }
     Some(raw_frame)
 }
 
@@ -897,6 +926,7 @@ mod windows_impl {
         pub pending_outputs: VecDeque<Vec<u8>>,
         pub cached_param_sets: Option<Vec<u8>>,
         pub pending_header_prefix: Vec<u8>,
+        pub wait_timer: crate::stream::HighResWaitableTimer,
     }
 
     impl Drop for MftEncoderInner {
@@ -1177,13 +1207,15 @@ mod windows_impl {
             let mean_bps = config.bitrate_kbps.saturating_mul(1000).max(500_000);
             let bitrate = VARIANT::from(mean_bps);
             let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &bitrate);
-            // Allow modest peak headroom & 0.5s VBV buffer so IDR frames stay sharp without crushing text QP
+            // Keep VBV tight (0.125s, clamped 128 KB..1 MB) so IDR frames stay sharp without
+            // emitting multi-megabyte bursts that inflate UDP transmission latency.
             let max_bps = VARIANT::from(mean_bps.saturating_add(mean_bps / 4));
             let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &max_bps);
-            let vbv_bytes = VARIANT::from((mean_bps / 16).max(256 * 1024));
+            let vbv_bytes = VARIANT::from((mean_bps / 64).clamp(128 * 1024, 1024 * 1024));
             let _ = codec_api.SetValue(&CODECAPI_AVEncCommonBufferSize, &vbv_bytes);
-            // Favor crisp text fidelity (75/100) rather than fastest coarse quantization
-            let qvs = VARIANT::from(75u32);
+            // Balanced quality/speed (50/100) preserves crisp 2K text at high bitrate while
+            // avoiding AMD AMF Quality-preset lookahead and extra encode latency.
+            let qvs = VARIANT::from(50u32);
             let _ = codec_api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &qvs);
             let gop = VARIANT::from(config.fps.max(1).saturating_mul(2));
             let _ = codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &gop);
@@ -1269,6 +1301,7 @@ mod windows_impl {
             pending_outputs: VecDeque::new(),
             cached_param_sets,
             pending_header_prefix: Vec::new(),
+            wait_timer: crate::stream::HighResWaitableTimer::new(),
         })
     }
 
@@ -1459,7 +1492,7 @@ mod windows_impl {
                     {
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(1));
+                    inner.wait_timer.sleep(Duration::from_micros(500));
                 }
                 Err(e) => {
                     return Err(EncoderError::MediaFoundation(format!("GetEvent: {e}")));
@@ -1694,6 +1727,49 @@ mod tests {
         )
         .unwrap();
         assert_eq!(list_annex_b_nal_types(&merged, HostVideoCodec::H264), vec![7, 8, 5]);
+    }
+
+    #[test]
+    fn strips_cbr_filler_data_nalus_from_hevc_and_h264_frames() {
+        let mut cached = None;
+        let mut pending = Vec::new();
+
+        // HEVC P-frame with 4 KB of CBR Filler Data (NAL type 38 -> 0x4C, 0x01)
+        let mut hevc_p = vec![0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0xAA, 0xBB];
+        hevc_p.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x4C, 0x01]);
+        hevc_p.extend(std::iter::repeat_n(0xFFu8, 4096));
+        let cleaned_hevc = normalize_encoded_frame_with_headers(
+            HostVideoCodec::Hevc,
+            &mut cached,
+            &mut pending,
+            hevc_p,
+        )
+        .unwrap();
+        assert_eq!(
+            list_annex_b_nal_types(&cleaned_hevc, HostVideoCodec::Hevc),
+            vec![1]
+        );
+        assert_eq!(cleaned_hevc.len(), 8);
+
+        // H.264 IDR with SPS+PPS+IDR + 4 KB Filler Data (NAL type 12 -> 0x0C)
+        let mut h264_idr = vec![
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E, 0x00, 0x00, 0x00, 0x01, 0x68, 0xCE,
+            0x38, 0x80, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84,
+        ];
+        h264_idr.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x0C]);
+        h264_idr.extend(std::iter::repeat_n(0xFFu8, 4096));
+        let cleaned_h264 = normalize_encoded_frame_with_headers(
+            HostVideoCodec::H264,
+            &mut cached,
+            &mut pending,
+            h264_idr,
+        )
+        .unwrap();
+        assert_eq!(
+            list_annex_b_nal_types(&cleaned_h264, HostVideoCodec::H264),
+            vec![7, 8, 5]
+        );
+        assert_eq!(cleaned_h264.len(), 23);
     }
 
     #[test]

@@ -152,6 +152,57 @@ impl StreamWindowHandle {
         } else {
             false
         };
+        self.invalidate_hud_if_visible(is_visible);
+    }
+
+    /// Updates the brief visual feedback badge on the HUD Lock button after remote lock RPC finishes.
+    pub fn notify_lock_result(&self, ok: bool) {
+        let now_ms = self.created_at.elapsed().as_millis() as u64;
+        let is_visible = if let Ok(mut h) = self.hud_state.lock() {
+            h.set_lock_feedback(if ok { "已锁屏" } else { "失败" }, now_ms);
+            h.visual_state() != HudVisualState::Hidden
+        } else {
+            false
+        };
+        self.invalidate_hud_if_visible(is_visible);
+    }
+
+    /// Silently syncs initial host privacy state queried shortly after session connect.
+    pub fn sync_initial_privacy_state(&self, active: bool, supported: bool) {
+        let now_ms = self.created_at.elapsed().as_millis() as u64;
+        let is_visible = if let Ok(mut h) = self.hud_state.lock() {
+            if supported {
+                h.apply_privacy_state(active, false, now_ms);
+            } else {
+                h.mark_privacy_unsupported(false, now_ms);
+            }
+            h.visual_state() != HudVisualState::Hidden
+        } else {
+            false
+        };
+        self.invalidate_hud_if_visible(is_visible);
+    }
+
+    /// Updates HUD privacy state and displays brief badge feedback after a live privacy toggle RPC.
+    pub fn notify_privacy_toggle_result(&self, active: Option<bool>, supported: bool) {
+        let now_ms = self.created_at.elapsed().as_millis() as u64;
+        let is_visible = if let Ok(mut h) = self.hud_state.lock() {
+            if !supported {
+                h.mark_privacy_unsupported(true, now_ms);
+            } else if let Some(is_active) = active {
+                h.apply_privacy_state(is_active, true, now_ms);
+            } else {
+                h.set_privacy_feedback("失败", now_ms);
+            }
+            h.peek_for_feedback(now_ms);
+            h.visual_state() != HudVisualState::Hidden
+        } else {
+            false
+        };
+        self.invalidate_hud_if_visible(is_visible);
+    }
+
+    fn invalidate_hud_if_visible(&self, is_visible: bool) {
         #[cfg(windows)]
         if is_visible {
             let raw = self.hud_hwnd_raw.load(Ordering::Acquire);
@@ -161,6 +212,8 @@ impl StreamWindowHandle {
                 }
             }
         }
+        #[cfg(not(windows))]
+        let _ = is_visible;
     }
 
     /// Requests clean closure of the native streaming window.
@@ -203,6 +256,8 @@ struct WindowContext {
     first_frame_presented: Arc<AtomicBool>,
     on_resize: Arc<dyn Fn(u32, u32) + Send + Sync>,
     on_disconnect: Arc<dyn Fn() + Send + Sync>,
+    on_toggle_privacy: Arc<dyn Fn(bool) + Send + Sync>,
+    on_remote_lock: Arc<dyn Fn() + Send + Sync>,
     on_remote_shutdown: Arc<dyn Fn() + Send + Sync>,
     log_fn: Arc<dyn Fn(&str) + Send + Sync>,
     forward_input: Arc<AtomicBool>,
@@ -223,11 +278,14 @@ const HUD_TIMER_INTERVAL_MS: u32 = 100;
 const HUD_RTT_POLL_INTERVAL_MS: u64 = 500;
 
 /// Spawns a dedicated Win32 message-loop thread creating the native streaming window + HUD child bar.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_stream_window(
     config: StreamWindowConfig,
     forward_input: Arc<AtomicBool>,
     on_resize: Arc<dyn Fn(u32, u32) + Send + Sync>,
     on_disconnect: Arc<dyn Fn() + Send + Sync>,
+    on_toggle_privacy: Arc<dyn Fn(bool) + Send + Sync>,
+    on_remote_lock: Arc<dyn Fn() + Send + Sync>,
     on_remote_shutdown: Arc<dyn Fn() + Send + Sync>,
     log_fn: Arc<dyn Fn(&str) + Send + Sync>,
 ) -> Result<StreamWindowHandle, String> {
@@ -271,6 +329,8 @@ pub fn spawn_stream_window(
                     first_frame_bg,
                     on_resize,
                     on_disconnect,
+                    on_toggle_privacy,
+                    on_remote_lock,
                     on_remote_shutdown,
                     log_fn,
                     hwnd_raw_bg,
@@ -303,6 +363,8 @@ pub fn spawn_stream_window(
             forward_input,
             on_resize,
             on_disconnect,
+            on_toggle_privacy,
+            on_remote_lock,
             on_remote_shutdown,
             log_fn,
         );
@@ -328,6 +390,8 @@ fn run_win32_window_loop(
     first_frame_presented: Arc<AtomicBool>,
     on_resize: Arc<dyn Fn(u32, u32) + Send + Sync>,
     on_disconnect: Arc<dyn Fn() + Send + Sync>,
+    on_toggle_privacy: Arc<dyn Fn(bool) + Send + Sync>,
+    on_remote_lock: Arc<dyn Fn() + Send + Sync>,
     on_remote_shutdown: Arc<dyn Fn() + Send + Sync>,
     log_fn: Arc<dyn Fn(&str) + Send + Sync>,
     hwnd_raw_slot: Arc<AtomicIsize>,
@@ -501,6 +565,8 @@ fn run_win32_window_loop(
             first_frame_presented,
             on_resize,
             on_disconnect,
+            on_toggle_privacy,
+            on_remote_lock,
             on_remote_shutdown,
             log_fn,
             forward_input,
@@ -753,6 +819,47 @@ unsafe fn apply_shortcut(hwnd: HWND, ctx: &mut WindowContext, action: LocalShort
                     "保持本地"
                 }
             ));
+        }
+        LocalShortcutAction::TogglePrivacy => {
+            trigger_privacy_toggle(hwnd, ctx);
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe fn trigger_privacy_toggle(parent: HWND, ctx: &mut WindowContext) {
+    let now_ms = ctx.now_ms();
+    let toggle_target = if let Ok(mut h) = ctx.hud.lock() {
+        if !h.privacy_supported {
+            h.set_privacy_feedback("不支持", now_ms);
+            h.peek_for_feedback(now_ms);
+            None
+        } else {
+            let enable = !h.privacy_active;
+            h.set_privacy_feedback("切换中", now_ms);
+            h.peek_for_feedback(now_ms);
+            Some(enable)
+        }
+    } else {
+        None
+    };
+
+    sync_hud_window(parent, ctx, false);
+    if !ctx.hud_hwnd.0.is_null() && ctx.last_hud_visual != HudVisualState::Hidden {
+        let _ = InvalidateRect(ctx.hud_hwnd, None, false);
+    }
+
+    match toggle_target {
+        Some(enable) => {
+            (ctx.log_fn)(if enable {
+                "正在开启远端隐私防窥模式..."
+            } else {
+                "正在关闭远端隐私防窥模式..."
+            });
+            (ctx.on_toggle_privacy)(enable);
+        }
+        None => {
+            (ctx.log_fn)("当前远端主机不支持 /privacy 隐私控制接口（旧版主机）");
         }
     }
 }
@@ -1038,6 +1145,17 @@ unsafe extern "system" fn hud_wnd_proc(
                                         LocalShortcutAction::ToggleMouseMode,
                                     );
                                 }
+                                HudButton::Privacy => {
+                                    trigger_privacy_toggle(parent, ctx);
+                                }
+                                HudButton::Lock => {
+                                    if let Ok(mut s) = ctx.hud.lock() {
+                                        s.set_lock_feedback("锁屏中", now_ms);
+                                    }
+                                    let _ = InvalidateRect(hwnd, None, false);
+                                    (ctx.log_fn)("正在发送远端锁屏指令...");
+                                    (ctx.on_remote_lock)();
+                                }
                                 HudButton::Shutdown => {
                                     let outcome = ctx
                                         .hud
@@ -1190,7 +1308,7 @@ unsafe extern "system" fn stream_wnd_proc(
                     (false, false, HudVisualState::Hidden)
                 };
 
-                if vis_changed {
+                if vis_changed || current_vis != ctx.last_hud_visual {
                     sync_hud_window(hwnd, ctx, false);
                 } else if needs_repaint
                     && current_vis != HudVisualState::Hidden

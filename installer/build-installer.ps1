@@ -7,7 +7,8 @@
       - PrismDesk.exe        (src-tauri + embedded native core-client + tray)
       - PrismDeskService.exe (core-host headless Windows service)
       - driver-vda\          (optional integrated PrismDeskVDA driver files)
-      - scripts\             (deploy-personal.ps1, configure-firewall.ps1, install/uninstall-sudovda.ps1)
+      - driver-audio\        (integrated WHQL-signed virtual audio sink for host-mute privacy)
+      - scripts\             (deploy-personal.ps1, configure-firewall.ps1, install/uninstall-sudovda.ps1, install/uninstall-virtual-audio.ps1)
       - LICENSE & BOM.md
 
     Supports BOTH local user-space LLVM-MinGW builds (target\x86_64-pc-windows-gnullvm\release\)
@@ -28,12 +29,16 @@
 
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
-    [string]$Version = '0.1.3',
+    [string]$Version = '0.1.4',
 
     [ValidateSet('Online', 'Offline')]
     [string]$WebView2Mode = 'Online',
 
     [string]$VdaPayloadDir = '',
+
+    [string]$AudioPayloadDir = '',
+
+    [switch]$NoAutoHarvestAudioDriver,
 
     [string]$WebView2InstallerPath = '',
 
@@ -123,11 +128,80 @@ function Select-NewestExistingBinary {
     return $newest.FullName
 }
 
+function Find-SignedVirtualAudioPayload {
+    param(
+        [string]$ExplicitDir,
+        [string]$DefaultPayloadDir,
+        [bool]$AllowDriverStoreHarvest
+    )
+    $candidates = @()
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitDir)) {
+        $candidates += @{ Source = 'explicit_param'; Dir = $ExplicitDir }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($DefaultPayloadDir)) {
+        $candidates += @{ Source = 'repo_local_payload'; Dir = $DefaultPayloadDir }
+    }
+    if ($AllowDriverStoreHarvest) {
+        $driverStoreRepo = Join-Path $env:SystemRoot 'System32\DriverStore\FileRepository'
+        if (Test-Path -LiteralPath $driverStoreRepo -PathType Container) {
+            $storeDirs = @(
+                Get-ChildItem -LiteralPath $driverStoreRepo -Directory -Filter 'steamstreamingspeakers.inf_*' -ErrorAction SilentlyContinue |
+                    Sort-Object -Property LastWriteTimeUtc -Descending
+            )
+            foreach ($sd in $storeDirs) {
+                $candidates += @{ Source = 'windows_driverstore_whql'; Dir = $sd.FullName }
+            }
+        }
+    }
+
+    foreach ($c in $candidates) {
+        $dir = $c.Dir
+        if ([string]::IsNullOrWhiteSpace($dir) -or -not (Test-Path -LiteralPath $dir -PathType Container)) {
+            continue
+        }
+        $inf = Get-ChildItem -LiteralPath $dir -Filter '*.inf' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+        $cat = Get-ChildItem -LiteralPath $dir -Filter '*.cat' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+        $sys = Get-ChildItem -LiteralPath $dir -Filter '*.sys' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -eq $inf -or $null -eq $cat -or $null -eq $sys) {
+            continue
+        }
+        $sig = Get-AuthenticodeSignature -FilePath $cat.FullName -ErrorAction SilentlyContinue
+        $status = if ($null -ne $sig) { $sig.Status.ToString() } else { 'Unknown' }
+        $subject = if ($null -ne $sig -and $null -ne $sig.SignerCertificate) { [string]$sig.SignerCertificate.Subject } else { '' }
+        $issuer = if ($null -ne $sig -and $null -ne $sig.SignerCertificate) { [string]$sig.SignerCertificate.Issuer } else { '' }
+        $isSelfSigned = (-not [string]::IsNullOrWhiteSpace($subject)) -and ($subject -eq $issuer)
+        if ($status -eq 'Valid' -and (-not $isSelfSigned)) {
+            return [ordered]@{
+                found          = $true
+                source         = $c.Source
+                dir            = $dir
+                inf_file       = $inf.Name
+                cat_file       = $cat.Name
+                sys_file       = $sys.Name
+                signer_subject = $subject
+            }
+        }
+    }
+
+    return [ordered]@{
+        found          = $false
+        source         = 'none'
+        dir            = $null
+        inf_file       = $null
+        cat_file       = $null
+        sys_file       = $null
+        signer_subject = $null
+    }
+}
+
 $makeNsisPath = Find-MakeNsis
 $signToolPath = Find-SignTool
 $npmCmd = Get-Command 'npm.cmd' -ErrorAction SilentlyContinue
 $cargoCmd = Get-Command 'cargo.exe' -ErrorAction SilentlyContinue
 $devEnvExists = Test-Path -LiteralPath $devEnvScript -PathType Leaf
+$defaultAudioDir = Join-Path $repoRoot 'core-host\driver-audio'
+$defaultAudioPayloadDir = Join-Path $defaultAudioDir 'payload'
+$audioPayloadInfo = Find-SignedVirtualAudioPayload -ExplicitDir $AudioPayloadDir -DefaultPayloadDir $defaultAudioPayloadDir -AllowDriverStoreHarvest (-not [bool]$NoAutoHarvestAudioDriver)
 
 $expectedSizeNote = if ($WebView2Mode -eq 'Offline') {
     'Offline WebView2 Standalone adds ~127 MB (total unified installer ~145-165 MB).'
@@ -147,7 +221,8 @@ if ($isDryRun) {
         nsi_script            = $nsiPath
         staging_dir           = $stagingDir
         output_exe            = $outputExe
-        packaged_artifacts    = @('PrismDesk.exe', 'PrismDeskService.exe', 'driver-vda (optional)', 'scripts\*', 'LICENSE', 'BOM.md')
+        packaged_artifacts    = @('PrismDesk.exe', 'PrismDeskService.exe', 'driver-vda (optional)', 'driver-audio (WHQL signed)', 'scripts\*', 'LICENSE', 'BOM.md')
+        virtual_audio_payload = $audioPayloadInfo
         toolchain             = [ordered]@{
             npm_found      = [bool]($null -ne $npmCmd)
             cargo_found    = [bool]($null -ne $cargoCmd)
@@ -270,6 +345,28 @@ $resolvedVdaDir = if (-not [string]::IsNullOrWhiteSpace($VdaPayloadDir)) { $VdaP
 if (-not [string]::IsNullOrWhiteSpace($resolvedVdaDir) -and (Test-Path -LiteralPath $resolvedVdaDir -PathType Container)) {
     New-Item -ItemType Directory -Path (Join-Path $stagingDir 'driver-vda') -Force | Out-Null
     Copy-Item -Path (Join-Path $resolvedVdaDir '*') -Destination (Join-Path $stagingDir 'driver-vda') -Recurse -Force
+}
+
+# Stage integrated virtual audio metadata + Microsoft WHQL-signed driver payload
+if (Test-Path -LiteralPath $defaultAudioDir -PathType Container) {
+    $stagedAudioDir = Join-Path $stagingDir 'driver-audio'
+    New-Item -ItemType Directory -Path $stagedAudioDir -Force | Out-Null
+    foreach ($metaFile in @('README.md', 'audio-manifest.json')) {
+        $srcMeta = Join-Path $defaultAudioDir $metaFile
+        if (Test-Path -LiteralPath $srcMeta -PathType Leaf) {
+            Copy-Item -LiteralPath $srcMeta -Destination (Join-Path $stagedAudioDir $metaFile) -Force
+        }
+    }
+    if ($audioPayloadInfo.found) {
+        $stagedAudioPayloadDir = Join-Path $stagedAudioDir 'payload'
+        New-Item -ItemType Directory -Path $stagedAudioPayloadDir -Force | Out-Null
+        foreach ($f in @($audioPayloadInfo.inf_file, $audioPayloadInfo.cat_file, $audioPayloadInfo.sys_file)) {
+            Copy-Item -LiteralPath (Join-Path $audioPayloadInfo.dir $f) -Destination (Join-Path $stagedAudioPayloadDir $f) -Force
+        }
+        Write-Host "  Virtual audio  : $($audioPayloadInfo.inf_file) (source=$($audioPayloadInfo.source), WHQL Valid)"
+    } else {
+        Write-Host '  Virtual audio  : metadata only (no WHQL payload found; installer will reuse existing virtual sink or guide user)' -ForegroundColor Yellow
+    }
 }
 
 if (-not [string]::IsNullOrWhiteSpace($WebView2InstallerPath) -and (Test-Path -LiteralPath $WebView2InstallerPath -PathType Leaf)) {

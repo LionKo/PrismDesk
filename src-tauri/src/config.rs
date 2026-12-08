@@ -40,6 +40,7 @@ pub fn load_config_from_path(path: &Path) -> Result<AppConfig, String> {
     if cfg.host_listen_port == 0 {
         cfg.host_listen_port = 47989;
     }
+    cfg.host_lock_on_disconnect_delay_secs = cfg.host_lock_on_disconnect_delay_secs.min(60);
     Ok(cfg)
 }
 
@@ -94,6 +95,7 @@ where
     if guard.host_listen_port == 0 {
         guard.host_listen_port = 47989;
     }
+    guard.host_lock_on_disconnect_delay_secs = guard.host_lock_on_disconnect_delay_secs.min(60);
     let path = config_file_path();
     save_config_to_path(&path, &guard)?;
     Ok(guard.clone())
@@ -285,6 +287,42 @@ mod tests {
         assert!(loaded.allow_remote_control);
         assert!(loaded.auto_pair_same_tailnet);
         assert_eq!(loaded.role, AppRole::Client);
+        assert!(!loaded.host_strict_privacy_mode);
+        assert!(!loaded.host_mute_audio);
+        assert!(loaded.host_mute_prefer_virtual_sink);
+        assert!(!loaded.host_lock_on_disconnect);
+        assert_eq!(loaded.host_lock_on_disconnect_delay_secs, 0);
+        assert!(!loaded.host_block_local_input);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn privacy_suite_config_fields_roundtrip_and_clamp_lock_delay() {
+        let tmp = std::env::temp_dir().join(format!(
+            "prismdesk-privacy-config-test-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let path = tmp.join("prismdesk.json");
+
+        let mut cfg = AppConfig::default();
+        cfg.host_privacy_blackout = true;
+        cfg.host_strict_privacy_mode = true;
+        cfg.host_mute_audio = true;
+        cfg.host_mute_prefer_virtual_sink = false;
+        cfg.host_lock_on_disconnect = true;
+        cfg.host_lock_on_disconnect_delay_secs = 120;
+        cfg.host_block_local_input = true;
+
+        save_config_to_path(&path, &cfg).expect("save privacy config");
+        let loaded = load_config_from_path(&path).expect("load privacy config");
+        assert!(loaded.host_privacy_blackout);
+        assert!(loaded.host_strict_privacy_mode);
+        assert!(loaded.host_mute_audio);
+        assert!(!loaded.host_mute_prefer_virtual_sink);
+        assert!(loaded.host_lock_on_disconnect);
+        assert_eq!(loaded.host_lock_on_disconnect_delay_secs, 60);
+        assert!(loaded.host_block_local_input);
 
         let _ = fs::remove_dir_all(&tmp);
     }

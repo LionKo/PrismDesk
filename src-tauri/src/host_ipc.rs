@@ -1,8 +1,11 @@
 use crate::config;
 use crate::logger;
 use crate::models::{
-    AppRole, LogComponent, LogLevel, PairedHost, PendingPairRequest, UnifiedHostStatus,
-    UnifiedLogEntry,
+    AppConfig, AppRole, HostPrivacyPolicyPatch, LogComponent, LogLevel, PairedHost,
+    PendingPairRequest, UnifiedHostStatus, UnifiedLogEntry,
+};
+use prismdesk_host::audio_privacy::{
+    is_virtual_audio_sink_name, AudioPrivacyBackend, WindowsAudioPrivacyBackend,
 };
 use prismdesk_host::cert::{PairedClientRecord, PendingPairRequestInfo};
 use prismdesk_host::ipc::{
@@ -170,6 +173,17 @@ pub fn map_snapshot_to_unified_status(
         headless_mode: snap.vda.headless_mode,
         privacy_blackout_enabled: snap.privacy_blackout_enabled,
         privacy_mode_ready: snap.vda.privacy_mode_ready,
+        strict_privacy_mode: snap.strict_privacy_mode,
+        mute_host_audio: snap.mute_host_audio,
+        mute_prefer_virtual_sink: snap.mute_prefer_virtual_sink,
+        lock_on_disconnect: snap.lock_on_disconnect,
+        lock_on_disconnect_delay_secs: snap.lock_on_disconnect_delay_secs,
+        block_local_input: snap.block_local_input,
+        local_input_blocked_active: snap.local_input_blocked_active,
+        virtual_audio_detected: snap.virtual_audio_detected,
+        virtual_audio_name: snap.virtual_audio_name,
+        audio_privacy_active_mode: snap.audio_privacy_active_mode,
+        client_audio_preserved: snap.client_audio_preserved,
         auto_pair_same_tailnet: snap.auto_pair_same_tailnet,
         active_client_count: snap.active_client_count,
         paired_clients: snap
@@ -188,13 +202,36 @@ pub fn map_snapshot_to_unified_status(
     }
 }
 
-fn build_offline_status(last_error: Option<String>) -> UnifiedHostStatus {
-    let cfg = config::get_config_snapshot();
-    let vda_probe = WindowsDisplayBackend.detect_sudovda();
-    let vda_ok = vda_probe.sudovda_detected;
+/// Strictly read-only probe of active Windows render endpoints so the UI can show
+/// virtual audio sink readiness even while `PrismDeskService` is stopped.
+fn probe_virtual_audio_readonly() -> (bool, Option<String>) {
+    match WindowsAudioPrivacyBackend.list_render_endpoints() {
+        Ok(endpoints) => {
+            if let Some(ep) = endpoints
+                .into_iter()
+                .find(|ep| ep.is_virtual || is_virtual_audio_sink_name(&ep.friendly_name))
+            {
+                (true, Some(ep.friendly_name))
+            } else {
+                (false, None)
+            }
+        }
+        Err(_) => (false, None),
+    }
+}
+
+fn build_offline_status_with_probes(
+    cfg: &AppConfig,
+    service_installed: bool,
+    vda_ok: bool,
+    virtual_audio_detected: bool,
+    virtual_audio_name: Option<String>,
+    legacy_conflict: Option<String>,
+    last_error: Option<String>,
+) -> UnifiedHostStatus {
     let privacy_ready = vda_ok && cfg.host_ensure_only_display && cfg.host_headless_mode;
     UnifiedHostStatus {
-        service_installed: is_windows_service_installed("PrismDeskService"),
+        service_installed,
         service_running: false,
         ipc_connected: false,
         pipe_name: pipe_name(),
@@ -209,14 +246,40 @@ fn build_offline_status(last_error: Option<String>) -> UnifiedHostStatus {
         headless_mode: cfg.host_headless_mode,
         privacy_blackout_enabled: cfg.host_privacy_blackout,
         privacy_mode_ready: privacy_ready,
+        strict_privacy_mode: cfg.host_strict_privacy_mode,
+        mute_host_audio: cfg.host_mute_audio,
+        mute_prefer_virtual_sink: cfg.host_mute_prefer_virtual_sink,
+        lock_on_disconnect: cfg.host_lock_on_disconnect,
+        lock_on_disconnect_delay_secs: cfg.host_lock_on_disconnect_delay_secs.min(60),
+        block_local_input: cfg.host_block_local_input,
+        local_input_blocked_active: false,
+        virtual_audio_detected,
+        virtual_audio_name,
+        audio_privacy_active_mode: "off".to_string(),
+        client_audio_preserved: true,
         auto_pair_same_tailnet: cfg.auto_pair_same_tailnet,
         active_client_count: 0,
         paired_clients: Vec::new(),
         pending_pair_requests: Vec::new(),
         listen_port: cfg.host_listen_port,
-        legacy_conflict: detect_legacy_service_conflict(),
+        legacy_conflict,
         last_error,
     }
+}
+
+fn build_offline_status(last_error: Option<String>) -> UnifiedHostStatus {
+    let cfg = config::get_config_snapshot();
+    let vda_probe = WindowsDisplayBackend.detect_sudovda();
+    let (virtual_audio_detected, virtual_audio_name) = probe_virtual_audio_readonly();
+    build_offline_status_with_probes(
+        &cfg,
+        is_windows_service_installed("PrismDeskService"),
+        vda_probe.sudovda_detected,
+        virtual_audio_detected,
+        virtual_audio_name,
+        detect_legacy_service_conflict(),
+        last_error,
+    )
 }
 
 fn query_status_over_pipe() -> Result<UnifiedHostStatus, String> {
@@ -502,6 +565,146 @@ pub async fn get_pending_pair_requests() -> Result<Vec<PendingPairRequest>, Stri
     .map_err(|e| format!("查询待审批配对任务异常: {e}"))?
 }
 
+/// Applies a partial `HostPrivacyPolicyPatch` onto `AppConfig`, clamping
+/// `lock_on_disconnect_delay_secs` to `0..=60`.
+pub fn apply_privacy_policy_patch_to_config(
+    cfg: &mut AppConfig,
+    policy: &HostPrivacyPolicyPatch,
+) {
+    if let Some(v) = policy.privacy_blackout_enabled {
+        cfg.host_privacy_blackout = v;
+    }
+    if let Some(v) = policy.ensure_only_display {
+        cfg.host_ensure_only_display = v;
+    }
+    if let Some(v) = policy.headless_mode {
+        cfg.host_headless_mode = v;
+    }
+    if let Some(v) = policy.strict_privacy_mode {
+        cfg.host_strict_privacy_mode = v;
+    }
+    if let Some(v) = policy.mute_host_audio {
+        cfg.host_mute_audio = v;
+    }
+    if let Some(v) = policy.mute_prefer_virtual_sink {
+        cfg.host_mute_prefer_virtual_sink = v;
+    }
+    if let Some(v) = policy.lock_on_disconnect {
+        cfg.host_lock_on_disconnect = v;
+    }
+    if let Some(v) = policy.lock_on_disconnect_delay_secs {
+        cfg.host_lock_on_disconnect_delay_secs = v.min(60);
+    }
+    if let Some(v) = policy.block_local_input {
+        cfg.host_block_local_input = v;
+    }
+}
+
+/// Converts a `HostPrivacyPolicyPatch` into the corresponding Named Pipe `IpcRequest`,
+/// clamping `lock_on_disconnect_delay_secs` to `0..=60`.
+pub fn build_update_privacy_policy_ipc_request(policy: &HostPrivacyPolicyPatch) -> IpcRequest {
+    IpcRequest::UpdatePrivacyPolicy {
+        privacy_blackout_enabled: policy.privacy_blackout_enabled,
+        ensure_only_display: policy.ensure_only_display,
+        headless_mode: policy.headless_mode,
+        strict_privacy_mode: policy.strict_privacy_mode,
+        mute_host_audio: policy.mute_host_audio,
+        mute_prefer_virtual_sink: policy.mute_prefer_virtual_sink,
+        lock_on_disconnect: policy.lock_on_disconnect,
+        lock_on_disconnect_delay_secs: policy.lock_on_disconnect_delay_secs.map(|d| d.min(60)),
+        block_local_input: policy.block_local_input,
+    }
+}
+
+fn summarize_privacy_policy_patch(policy: &HostPrivacyPolicyPatch) -> String {
+    let mut parts = Vec::new();
+    if let Some(v) = policy.privacy_blackout_enabled {
+        parts.push(format!("blackout={v}"));
+    }
+    if let Some(v) = policy.ensure_only_display {
+        parts.push(format!("only_display={v}"));
+    }
+    if let Some(v) = policy.headless_mode {
+        parts.push(format!("headless={v}"));
+    }
+    if let Some(v) = policy.strict_privacy_mode {
+        parts.push(format!("strict={v}"));
+    }
+    if let Some(v) = policy.mute_host_audio {
+        parts.push(format!("mute={v}"));
+    }
+    if let Some(v) = policy.mute_prefer_virtual_sink {
+        parts.push(format!("prefer_virtual_sink={v}"));
+    }
+    if let Some(v) = policy.lock_on_disconnect {
+        parts.push(format!("lock_on_disconnect={v}"));
+    }
+    if let Some(v) = policy.lock_on_disconnect_delay_secs {
+        parts.push(format!("lock_delay={}s", v.min(60)));
+    }
+    if let Some(v) = policy.block_local_input {
+        parts.push(format!("block_input={v}"));
+    }
+    if parts.is_empty() {
+        "no_changes".to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
+#[tauri::command]
+pub async fn update_host_privacy_policy(
+    policy: HostPrivacyPolicyPatch,
+) -> Result<UnifiedHostStatus, String> {
+    tokio::task::spawn_blocking(move || {
+        if let Err(err) = config::mutate_config(|cfg| {
+            apply_privacy_policy_patch_to_config(cfg, &policy);
+        }) {
+            logger::log_entry(
+                LogLevel::Warn,
+                LogComponent::Host,
+                "prismdesk::host_ipc",
+                format!("写入 prismdesk.json 远程隐私策略失败：{err}"),
+            );
+        }
+
+        let summary = summarize_privacy_policy_patch(&policy);
+        let req = build_update_privacy_policy_ipc_request(&policy);
+        match send_ipc_request_sync(&pipe_name(), req) {
+            Ok(resp) if resp.ok => {
+                logger::log_entry(
+                    LogLevel::Info,
+                    LogComponent::Host,
+                    "prismdesk::host_ipc",
+                    format!("已更新宿主远程隐私防窥策略（{summary}）"),
+                );
+                if let Some(IpcResponseData::HostStatus(snap)) = resp.data {
+                    return Ok(map_snapshot_to_unified_status(
+                        snap,
+                        is_windows_service_installed("PrismDeskService"),
+                        detect_legacy_service_conflict(),
+                    ));
+                }
+                Ok(build_offline_status(None))
+            }
+            Ok(resp) => Err(resp
+                .error
+                .unwrap_or_else(|| "更新宿主远程隐私策略失败".to_string())),
+            Err(_) => {
+                logger::log_entry(
+                    LogLevel::Info,
+                    LogComponent::Host,
+                    "prismdesk::host_ipc",
+                    format!("已保存远程隐私防窥策略至 prismdesk.json（宿主服务当前离线：{summary}）"),
+                );
+                Ok(build_offline_status(None))
+            }
+        }
+    })
+    .await
+    .map_err(|e| format!("更新远程隐私策略任务异常: {e}"))?
+}
+
 #[tauri::command]
 pub async fn set_host_privacy_mode(enabled: bool) -> Result<UnifiedHostStatus, String> {
     tokio::task::spawn_blocking(move || {
@@ -685,5 +888,173 @@ mod tests {
         });
         assert_eq!(mapped.pin_hint, None);
         assert_eq!(mapped.client_ip, "100.64.0.9");
+    }
+
+    #[test]
+    fn maps_host_status_snapshot_privacy_fields_end_to_end() {
+        use prismdesk_host::encoder::HostEncoderCapabilities;
+        use prismdesk_host::vda::VirtualDisplayState;
+
+        let snap = HostStatusSnapshot {
+            service_running: true,
+            streaming_host_active: true,
+            run_mode: "service".into(),
+            pipe_name: DEFAULT_PIPE_NAME.into(),
+            http_port: 47989,
+            https_port: 47984,
+            rtsp_port: 48010,
+            hostname: "Workstation-A".into(),
+            host_unique_id: "uid-1".into(),
+            host_cert_fingerprint: "fp-1".into(),
+            active_client_count: 1,
+            privacy_blackout_enabled: true,
+            auto_pair_same_tailnet: true,
+            strict_privacy_mode: true,
+            mute_host_audio: true,
+            mute_prefer_virtual_sink: true,
+            lock_on_disconnect: true,
+            lock_on_disconnect_delay_secs: 15,
+            block_local_input: true,
+            local_input_blocked_active: true,
+            virtual_audio_detected: true,
+            virtual_audio_name: Some("Steam Streaming Speakers".into()),
+            audio_privacy_active_mode: "virtual_sink".into(),
+            client_audio_preserved: true,
+            vda: VirtualDisplayState {
+                sudovda_ok: true,
+                ensure_only_display: true,
+                headless_mode: true,
+                privacy_mode_ready: true,
+                exclusive_active: true,
+                active_mode: Some((2560, 1440, 60)),
+                has_restore_snapshot: true,
+                device_path: Some(r"\\?\root#sudomaker#sudovda".into()),
+            },
+            encoder_caps: HostEncoderCapabilities {
+                adapter_name: "Test GPU".into(),
+                vendor: "Test".into(),
+                h264_hw: true,
+                hevc_8bit: true,
+                hevc_10bit_hdr: true,
+                hevc_444: false,
+                av1_encode: false,
+                server_codec_mode_support: 0x0301,
+                mft_encoders: Vec::new(),
+                notes: "test".into(),
+            },
+            paired_clients: Vec::new(),
+            pending_pair_requests: Vec::new(),
+        };
+
+        let unified = map_snapshot_to_unified_status(snap, true, None);
+        assert!(unified.service_running);
+        assert!(unified.privacy_blackout_enabled);
+        assert!(unified.strict_privacy_mode);
+        assert!(unified.mute_host_audio);
+        assert!(unified.mute_prefer_virtual_sink);
+        assert!(unified.lock_on_disconnect);
+        assert_eq!(unified.lock_on_disconnect_delay_secs, 15);
+        assert!(unified.block_local_input);
+        assert!(unified.local_input_blocked_active);
+        assert!(unified.virtual_audio_detected);
+        assert_eq!(
+            unified.virtual_audio_name.as_deref(),
+            Some("Steam Streaming Speakers")
+        );
+        assert_eq!(unified.audio_privacy_active_mode, "virtual_sink");
+        assert!(unified.client_audio_preserved);
+    }
+
+    #[test]
+    fn offline_status_reflects_config_and_probes_safely() {
+        let mut cfg = AppConfig::default();
+        cfg.host_privacy_blackout = true;
+        cfg.host_strict_privacy_mode = true;
+        cfg.host_mute_audio = true;
+        cfg.host_mute_prefer_virtual_sink = false;
+        cfg.host_lock_on_disconnect = true;
+        cfg.host_lock_on_disconnect_delay_secs = 99;
+        cfg.host_block_local_input = true;
+
+        let offline = build_offline_status_with_probes(
+            &cfg,
+            true,
+            true,
+            true,
+            Some("VB-Audio Virtual Cable".into()),
+            None,
+            None,
+        );
+        assert!(!offline.service_running);
+        assert!(!offline.ipc_connected);
+        assert!(offline.privacy_blackout_enabled);
+        assert!(offline.strict_privacy_mode);
+        assert!(offline.mute_host_audio);
+        assert!(!offline.mute_prefer_virtual_sink);
+        assert!(offline.lock_on_disconnect);
+        assert_eq!(offline.lock_on_disconnect_delay_secs, 60);
+        assert!(offline.block_local_input);
+        assert!(!offline.local_input_blocked_active);
+        assert!(offline.virtual_audio_detected);
+        assert_eq!(
+            offline.virtual_audio_name.as_deref(),
+            Some("VB-Audio Virtual Cable")
+        );
+        assert_eq!(offline.audio_privacy_active_mode, "off");
+        assert!(offline.client_audio_preserved);
+    }
+
+    #[test]
+    fn privacy_policy_patch_updates_config_and_ipc_request_with_delay_clamp() {
+        let mut cfg = AppConfig::default();
+        let patch: HostPrivacyPolicyPatch = serde_json::from_str(
+            r#"{
+                "privacy_blackout_enabled": true,
+                "strict_privacy_mode": true,
+                "mute_host_audio": true,
+                "mute_prefer_virtual_sink": false,
+                "lock_on_disconnect": true,
+                "lock_on_disconnect_delay_secs": 180,
+                "block_local_input": true
+            }"#,
+        )
+        .expect("deserialize patch");
+
+        apply_privacy_policy_patch_to_config(&mut cfg, &patch);
+        assert!(cfg.host_privacy_blackout);
+        assert!(cfg.host_ensure_only_display); // untouched default
+        assert!(cfg.host_headless_mode); // untouched default
+        assert!(cfg.host_strict_privacy_mode);
+        assert!(cfg.host_mute_audio);
+        assert!(!cfg.host_mute_prefer_virtual_sink);
+        assert!(cfg.host_lock_on_disconnect);
+        assert_eq!(cfg.host_lock_on_disconnect_delay_secs, 60);
+        assert!(cfg.host_block_local_input);
+
+        let req = build_update_privacy_policy_ipc_request(&patch);
+        match req {
+            IpcRequest::UpdatePrivacyPolicy {
+                privacy_blackout_enabled,
+                ensure_only_display,
+                headless_mode,
+                strict_privacy_mode,
+                mute_host_audio,
+                mute_prefer_virtual_sink,
+                lock_on_disconnect,
+                lock_on_disconnect_delay_secs,
+                block_local_input,
+            } => {
+                assert_eq!(privacy_blackout_enabled, Some(true));
+                assert_eq!(ensure_only_display, None);
+                assert_eq!(headless_mode, None);
+                assert_eq!(strict_privacy_mode, Some(true));
+                assert_eq!(mute_host_audio, Some(true));
+                assert_eq!(mute_prefer_virtual_sink, Some(false));
+                assert_eq!(lock_on_disconnect, Some(true));
+                assert_eq!(lock_on_disconnect_delay_secs, Some(60));
+                assert_eq!(block_local_input, Some(true));
+            }
+            other => panic!("unexpected IPC request variant: {:?}", other),
+        }
     }
 }

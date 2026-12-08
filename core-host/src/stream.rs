@@ -528,6 +528,219 @@ pub fn is_valid_udp_ping(datagram: &[u8], expected_ss_payload: &[u8; 16]) -> boo
     false
 }
 
+/// Bounded FIFO capacity between the capture/encode thread and UDP video sender.
+/// Kept intentionally small (2 frames) so stale frames can never pile up into multi-second lag.
+pub const VIDEO_FRAME_QUEUE_CAPACITY: usize = 2;
+
+/// Packet micro-pacing parameters for very large video frames (e.g. 2K/4K IDR bursts).
+/// Uses high-resolution busy-wait pacing capped strictly at `max_frame_budget_us` instead of
+/// OS millisecond sleeps (`tokio::time::sleep`), which quantize to ~15.6ms on Windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoBurstPacing {
+    pub batch_packets: usize,
+    pub batch_interval_us: u64,
+    pub max_frame_budget_us: u64,
+}
+
+/// Computes optional micro-pacing for a single encoded video frame's UDP packet burst.
+///
+/// - Normal frames (`<= 64` packets, ~64 KB) return `None` and transmit immediately into the
+///   2 MB UDP `SO_SNDBUF` with zero artificial delay.
+/// - Oversized frames / IDR bursts (`> 64` packets) pace every 16 packets by 40µs, strictly
+///   capped at 1.5ms total per frame so Tailscale WireGuard queues stay smooth without stalling.
+pub fn compute_video_burst_pacing(packet_count: usize) -> Option<VideoBurstPacing> {
+    if packet_count <= 64 {
+        return None;
+    }
+    Some(VideoBurstPacing {
+        batch_packets: 16,
+        batch_interval_us: 40,
+        max_frame_budget_us: 1_500,
+    })
+}
+
+/// RAII guard raising Windows process timer resolution to 1ms and opting out of Windows 11
+/// background timer-resolution throttling for the lifetime of an active streaming session.
+pub struct HighResTimerGuard {
+    #[cfg(windows)]
+    active: bool,
+}
+
+impl HighResTimerGuard {
+    pub fn acquire() -> Self {
+        #[cfg(windows)]
+        {
+            #[repr(C)]
+            struct ProcessPowerThrottlingState {
+                version: u32,
+                control_mask: u32,
+                state_mask: u32,
+            }
+            const PROCESS_POWER_THROTTLING: u32 = 4;
+            const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+            const PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION: u32 = 0x4;
+
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn GetCurrentProcess() -> *mut std::ffi::c_void;
+                fn SetProcessInformation(
+                    h_process: *mut std::ffi::c_void,
+                    process_information_class: u32,
+                    process_information: *const std::ffi::c_void,
+                    process_information_size: u32,
+                ) -> i32;
+            }
+            #[link(name = "winmm")]
+            extern "system" {
+                fn timeBeginPeriod(u_period: u32) -> u32;
+            }
+
+            unsafe {
+                // Opt out of Windows 11 background process timer-resolution throttling so Session 1
+                // SYSTEM worker threads respect 1ms timers even without a foreground window.
+                let state = ProcessPowerThrottlingState {
+                    version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                    control_mask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+                    state_mask: 0,
+                };
+                let _ = SetProcessInformation(
+                    GetCurrentProcess(),
+                    PROCESS_POWER_THROTTLING,
+                    &state as *const _ as *const std::ffi::c_void,
+                    std::mem::size_of::<ProcessPowerThrottlingState>() as u32,
+                );
+                let rc = timeBeginPeriod(1);
+                Self { active: rc == 0 }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.active {
+            #[link(name = "winmm")]
+            extern "system" {
+                fn timeEndPeriod(u_period: u32) -> u32;
+            }
+            unsafe {
+                let _ = timeEndPeriod(1);
+            }
+            self.active = false;
+        }
+    }
+}
+
+/// Reusable Windows high-resolution waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`)
+/// providing sub-millisecond (~0.5ms) kernel wakeups without burning CPU or suffering 15.6ms
+/// default tick quantization.
+pub(crate) struct HighResWaitableTimer {
+    #[cfg(windows)]
+    handle: *mut std::ffi::c_void,
+}
+
+#[cfg(windows)]
+unsafe impl Send for HighResWaitableTimer {}
+
+impl HighResWaitableTimer {
+    pub fn new() -> Self {
+        #[cfg(windows)]
+        {
+            const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+            const SYNCHRONIZE_AND_MODIFY: u32 = 0x0010_0002;
+
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn CreateWaitableTimerExW(
+                    lp_timer_attributes: *const std::ffi::c_void,
+                    lp_timer_name: *const u16,
+                    dw_flags: u32,
+                    dw_desired_access: u32,
+                ) -> *mut std::ffi::c_void;
+            }
+
+            let handle = unsafe {
+                CreateWaitableTimerExW(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    SYNCHRONIZE_AND_MODIFY,
+                )
+            };
+            Self { handle }
+        }
+        #[cfg(not(windows))]
+        {
+            Self {}
+        }
+    }
+
+    pub fn sleep(&self, duration: Duration) {
+        if duration.is_zero() {
+            return;
+        }
+        #[cfg(windows)]
+        if !self.handle.is_null() {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn SetWaitableTimer(
+                    h_timer: *mut std::ffi::c_void,
+                    lp_due_time: *const i64,
+                    l_period: i32,
+                    pfn_completion_routine: *const std::ffi::c_void,
+                    lp_arg_to_completion_routine: *const std::ffi::c_void,
+                    f_resume: i32,
+                ) -> i32;
+                fn WaitForSingleObject(
+                    h_handle: *mut std::ffi::c_void,
+                    dw_milliseconds: u32,
+                ) -> u32;
+            }
+            const INFINITE: u32 = 0xFFFF_FFFF;
+            let ticks_100ns = (duration.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64;
+            let due_time = -ticks_100ns;
+            let ok = unsafe {
+                SetWaitableTimer(
+                    self.handle,
+                    &due_time,
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                )
+            };
+            if ok != 0 {
+                unsafe {
+                    let _ = WaitForSingleObject(self.handle, INFINITE);
+                }
+                return;
+            }
+        }
+        std::thread::sleep(duration);
+    }
+}
+
+impl Drop for HighResWaitableTimer {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if !self.handle.is_null() {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+            }
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
 /// Best-effort increase of UDP socket `SO_SNDBUF` to absorb large IDR bursts over Tailscale.
 #[cfg(windows)]
 fn tune_udp_send_buffer(sock: &UdpSocket, buf_bytes: i32) {
@@ -802,6 +1015,25 @@ pub struct VideoFrameUnit {
     pub is_idr: bool,
 }
 
+/// Reason a streaming session ended — used to safely filter disconnect auto-lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionCleanupReason {
+    ClientDisconnected,
+    Cancelled,
+    AbandonedBeforeConnect,
+    ReplacedByNewSession,
+    ServiceStopping,
+}
+
+impl SessionCleanupReason {
+    /// Only an actual client disconnect or explicit `/cancel` qualifies for disconnect auto-lock.
+    /// Reconnects (`ReplacedByNewSession`), abandoned handshakes (`AbandonedBeforeConnect`), and
+    /// service shutdown (`ServiceStopping`) must NEVER unexpectedly lock the workstation.
+    pub fn should_trigger_auto_lock(&self) -> bool {
+        matches!(self, Self::ClientDisconnected | Self::Cancelled)
+    }
+}
+
 /// Manages the active streaming session (real ENet control + UDP video/audio pipelines + capture/encode/input).
 #[derive(Clone)]
 pub struct StreamingSessionManager {
@@ -821,14 +1053,17 @@ struct ActiveStreamState {
     running: Arc<AtomicBool>,
     idr_requested: Arc<AtomicBool>,
     desktop_switched: Arc<AtomicBool>,
+    capture_reopen_requested: Arc<AtomicBool>,
+    capture_target: Arc<Mutex<(bool, Option<String>)>>,
     active_monitor_bounds: Arc<Mutex<Option<MonitorBounds>>>,
     video_tx: Option<tokio::sync::mpsc::Sender<VideoFrameUnit>>,
     audio_tx: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
-    os_threads: Vec<std::thread::JoinHandle<()>>,
+    control_thread: Option<std::thread::JoinHandle<()>>,
+    media_threads: Vec<std::thread::JoinHandle<()>>,
     async_tasks: Vec<tokio::task::JoinHandle<()>>,
     telemetry: Arc<SessionTelemetry>,
     input_observer: Option<InputObserver>,
-    on_session_cleanup: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_session_cleanup: Option<Arc<dyn Fn(SessionCleanupReason) + Send + Sync>>,
     default_inject_os_input: bool,
     default_enable_hardware_capture: bool,
 }
@@ -848,10 +1083,13 @@ impl StreamingSessionManager {
                 running: Arc::new(AtomicBool::new(false)),
                 idr_requested: Arc::new(AtomicBool::new(false)),
                 desktop_switched: Arc::new(AtomicBool::new(false)),
+                capture_reopen_requested: Arc::new(AtomicBool::new(false)),
+                capture_target: Arc::new(Mutex::new((false, None))),
                 active_monitor_bounds: Arc::new(Mutex::new(None)),
                 video_tx: None,
                 audio_tx: None,
-                os_threads: Vec::new(),
+                control_thread: None,
+                media_threads: Vec::new(),
                 async_tasks: Vec::new(),
                 telemetry: Arc::new(SessionTelemetry::default()),
                 input_observer: None,
@@ -863,11 +1101,37 @@ impl StreamingSessionManager {
         }
     }
 
-    /// Registers a cleanup callback (e.g. restoring physical displays via `VirtualDisplayManager`)
-    /// invoked automatically when a client disconnects or an abandoned session tears down.
-    pub fn set_cleanup_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+    /// Registers a cleanup callback (e.g. restoring physical displays, host audio, input guard,
+    /// and conditional disconnect auto-lock) invoked strictly AFTER stream threads stop.
+    pub fn set_cleanup_hook(&self, hook: Arc<dyn Fn(SessionCleanupReason) + Send + Sync>) {
         let mut guard = self.inner.lock().expect("stream mutex poisoned");
         guard.on_session_cleanup = Some(hook);
+    }
+
+    /// Returns the active session's `(width, height, fps)` if a session is currently active.
+    pub fn active_display_mode(&self) -> Option<(u32, u32, u32)> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.active_config.as_ref().map(|c| (c.width, c.height, c.fps)))
+    }
+
+    /// Updates the live DXGI capture target (e.g. during `/privacy?blackout=0|1`) so the video
+    /// capture thread safely reopens Desktop Duplication on the switched monitor without crashing.
+    pub fn update_capture_target(
+        &self,
+        use_virtual_display: bool,
+        target_output_name: Option<String>,
+    ) {
+        let guard = self.inner.lock().expect("stream mutex poisoned");
+        if let Ok(mut target) = guard.capture_target.lock() {
+            *target = (use_virtual_display, target_output_name);
+        }
+        guard.desktop_switched.store(true, Ordering::Release);
+        guard.idr_requested.store(true, Ordering::Release);
+        guard
+            .capture_reopen_requested
+            .store(true, Ordering::Release);
     }
 
     pub fn hardware_capture_enabled(&self) -> bool {
@@ -905,8 +1169,16 @@ impl StreamingSessionManager {
     fn take_teardown_handles(
         &self,
         clear_config: bool,
-    ) -> (Vec<std::thread::JoinHandle<()>>, Vec<tokio::task::JoinHandle<()>>) {
+    ) -> (
+        bool,
+        Vec<std::thread::JoinHandle<()>>,
+        Vec<tokio::task::JoinHandle<()>>,
+        Option<Arc<dyn Fn(SessionCleanupReason) + Send + Sync>>,
+    ) {
         let mut guard = self.inner.lock().expect("stream mutex poisoned");
+        let was_active = guard.running.load(Ordering::SeqCst)
+            || guard.active_config.is_some()
+            || guard.bound_ports.is_some();
         guard.session_gen = guard.session_gen.wrapping_add(1);
         if let Some(prev) = guard.shutdown_tx.take() {
             let _ = prev.send(true);
@@ -914,6 +1186,8 @@ impl StreamingSessionManager {
         guard.running.store(false, Ordering::SeqCst);
         guard.idr_requested = Arc::new(AtomicBool::new(false));
         guard.desktop_switched = Arc::new(AtomicBool::new(false));
+        guard.capture_reopen_requested = Arc::new(AtomicBool::new(false));
+        guard.capture_target = Arc::new(Mutex::new((false, None)));
         guard.active_monitor_bounds = Arc::new(Mutex::new(None));
         guard.bound_ports = None;
         guard.media_started = false;
@@ -924,12 +1198,16 @@ impl StreamingSessionManager {
         if clear_config {
             guard.active_config = None;
         }
-        let os_threads = std::mem::take(&mut guard.os_threads);
+        let mut os_threads = std::mem::take(&mut guard.media_threads);
+        if let Some(ctrl) = guard.control_thread.take() {
+            os_threads.push(ctrl);
+        }
         let async_tasks = std::mem::take(&mut guard.async_tasks);
-        (os_threads, async_tasks)
+        let cleanup_hook = guard.on_session_cleanup.clone();
+        (was_active, os_threads, async_tasks, cleanup_hook)
     }
 
-    fn install_prepared_config(&self, mut config: StreamSessionConfig) {
+    pub fn install_session_config(&self, mut config: StreamSessionConfig) {
         let mut guard = self.inner.lock().expect("stream mutex poisoned");
         guard.telemetry = Arc::new(SessionTelemetry::default());
         config.inject_os_input = guard.default_inject_os_input && config.inject_os_input;
@@ -944,19 +1222,23 @@ impl StreamingSessionManager {
         if config.control_connect_data == 0 {
             config.control_connect_data = generate_control_connect_data();
         }
+        if let Ok(mut target) = guard.capture_target.lock() {
+            *target = (config.use_virtual_display, config.target_output_name.clone());
+        }
         guard.active_config = Some(config);
     }
 
     /// Cleanly tears down any previous session (joining OS threads & waiting for UDP/ENet sockets
     /// to close so fixed ports `47998/47999/48000` never hit `WSAEADDRINUSE`) and installs `config`.
     pub async fn prepare_session_async(&self, config: StreamSessionConfig) {
-        self.stop_session_async().await;
-        self.install_prepared_config(config);
+        self.stop_session_with_reason_async(SessionCleanupReason::ReplacedByNewSession)
+            .await;
+        self.install_session_config(config);
     }
 
     pub fn prepare_session(&self, config: StreamSessionConfig) {
-        self.stop_session();
-        self.install_prepared_config(config);
+        self.stop_session_with_reason(SessionCleanupReason::ReplacedByNewSession);
+        self.install_session_config(config);
     }
 
     /// Ensures an active `StreamSessionConfig` exists (initializing defaults if RTSP arrives without `/launch`)
@@ -1068,10 +1350,11 @@ impl StreamingSessionManager {
                 let _ = prev.send(true);
             }
             guard.running.store(false, Ordering::SeqCst);
-            (
-                std::mem::take(&mut guard.os_threads),
-                std::mem::take(&mut guard.async_tasks),
-            )
+            let mut threads = std::mem::take(&mut guard.media_threads);
+            if let Some(ctrl) = guard.control_thread.take() {
+                threads.push(ctrl);
+            }
+            (threads, std::mem::take(&mut guard.async_tasks))
         };
         for t in stale_tasks {
             let _ = tokio::time::timeout(Duration::from_millis(500), t).await;
@@ -1116,6 +1399,11 @@ impl StreamingSessionManager {
             guard.running = Arc::new(AtomicBool::new(true));
             guard.idr_requested = Arc::new(AtomicBool::new(false));
             guard.desktop_switched = Arc::new(AtomicBool::new(false));
+            guard.capture_reopen_requested = Arc::new(AtomicBool::new(false));
+            guard.capture_target = Arc::new(Mutex::new((
+                cfg.use_virtual_display,
+                cfg.target_output_name.clone(),
+            )));
             guard.active_monitor_bounds = Arc::new(Mutex::new(None));
             (
                 guard.session_gen,
@@ -1142,7 +1430,8 @@ impl StreamingSessionManager {
         let cport = enet_control.local_port();
         let aport = audio_sock.local_addr()?.port();
 
-        let (vid_tx, mut vid_rx) = tokio::sync::mpsc::channel::<VideoFrameUnit>(16);
+        let (vid_tx, mut vid_rx) =
+            tokio::sync::mpsc::channel::<VideoFrameUnit>(VIDEO_FRAME_QUEUE_CAPACITY);
         let (aud_tx, mut aud_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
 
         {
@@ -1184,9 +1473,11 @@ impl StreamingSessionManager {
                 let mut last_decrypt_err_log: Option<Instant> = None;
                 let mut last_parse_err_log: Option<Instant> = None;
 
-                let trigger_auto_teardown = |reason: &str| {
-                    ctrl_logs.info("control", reason);
+                let trigger_auto_teardown = |reason_msg: &str, cleanup_reason: SessionCleanupReason| {
+                    ctrl_logs.info("control", reason_msg);
                     let mut should_run_hook = false;
+                    let mut media_to_join = Vec::new();
+                    let mut tasks_to_abort = Vec::new();
                     if let Ok(mut guard) = ctrl_state_arc.lock() {
                         if guard.session_gen == session_gen {
                             if let Some(tx) = guard.shutdown_tx.take() {
@@ -1200,12 +1491,22 @@ impl StreamingSessionManager {
                             guard.active_config = None;
                             guard.client_video_addr = None;
                             guard.client_audio_addr = None;
+                            media_to_join = std::mem::take(&mut guard.media_threads);
+                            tasks_to_abort = std::mem::take(&mut guard.async_tasks);
                             should_run_hook = true;
                         }
                     }
+                    // Strict teardown order: stop stream tasks & DXGI/WASAPI threads FIRST,
+                    // then run cleanup hook (displays -> audio -> input guard -> optional lock).
+                    for t in tasks_to_abort {
+                        t.abort();
+                    }
+                    for h in media_to_join {
+                        let _ = h.join();
+                    }
                     if should_run_hook {
                         if let Some(ref hook) = ctrl_cleanup_hook {
-                            hook();
+                            hook(cleanup_reason);
                         }
                     }
                 };
@@ -1216,6 +1517,7 @@ impl StreamingSessionManager {
                     {
                         trigger_auto_teardown(
                             "No ENet control peer connected within 25s; tearing down abandoned session",
+                            SessionCleanupReason::AbandonedBeforeConnect,
                         );
                         break;
                     }
@@ -1265,9 +1567,12 @@ impl StreamingSessionManager {
                             ctrl_telemetry
                                 .enet_peer_connected
                                 .store(false, Ordering::Release);
-                            trigger_auto_teardown(&format!(
-                                "ENet control peer {peer_id} disconnected ({peer_addr}); stopping active stream session"
-                            ));
+                            trigger_auto_teardown(
+                                &format!(
+                                    "ENet control peer {peer_id} disconnected ({peer_addr}); stopping active stream session"
+                                ),
+                                SessionCleanupReason::ClientDisconnected,
+                            );
                             break;
                         }
                         EnetEvent::Receive {
@@ -1428,6 +1733,7 @@ impl StreamingSessionManager {
         let vid_peer_idr = idr_requested_flag;
         let vid_peer_logs = self.logs.clone();
         let vid_task = tokio::spawn(async move {
+            let _high_res_timer = HighResTimerGuard::acquire();
             let mut peer = video_target;
             let mut ping_buf = [0u8; 64];
             let mut seq: u16 = 1;
@@ -1486,12 +1792,23 @@ impl StreamingSessionManager {
                             packet_size,
                             &frame.annex_b,
                         );
-                        let pace_burst = pkts.len() > 16;
+                        let pacing = compute_video_burst_pacing(pkts.len());
+                        let send_start = Instant::now();
                         for (idx, p) in pkts.iter().enumerate() {
                             let _ = video_sock.send_to(p, dst).await;
-                            // Smooth out large IDR/frame bursts so Tailscale WAN WireGuard queues don't drop packets.
-                            if pace_burst && (idx + 1) % 8 == 0 && idx + 1 < pkts.len() {
-                                tokio::time::sleep(Duration::from_micros(200)).await;
+                            // Lightweight microsecond spin-pacing ONLY on oversized bursts (>64 pkts),
+                            // strictly capped at 1.5ms/frame so Windows 15.6ms timer ticks never stall video.
+                            if let Some(pace) = pacing {
+                                if (idx + 1) % pace.batch_packets == 0 && idx + 1 < pkts.len() {
+                                    let batch_num = ((idx + 1) / pace.batch_packets) as u64;
+                                    let target_us = batch_num
+                                        .saturating_mul(pace.batch_interval_us)
+                                        .min(pace.max_frame_budget_us);
+                                    let target = Duration::from_micros(target_us);
+                                    while send_start.elapsed() < target {
+                                        std::hint::spin_loop();
+                                    }
+                                }
                             }
                         }
                         vid_telemetry.video_frames_sent.fetch_add(1, Ordering::Relaxed);
@@ -1563,7 +1880,7 @@ impl StreamingSessionManager {
 
         {
             let mut guard = self.inner.lock().expect("stream mutex poisoned");
-            guard.os_threads.push(ctrl_handle);
+            guard.control_thread = Some(ctrl_handle);
             guard.async_tasks.push(vid_task);
             guard.async_tasks.push(aud_task);
         }
@@ -1582,6 +1899,8 @@ impl StreamingSessionManager {
             running_flag,
             idr_requested_flag,
             desktop_switched_flag,
+            capture_reopen_flag,
+            capture_target_arc,
             monitor_bounds_arc,
             vid_tx,
             aud_tx,
@@ -1598,6 +1917,8 @@ impl StreamingSessionManager {
                 guard.running.clone(),
                 guard.idr_requested.clone(),
                 guard.desktop_switched.clone(),
+                guard.capture_reopen_requested.clone(),
+                guard.capture_target.clone(),
                 guard.active_monitor_bounds.clone(),
                 guard.video_tx.clone(),
                 guard.audio_tx.clone(),
@@ -1615,6 +1936,8 @@ impl StreamingSessionManager {
             let vid_thread_stop = running_flag.clone();
             let vid_idr_requested = idr_requested_flag;
             let vid_desktop_switched = desktop_switched_flag;
+            let vid_capture_reopen = capture_reopen_flag;
+            let vid_capture_target = capture_target_arc;
             let vid_monitor_bounds = monitor_bounds_arc;
             let vid_thread_logs = self.logs.clone();
             let vid_thread_cfg = cfg.clone();
@@ -1622,9 +1945,16 @@ impl StreamingSessionManager {
             let spawn_res = std::thread::Builder::new()
                 .name("prismdesk-video-cap-enc".to_string())
                 .spawn(move || {
+                    let (init_use_virtual, init_target_output) = vid_capture_target
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or((
+                            vid_thread_cfg.use_virtual_display,
+                            vid_thread_cfg.target_output_name.clone(),
+                        ));
                     let mut capturer: Option<DxgiDesktopCapturer> = match DxgiDesktopCapturer::open_with_target(
-                        vid_thread_cfg.use_virtual_display,
-                        vid_thread_cfg.target_output_name.as_deref(),
+                        init_use_virtual,
+                        init_target_output.as_deref(),
                     ) {
                             Ok(cap) => {
                                 let info = cap.active_output();
@@ -1741,14 +2071,31 @@ impl StreamingSessionManager {
                     let sleep_ms = (1000 / vid_thread_cfg.fps.max(1)).max(4) as u64;
 
                     while vid_thread_stop.load(Ordering::Relaxed) {
+                        // Live blackout / display target switch requested (e.g. /privacy?blackout=0|1)
+                        if vid_capture_reopen.swap(false, Ordering::AcqRel) {
+                            capturer = None;
+                            last_cap_retry = Instant::now() - Duration::from_secs(1);
+                            vid_thread_logs.info(
+                                "capture",
+                                "Display privacy target updated; reopening DXGI Desktop Duplication",
+                            );
+                        }
+
                         // Retry DXGI capture open every 500ms after desktop switch / mode change / startup failure
                         if capturer.is_none()
                             && last_cap_retry.elapsed() >= Duration::from_millis(500)
                         {
                             last_cap_retry = Instant::now();
+                            let (use_virtual, target_output) = vid_capture_target
+                                .lock()
+                                .map(|g| g.clone())
+                                .unwrap_or((
+                                    vid_thread_cfg.use_virtual_display,
+                                    vid_thread_cfg.target_output_name.clone(),
+                                ));
                             match DxgiDesktopCapturer::open_with_target(
-                                vid_thread_cfg.use_virtual_display,
-                                vid_thread_cfg.target_output_name.as_deref(),
+                                use_virtual,
+                                target_output.as_deref(),
                             ) {
                                 Ok(cap) => {
                                     let info = cap.active_output();
@@ -1894,10 +2241,17 @@ impl StreamingSessionManager {
                                         last_encoded_at = Some(Instant::now());
                                         let is_idr =
                                             annex_b_is_idr_for_codec(&nal, vid_thread_cfg.codec);
-                                        let _ = vid_tx.try_send(VideoFrameUnit {
-                                            annex_b: nal,
-                                            is_idr,
-                                        });
+                                        if vid_tx
+                                            .try_send(VideoFrameUnit {
+                                                annex_b: nal,
+                                                is_idr,
+                                            })
+                                            .is_err()
+                                        {
+                                            // Sending dropped an encoded frame, breaking the P-frame
+                                            // reference chain: force a fresh IDR on the next frame.
+                                            vid_idr_requested.store(true, Ordering::Release);
+                                        }
                                     }
                                 }
                                 Err(e) => {
@@ -1981,9 +2335,32 @@ impl StreamingSessionManager {
                         }
                     };
                     let mut last_audio_retry = Instant::now();
+                    let mut last_endpoint_check = Instant::now();
+                    let audio_timer = HighResWaitableTimer::new();
                     while aud_thread_stop.load(Ordering::Relaxed) {
+                        // Periodically track default render endpoint ID so when AudioPrivacyManager
+                        // switches default output to/from a virtual sink, WASAPI loopback reopens
+                        // automatically on the new default endpoint within <= 500ms.
+                        if capturer.is_some()
+                            && last_endpoint_check.elapsed() >= Duration::from_millis(500)
+                        {
+                            last_endpoint_check = Instant::now();
+                            if let Some(current_ep_id) = crate::audio::get_default_render_endpoint_id() {
+                                let open_ep_id =
+                                    capturer.as_ref().and_then(|c| c.endpoint_id.as_deref());
+                                if open_ep_id != Some(current_ep_id.as_str()) {
+                                    aud_thread_logs.info(
+                                        "audio",
+                                        "Default render audio endpoint changed; reopening WASAPI loopback capturer",
+                                    );
+                                    capturer = None;
+                                    last_audio_retry = Instant::now() - Duration::from_secs(2);
+                                }
+                            }
+                        }
+
                         if capturer.is_none()
-                            && last_audio_retry.elapsed() >= Duration::from_secs(1)
+                            && last_audio_retry.elapsed() >= Duration::from_millis(500)
                         {
                             last_audio_retry = Instant::now();
                             match WasapiLoopbackCapturer::open() {
@@ -1996,6 +2373,7 @@ impl StreamingSessionManager {
                                         ),
                                     );
                                     capturer = Some(cap);
+                                    last_endpoint_check = Instant::now();
                                 }
                                 Err(e) => {
                                     aud_thread_logs.error(
@@ -2039,7 +2417,7 @@ impl StreamingSessionManager {
                                 last_audio_retry = Instant::now();
                             }
                         }
-                        std::thread::sleep(Duration::from_millis(4));
+                        audio_timer.sleep(Duration::from_millis(4));
                     }
                 });
             match spawn_res {
@@ -2055,16 +2433,17 @@ impl StreamingSessionManager {
 
         if !spawned_handles.is_empty() {
             let mut guard = self.inner.lock().expect("stream mutex poisoned");
-            guard.os_threads.extend(spawned_handles);
+            guard.media_threads.extend(spawned_handles);
         }
 
         Ok(ports)
     }
 
-    /// Asynchronously stops the active session and joins all OS threads & async UDP tasks
-    /// so sockets (`47998/47999/48000`) and DXGI/MFT handles are 100% released before returning.
-    pub async fn stop_session_async(&self) {
-        let (os_threads, async_tasks) = self.take_teardown_handles(true);
+    /// Asynchronously stops the active session with an explicit `SessionCleanupReason`,
+    /// joining all OS threads & async UDP tasks FIRST, then invoking the cleanup hook if a
+    /// session was active.
+    pub async fn stop_session_with_reason_async(&self, reason: SessionCleanupReason) {
+        let (was_active, os_threads, async_tasks, cleanup_hook) = self.take_teardown_handles(true);
         for t in async_tasks {
             let _ = tokio::time::timeout(Duration::from_millis(500), t).await;
         }
@@ -2076,16 +2455,37 @@ impl StreamingSessionManager {
             })
             .await;
         }
+        if was_active {
+            if let Some(hook) = cleanup_hook {
+                let _ = tokio::task::spawn_blocking(move || hook(reason)).await;
+            }
+        }
     }
 
-    pub fn stop_session(&self) {
-        let (os_threads, async_tasks) = self.take_teardown_handles(true);
+    /// Asynchronously stops the active session and joins all OS threads & async UDP tasks
+    /// so sockets (`47998/47999/48000`) and DXGI/MFT handles are 100% released before returning.
+    pub async fn stop_session_async(&self) {
+        self.stop_session_with_reason_async(SessionCleanupReason::ServiceStopping)
+            .await;
+    }
+
+    pub fn stop_session_with_reason(&self, reason: SessionCleanupReason) {
+        let (was_active, os_threads, async_tasks, cleanup_hook) = self.take_teardown_handles(true);
         for t in async_tasks {
             t.abort();
         }
         for h in os_threads {
             let _ = h.join();
         }
+        if was_active {
+            if let Some(hook) = cleanup_hook {
+                hook(reason);
+            }
+        }
+    }
+
+    pub fn stop_session(&self) {
+        self.stop_session_with_reason(SessionCleanupReason::ServiceStopping);
     }
 }
 
@@ -2418,5 +2818,38 @@ mod tests {
         assert_eq!(ph.len(), 1280 * 720 * 3 / 2);
         assert_eq!(ph[0], 20);
         assert_eq!(ph[1280 * 720], 128);
+    }
+
+    #[test]
+    fn video_burst_pacing_skips_normal_frames_and_strictly_caps_large_idrs() {
+        assert_eq!(VIDEO_FRAME_QUEUE_CAPACITY, 2);
+        assert_eq!(compute_video_burst_pacing(1), None);
+        assert_eq!(compute_video_burst_pacing(16), None);
+        assert_eq!(compute_video_burst_pacing(64), None);
+
+        let pace = compute_video_burst_pacing(83).expect("large frame should micro-pace");
+        assert!(pace.batch_packets >= 16);
+        assert!(pace.batch_interval_us <= 100);
+        assert!(
+            pace.max_frame_budget_us <= 2_000,
+            "per-frame pacing budget must stay <= 2ms, got {}us",
+            pace.max_frame_budget_us
+        );
+    }
+
+    #[test]
+    fn high_res_waitable_timer_avoids_15ms_windows_tick_quantization() {
+        let _guard = HighResTimerGuard::acquire();
+        let timer = HighResWaitableTimer::new();
+        let start = Instant::now();
+        for _ in 0..10 {
+            timer.sleep(Duration::from_micros(500));
+        }
+        let elapsed = start.elapsed();
+        // Without high-res timer, 10 sleeps on Windows default 15.6ms tick take ~156ms.
+        assert!(
+            elapsed < Duration::from_millis(60),
+            "10x 500us high-res sleeps should finish well under 60ms, took {elapsed:?}"
+        );
     }
 }

@@ -1,7 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import type {
   ActiveSession,
   AppConfig,
+  AppVersionInfo,
+  DownloadedUpdateInfo,
   HostAudioPrivacyMode,
   HostPrivacyPolicyPatch,
   LogComponent,
@@ -19,6 +22,8 @@ import type {
   UnifiedHostStatus,
   UnifiedLogEntry,
   UnifiedLogExport,
+  UpdateCheckResult,
+  UpdateDownloadProgress,
 } from "../types/prismdesk";
 
 declare global {
@@ -58,7 +63,7 @@ const DEMO_PRESETS: QualityPreset[] = [
     name: "办公极清 2K 60fps",
     tagline: "默认 2K · 点对点锐利文字",
     description:
-      "2560×1440 @ 60fps，内置 D3D11 + Media Foundation 硬解 HEVC 8-bit（BT.709），1:1 绝对鼠标，默认无边框全屏实现 2K 点对点清晰显示。",
+      "2560×1440 @ 60fps，内置 D3D11 + Media Foundation 硬解 HEVC 8-bit（BT.709），默认无边框全屏实现 2K 点对点清晰显示。",
     width: 2560,
     height: 1440,
     fps: 60,
@@ -71,7 +76,7 @@ const DEMO_PRESETS: QualityPreset[] = [
     window_mode: "borderless",
     absolute_mouse: true,
     capture_sys_keys: false,
-    badges: ["默认 2K", "HEVC 8-bit (SDR)", "1:1 绝对鼠标", "无边框全屏"],
+    badges: ["默认 2K", "HEVC 8-bit (SDR)", "无边框全屏"],
     capability_note:
       "SDR 模式诚实使用 HEVC 8-bit；被控端自动启用原生/虚拟 2K 输出，开启 HDR 后协商 HEVC Main10 (10-bit)。",
     is_default: true,
@@ -137,22 +142,10 @@ const DEMO_SHORTCUTS: ShortcutItem[] = [
     description: "在独立窗口与无边框全屏之间瞬时切换，原生串流窗口即时生效。",
   },
   {
-    keys: "Ctrl + Alt + Shift + M",
-    action: "切换 1:1 绝对鼠标 / 相对鼠标",
-    description:
-      "办公默认 1:1 绝对坐标无漂移；需要 3D 视角旋转时一键切换相对模式。",
-  },
-  {
-    keys: "Ctrl + Alt + Shift + S",
-    action: "完全隐藏 / 唤出顶部极简悬浮条",
-    description:
-      "顶部极简悬浮条默认自动折叠为细拉条（仅展示延迟、帧率与含二次确认关机的快捷操作）；按此快捷键可随时完全隐藏或重新显示（支持左/右修饰键）。",
-  },
-  {
     keys: "Ctrl + Alt + Shift + K",
     action: "切换系统键捕获 (Alt+Tab / Win)",
     description:
-      "默认关闭，确保本地切窗顺手；开启后可将 Alt+Tab 与 Win 键发送至远端主机。",
+      "默认关闭，确保本地切窗顺手；开启后可将 Alt+Tab 与 Win 键发送至远端主机（也可在顶部状态栏右键菜单切换）。",
   },
   {
     keys: "Ctrl + Alt + Shift + P",
@@ -278,6 +271,11 @@ let demoAppConfig: AppConfig = {
   host_lock_on_disconnect_delay_secs: 0,
   host_block_local_input: false,
   auto_pair_same_tailnet: true,
+  auto_check_updates: true,
+  include_prerelease: false,
+  ignored_update_version: null,
+  update_channel_url: null,
+  update_github_token: null,
   host_listen_port: 47989,
   client_cert_path: "%LOCALAPPDATA%\\PrismDesk\\certs\\client.pem",
   client_key_path: "%LOCALAPPDATA%\\PrismDesk\\certs\\client.key",
@@ -1092,4 +1090,189 @@ export async function remotePowerAction(
   }
 
   return invoke<RemotePowerResult>("remote_power_action", { hostIp, action });
+}
+
+// ============================================================================
+// Version Info & Auto-Updater
+// ============================================================================
+
+const DEMO_CURRENT_VERSION = "0.1.5";
+const demoProgressListeners = new Set<(p: UpdateDownloadProgress) => void>();
+let demoDownloadCancelled = false;
+
+export async function getAppVersionInfo(): Promise<AppVersionInfo> {
+  if (!isTauriRuntime()) {
+    return {
+      product_name: "PrismDesk",
+      version: DEMO_CURRENT_VERSION,
+      tag: `v${DEMO_CURRENT_VERSION}`,
+      platform: "windows",
+      arch: "x64",
+      repository: "LionKo/PrismDesk",
+      releases_url: "https://github.com/LionKo/PrismDesk/releases",
+      install_mode: "installed",
+      build_profile: "release",
+    };
+  }
+  return invoke<AppVersionInfo>("get_app_version_info");
+}
+
+export async function checkForUpdates(
+  includePrerelease?: boolean
+): Promise<UpdateCheckResult> {
+  if (!isTauriRuntime()) {
+    await demoDelay(380);
+    const latest = includePrerelease ? "0.1.6-rc.1" : "0.1.6";
+    const result: UpdateCheckResult = {
+      current_version: DEMO_CURRENT_VERSION,
+      latest_version: latest,
+      latest_tag: `v${latest}`,
+      update_available: true,
+      is_prerelease: Boolean(includePrerelease),
+      published_at: new Date().toISOString(),
+      release_name: `PrismDesk v${latest}`,
+      release_notes:
+        "### 更新亮点\n- 新增界面版本号展示与应用内自动更新\n- 支持下载进度实时显示、SHA-256 完整性校验与一键静默升级重启\n- 优化四合一安装包覆盖升级体验（保留已有被控角色与开机自启设置）",
+      release_url: `https://github.com/LionKo/PrismDesk/releases/tag/v${latest}`,
+      installer_name: `PrismDesk-Setup-${latest}-x64.exe`,
+      download_url: `https://github.com/LionKo/PrismDesk/releases/download/v${latest}/PrismDesk-Setup-${latest}-x64.exe`,
+      asset_api_url: null,
+      expected_sha256:
+        "9a512fe5baa4a9bc0dc8d974929704faea1409a900cddb9e5174dcf1928f6e52",
+      file_size: 3_480_000,
+      checked_at: new Date().toISOString(),
+      source: "demo_mock",
+    };
+    pushDemoLog(
+      "info",
+      "app",
+      "prismdesk::updater",
+      `预览模式检查更新完成：当前 v${DEMO_CURRENT_VERSION}，最新 v${latest}`
+    );
+    return result;
+  }
+  return invoke<UpdateCheckResult>("check_for_updates", {
+    includePrerelease: includePrerelease ?? null,
+  });
+}
+
+export async function subscribeUpdateDownloadProgress(
+  handler: (progress: UpdateDownloadProgress) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    demoProgressListeners.add(handler);
+    return () => {
+      demoProgressListeners.delete(handler);
+    };
+  }
+  const unlisten = await listen<UpdateDownloadProgress>(
+    "prismdesk://update-progress",
+    (event) => {
+      handler(event.payload);
+    }
+  );
+  return unlisten;
+}
+
+export async function downloadUpdate(params: {
+  downloadUrl: string;
+  assetApiUrl?: string | null;
+  installerName: string;
+  expectedSha256?: string | null;
+  version: string;
+}): Promise<DownloadedUpdateInfo> {
+  if (!isTauriRuntime()) {
+    demoDownloadCancelled = false;
+    const total = 3_480_000;
+    const steps = 10;
+    for (let i = 1; i <= steps; i++) {
+      if (demoDownloadCancelled) {
+        throw new Error("已取消下载");
+      }
+      await demoDelay(120);
+      const downloaded = Math.round((total * i) / steps);
+      const progress: UpdateDownloadProgress = {
+        version: params.version,
+        stage: i < steps ? "downloading" : "verifying",
+        downloaded_bytes: downloaded,
+        total_bytes: total,
+        percent: (i / steps) * 100,
+        speed_bps: 2_900_000,
+      };
+      demoProgressListeners.forEach((fn) => fn(progress));
+    }
+    await demoDelay(160);
+    demoProgressListeners.forEach((fn) =>
+      fn({
+        version: params.version,
+        stage: "ready",
+        downloaded_bytes: total,
+        total_bytes: total,
+        percent: 100,
+        speed_bps: 0,
+      })
+    );
+    return {
+      version: params.version,
+      installer_name: params.installerName,
+      installer_path: `%LOCALAPPDATA%\\PrismDesk\\updates\\${params.installerName}`,
+      file_size: total,
+      sha256:
+        params.expectedSha256 ??
+        "9a512fe5baa4a9bc0dc8d974929704faea1409a900cddb9e5174dcf1928f6e52",
+      sha256_verified: Boolean(params.expectedSha256),
+      reused_cached: false,
+    };
+  }
+  return invoke<DownloadedUpdateInfo>("download_update", {
+    downloadUrl: params.downloadUrl,
+    assetApiUrl: params.assetApiUrl ?? null,
+    installerName: params.installerName,
+    expectedSha256: params.expectedSha256 ?? null,
+    version: params.version,
+  });
+}
+
+export async function cancelUpdateDownload(): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    demoDownloadCancelled = true;
+    return true;
+  }
+  return invoke<boolean>("cancel_update_download");
+}
+
+export async function installDownloadedUpdate(params: {
+  installerPath: string;
+  expectedSha256?: string | null;
+  silent?: boolean;
+}): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    await demoDelay(180);
+    pushDemoLog(
+      "info",
+      "app",
+      "prismdesk::updater",
+      `预览模式：将启动 ${params.installerPath} 执行${params.silent !== false ? "静默" : "向导"}升级并自动重启`
+    );
+    return true;
+  }
+  return invoke<boolean>("install_downloaded_update", {
+    installerPath: params.installerPath,
+    expectedSha256: params.expectedSha256 ?? null,
+    silent: params.silent ?? true,
+  });
+}
+
+export async function openReleasePage(url?: string | null): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    if (typeof window !== "undefined") {
+      window.open(
+        url || "https://github.com/LionKo/PrismDesk/releases",
+        "_blank",
+        "noopener,noreferrer"
+      );
+    }
+    return true;
+  }
+  return invoke<boolean>("open_release_page", { url: url ?? null });
 }

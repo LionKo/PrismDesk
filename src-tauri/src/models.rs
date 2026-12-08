@@ -395,6 +395,16 @@ pub struct AppConfig {
     pub host_block_local_input: bool,
     #[serde(default = "default_true")]
     pub auto_pair_same_tailnet: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub include_prerelease: bool,
+    #[serde(default)]
+    pub ignored_update_version: Option<String>,
+    #[serde(default)]
+    pub update_channel_url: Option<String>,
+    #[serde(default)]
+    pub update_github_token: Option<String>,
     pub host_listen_port: u16,
     pub client_cert_path: Option<String>,
     pub client_key_path: Option<String>,
@@ -421,6 +431,11 @@ impl Default for AppConfig {
             host_lock_on_disconnect_delay_secs: 0,
             host_block_local_input: false,
             auto_pair_same_tailnet: true,
+            auto_check_updates: true,
+            include_prerelease: false,
+            ignored_update_version: None,
+            update_channel_url: None,
+            update_github_token: None,
             host_listen_port: 47989,
             client_cert_path: None,
             client_key_path: None,
@@ -445,4 +460,58 @@ pub struct RemotePowerResult {
     pub accepted: bool,
     pub delay_secs: u32,
     pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppVersionInfo {
+    pub product_name: String,
+    pub version: String,
+    pub tag: String,
+    pub platform: String,
+    pub arch: String,
+    pub repository: String,
+    pub releases_url: String,
+    pub install_mode: String,
+    pub build_profile: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateCheckResult {
+    pub current_version: String,
+    pub latest_version: String,
+    pub latest_tag: String,
+    pub update_available: bool,
+    pub is_prerelease: bool,
+    pub published_at: Option<String>,
+    pub release_name: Option<String>,
+    pub release_notes: String,
+    pub release_url: String,
+    pub installer_name: Option<String>,
+    pub download_url: Option<String>,
+    pub asset_api_url: Option<String>,
+    pub expected_sha256: Option<String>,
+    pub file_size: Option<u64>,
+    pub checked_at: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UpdateDownloadProgress {
+    pub version: String,
+    pub stage: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub percent: Option<f64>,
+    pub speed_bps: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadedUpdateInfo {
+    pub version: String,
+    pub installer_name: String,
+    pub installer_path: String,
+    pub file_size: u64,
+    pub sha256: String,
+    pub sha256_verified: bool,
+    pub reused_cached: bool,
 }

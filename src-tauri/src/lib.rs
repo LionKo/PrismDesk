@@ -6,6 +6,7 @@ pub mod models;
 pub mod native_client;
 pub mod tailscale;
 pub mod tray;
+pub mod updater;
 
 use crate::models::{LogComponent, LogLevel};
 use tauri::Manager;
@@ -30,8 +31,12 @@ pub fn run() {
                 LogComponent::App,
                 "prismdesk::app",
                 format!(
-                    "PrismDesk 启动完成（允许远控本机={}，托盘常驻={}，静默启动={}）",
-                    cfg.allow_remote_control, cfg.minimize_to_tray_on_close, start_minimized
+                    "PrismDesk v{} 启动完成（允许远控本机={}，托盘常驻={}，静默启动={}，自动检查更新={}）",
+                    updater::current_app_version(),
+                    cfg.allow_remote_control,
+                    cfg.minimize_to_tray_on_close,
+                    start_minimized,
+                    cfg.auto_check_updates
                 ),
             );
 
@@ -163,12 +168,18 @@ pub fn run() {
             host_ipc::set_host_privacy_mode,
             host_ipc::update_host_privacy_policy,
             host_ipc::set_host_auto_pair_same_tailnet,
-            // Unified Config, Unified Log Center & System Tray
+            // Unified Config, Unified Log Center, System Tray & Auto-Updater
             config::get_app_config,
             config::update_app_config,
             logger::get_unified_logs,
             logger::export_unified_logs,
             tray::hide_to_tray,
+            updater::get_app_version_info,
+            updater::check_for_updates,
+            updater::download_update,
+            updater::cancel_update_download,
+            updater::install_downloaded_update,
+            updater::open_release_page,
         ])
         .run(tauri::generate_context!())
         .expect("error while running PrismDesk application");

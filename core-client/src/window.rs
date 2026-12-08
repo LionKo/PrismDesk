@@ -3,17 +3,16 @@
 //! Features:
 //! - Runs inside `PrismDesk.exe` (same process, zero external `Moonlight.exe`).
 //! - Supports Windowed, Borderless, and Fullscreen modes with live switching (`Ctrl+Alt+Shift+X`).
-//! - Embeds the native top-center auto-hiding HUD pill (`hud.rs`) with live latency/FPS,
-//!   quick actions, 2-click safe Remote Shutdown, Pin, and Complete Hide (`Ctrl+Alt+Shift+S`).
+//! - Embeds the native top-center compact auto-hiding HUD pill (`hud.rs`) with live latency,
+//!   core actions (`全屏`, `隐私`, `···`, `断开`), and a right-click / `···` context menu
+//!   for Remote Lock, Remote Shutdown (with confirmation dialog), Pin, and System Keys.
 //! - Translates mouse/keyboard input directly to `moonlight-common-c` via `input.rs`.
 //! - Closing the streaming window disconnects ONLY the local session (`LiStopConnection`),
 //!   leaving both the remote host app and `PrismDesk.exe` (in tray/dashboard) alive.
 
 use crate::decoder::{compute_aspect_fit_rect, DecoderMetrics};
 use crate::ffi;
-use crate::hud::{
-    HudButton, HudLayout, HudState, HudVisibilityMode, HudVisualState, ShutdownClickOutcome,
-};
+use crate::hud::{HudButton, HudLayout, HudState, HudVisibilityMode, HudVisualState};
 use crate::input::{InputState, LocalShortcutAction};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -27,10 +26,10 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 #[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
-    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromWindow, ScreenToClient,
-    SelectObject, SetBkMode, SetTextColor, DT_CENTER, DT_SINGLELINE, DT_VCENTER, FW_MEDIUM, HBRUSH,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT, TRANSPARENT,
+    BeginPaint, ClientToScreen, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
+    FillRect, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromWindow, SelectObject,
+    SetBkMode, SetTextColor, DT_CENTER, DT_SINGLELINE, DT_VCENTER, FW_MEDIUM, HBRUSH, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT, TRANSPARENT,
 };
 #[cfg(windows)]
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -41,19 +40,33 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetClientRect, GetCursorPos, GetMessageW, GetParent, GetWindowLongPtrW, GetWindowRect,
-    KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    GWLP_USERDATA, GWL_STYLE, HWND_TOP, IDC_ARROW, IDC_HAND, MA_NOACTIVATE, MSG, SC_KEYMENU,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
-    WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN,
-    WM_XBUTTONUP, WNDCLASSEXW, WINDOW_EX_STYLE, WS_CHILD, WS_CLIPCHILDREN, WS_EX_NOACTIVATE,
-    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    AdjustWindowRectEx, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+    DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetParent,
+    GetWindowLongPtrW, GetWindowRect, KillTimer, LoadCursorW, MessageBoxW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, GWLP_USERDATA, GWL_STYLE, HWND_TOP,
+    IDC_ARROW, IDC_HAND, IDYES, MA_NOACTIVATE, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MF_CHECKED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SC_KEYMENU, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOOWNERZORDER, SW_SHOW, SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TPM_TOPALIGN, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WINDOW_EX_STYLE, WS_CHILD,
+    WS_CLIPCHILDREN, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
+
+/// Context menu command IDs for the HUD `···` / right-click menu.
+#[cfg(windows)]
+const HUD_MENU_LOCK: u32 = 4001;
+#[cfg(windows)]
+const HUD_MENU_SHUTDOWN: u32 = 4002;
+#[cfg(windows)]
+const HUD_MENU_PIN: u32 = 4003;
+#[cfg(windows)]
+const HUD_MENU_CAPTURE_SYS_KEYS: u32 = 4004;
+#[cfg(windows)]
+const HUD_MENU_DISCONNECT: u32 = 4005;
 
 /// Win32 `WM_MOUSELEAVE` message ID (`0x02A3`).
 #[cfg(windows)]
@@ -76,7 +89,6 @@ pub struct StreamWindowConfig {
     pub height: u32,
     pub fps: u32,
     pub window_mode: StreamWindowMode,
-    pub absolute_mouse: bool,
     pub capture_sys_keys: bool,
 }
 
@@ -143,50 +155,43 @@ impl StreamWindowHandle {
         }
     }
 
-    /// Updates the brief visual feedback badge on the HUD Shutdown button after remote power RPC finishes.
+    /// Updates the brief visual feedback badge on the HUD after remote power RPC finishes.
     pub fn notify_shutdown_result(&self, ok: bool) {
         let now_ms = self.created_at.elapsed().as_millis() as u64;
-        let is_visible = if let Ok(mut h) = self.hud_state.lock() {
-            h.set_shutdown_feedback(if ok { "已关机" } else { "失败" }, now_ms);
-            h.visual_state() != HudVisualState::Hidden
-        } else {
-            false
-        };
-        self.invalidate_hud_if_visible(is_visible);
+        if let Ok(mut h) = self.hud_state.lock() {
+            h.set_action_feedback(if ok { "已关机" } else { "关机失败" }, !ok, now_ms);
+            h.peek_for_feedback(now_ms);
+        }
+        self.invalidate_hud();
     }
 
-    /// Updates the brief visual feedback badge on the HUD Lock button after remote lock RPC finishes.
+    /// Updates the brief visual feedback badge on the HUD after remote lock RPC finishes.
     pub fn notify_lock_result(&self, ok: bool) {
         let now_ms = self.created_at.elapsed().as_millis() as u64;
-        let is_visible = if let Ok(mut h) = self.hud_state.lock() {
-            h.set_lock_feedback(if ok { "已锁屏" } else { "失败" }, now_ms);
-            h.visual_state() != HudVisualState::Hidden
-        } else {
-            false
-        };
-        self.invalidate_hud_if_visible(is_visible);
+        if let Ok(mut h) = self.hud_state.lock() {
+            h.set_action_feedback(if ok { "已锁屏" } else { "锁屏失败" }, !ok, now_ms);
+            h.peek_for_feedback(now_ms);
+        }
+        self.invalidate_hud();
     }
 
     /// Silently syncs initial host privacy state queried shortly after session connect.
     pub fn sync_initial_privacy_state(&self, active: bool, supported: bool) {
         let now_ms = self.created_at.elapsed().as_millis() as u64;
-        let is_visible = if let Ok(mut h) = self.hud_state.lock() {
+        if let Ok(mut h) = self.hud_state.lock() {
             if supported {
                 h.apply_privacy_state(active, false, now_ms);
             } else {
                 h.mark_privacy_unsupported(false, now_ms);
             }
-            h.visual_state() != HudVisualState::Hidden
-        } else {
-            false
-        };
-        self.invalidate_hud_if_visible(is_visible);
+        }
+        self.invalidate_hud();
     }
 
     /// Updates HUD privacy state and displays brief badge feedback after a live privacy toggle RPC.
     pub fn notify_privacy_toggle_result(&self, active: Option<bool>, supported: bool) {
         let now_ms = self.created_at.elapsed().as_millis() as u64;
-        let is_visible = if let Ok(mut h) = self.hud_state.lock() {
+        if let Ok(mut h) = self.hud_state.lock() {
             if !supported {
                 h.mark_privacy_unsupported(true, now_ms);
             } else if let Some(is_active) = active {
@@ -195,16 +200,13 @@ impl StreamWindowHandle {
                 h.set_privacy_feedback("失败", now_ms);
             }
             h.peek_for_feedback(now_ms);
-            h.visual_state() != HudVisualState::Hidden
-        } else {
-            false
-        };
-        self.invalidate_hud_if_visible(is_visible);
+        }
+        self.invalidate_hud();
     }
 
-    fn invalidate_hud_if_visible(&self, is_visible: bool) {
+    fn invalidate_hud(&self) {
         #[cfg(windows)]
-        if is_visible {
+        {
             let raw = self.hud_hwnd_raw.load(Ordering::Acquire);
             if raw != 0 {
                 unsafe {
@@ -212,8 +214,6 @@ impl StreamWindowHandle {
                 }
             }
         }
-        #[cfg(not(windows))]
-        let _ = is_visible;
     }
 
     /// Requests clean closure of the native streaming window.
@@ -304,7 +304,6 @@ pub fn spawn_stream_window(
         config.width,
         config.height,
         config.fps,
-        config.absolute_mouse,
         is_fs,
         config.capture_sys_keys,
     )));
@@ -550,7 +549,7 @@ fn run_win32_window_loop(
         let _ = GetWindowRect(hwnd, &mut saved_rect);
 
         let ctx = Box::new(WindowContext {
-            input: InputState::new(config.absolute_mouse, config.capture_sys_keys),
+            input: InputState::new(config.capture_sys_keys),
             hud: hud.clone(),
             hud_hwnd,
             created_at,
@@ -671,7 +670,7 @@ unsafe fn sync_hud_window(parent: HWND, ctx: &mut WindowContext, force_geometry:
         .hud
         .lock()
         .map(|h| h.visual_state())
-        .unwrap_or(HudVisualState::Hidden);
+        .unwrap_or(HudVisualState::Expanded);
 
     let mut rc = RECT::default();
     let _ = GetClientRect(parent, &mut rc);
@@ -684,13 +683,6 @@ unsafe fn sync_hud_window(parent: HWND, ctx: &mut WindowContext, force_geometry:
     ctx.last_hud_parent_w = client_w;
 
     match visual {
-        HudVisualState::Hidden => {
-            ctx.hud_tracking_mouse = false;
-            let _ = ShowWindow(ctx.hud_hwnd, SW_HIDE);
-            if prev_visual != HudVisualState::Hidden {
-                let _ = InvalidateRect(parent, None, false);
-            }
-        }
         HudVisualState::CollapsedTab => {
             if geometry_changed {
                 let (l, t, r, b) = HudLayout::compute_tab_rect(client_w, ctx.dpi_scale);
@@ -775,37 +767,6 @@ unsafe fn apply_shortcut(hwnd: HWND, ctx: &mut WindowContext, action: LocalShort
                 ctx.is_fullscreen
             ));
         }
-        LocalShortcutAction::ToggleMouseMode => {
-            ctx.input.absolute_mouse = !ctx.input.absolute_mouse;
-            if let Ok(mut h) = ctx.hud.lock() {
-                h.absolute_mouse = ctx.input.absolute_mouse;
-            }
-            if !ctx.hud_hwnd.0.is_null() && ctx.last_hud_visual != HudVisualState::Hidden {
-                let _ = InvalidateRect(ctx.hud_hwnd, None, false);
-            }
-            (ctx.log_fn)(&format!(
-                "切换鼠标模式: {}",
-                if ctx.input.absolute_mouse {
-                    "1:1 绝对坐标"
-                } else {
-                    "相对移动"
-                }
-            ));
-        }
-        LocalShortcutAction::ToggleHud => {
-            let now_ms = ctx.now_ms();
-            let new_vis = if let Ok(mut h) = ctx.hud.lock() {
-                h.toggle_visibility_hotkey(now_ms)
-            } else {
-                HudVisualState::Hidden
-            };
-            sync_hud_window(hwnd, ctx, false);
-            if new_vis == HudVisualState::Hidden {
-                (ctx.log_fn)("顶部状态栏已隐藏（按 Ctrl+Alt+Shift+S 可重新显示）");
-            } else {
-                (ctx.log_fn)("顶部状态栏已显示");
-            }
-        }
         LocalShortcutAction::ToggleCaptureSysKeys => {
             ctx.input.capture_sys_keys = !ctx.input.capture_sys_keys;
             if let Ok(mut h) = ctx.hud.lock() {
@@ -845,7 +806,7 @@ unsafe fn trigger_privacy_toggle(parent: HWND, ctx: &mut WindowContext) {
     };
 
     sync_hud_window(parent, ctx, false);
-    if !ctx.hud_hwnd.0.is_null() && ctx.last_hud_visual != HudVisualState::Hidden {
+    if !ctx.hud_hwnd.0.is_null() {
         let _ = InvalidateRect(ctx.hud_hwnd, None, false);
     }
 
@@ -920,9 +881,6 @@ unsafe fn send_abs_mouse_pos_from_lparam(
     lparam: LPARAM,
     forward: bool,
 ) {
-    if !ctx.input.absolute_mouse {
-        return;
-    }
     let x = (lparam.0 & 0xFFFF) as i16 as i32;
     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
     let mut rc = RECT::default();
@@ -976,34 +934,166 @@ unsafe fn handle_mouse_button_release(
 }
 
 #[cfg(windows)]
-unsafe fn cursor_state_for_hud(parent: HWND, ctx: &WindowContext) -> (bool, bool) {
+unsafe fn is_cursor_over_hud(ctx: &WindowContext) -> bool {
+    if ctx.hud_hwnd.0.is_null() {
+        return false;
+    }
     let mut pt = POINT::default();
     if GetCursorPos(&mut pt).is_err() {
-        return (false, false);
+        return false;
+    }
+    let mut hrc = RECT::default();
+    if GetWindowRect(ctx.hud_hwnd, &mut hrc).is_ok() {
+        pt.x >= hrc.left && pt.x <= hrc.right && pt.y >= hrc.top && pt.y <= hrc.bottom
+    } else {
+        false
+    }
+}
+
+#[cfg(windows)]
+fn to_wide_null(s: &str) -> Vec<u16> {
+    let mut w: Vec<u16> = s.encode_utf16().collect();
+    w.push(0);
+    w
+}
+
+/// Shows the native Win32 context menu for secondary HUD actions (`远程锁屏`, `远程关机`,
+/// `固定状态栏`, `捕获系统键`, `断开连接`) at screen coordinates `(screen_x, screen_y)`.
+#[cfg(windows)]
+unsafe fn show_hud_context_menu(
+    parent: HWND,
+    hud_hwnd: HWND,
+    ctx: &mut WindowContext,
+    screen_x: i32,
+    screen_y: i32,
+) {
+    let now_ms = ctx.now_ms();
+    let (is_pinned, capture_sys_keys) = if let Ok(mut s) = ctx.hud.lock() {
+        s.set_menu_open(true, now_ms);
+        (s.mode == HudVisibilityMode::Pinned, s.capture_sys_keys)
+    } else {
+        (false, ctx.input.capture_sys_keys)
+    };
+    sync_hud_window(parent, ctx, false);
+    let _ = InvalidateRect(hud_hwnd, None, false);
+
+    let selected_cmd = if let Ok(hmenu) = CreatePopupMenu() {
+        let lbl_lock = to_wide_null("远程锁屏");
+        let lbl_shutdown = to_wide_null("远程关机...");
+        let lbl_pin = to_wide_null("固定状态栏");
+        let lbl_sys_keys = to_wide_null("捕获系统键 (Alt+Tab / Win)");
+        let lbl_disconnect = to_wide_null("断开连接  (Ctrl+Alt+Shift+Q)");
+
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING,
+            HUD_MENU_LOCK as usize,
+            PCWSTR(lbl_lock.as_ptr()),
+        );
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING,
+            HUD_MENU_SHUTDOWN as usize,
+            PCWSTR(lbl_shutdown.as_ptr()),
+        );
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING | if is_pinned { MF_CHECKED } else { MF_UNCHECKED },
+            HUD_MENU_PIN as usize,
+            PCWSTR(lbl_pin.as_ptr()),
+        );
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING | if capture_sys_keys { MF_CHECKED } else { MF_UNCHECKED },
+            HUD_MENU_CAPTURE_SYS_KEYS as usize,
+            PCWSTR(lbl_sys_keys.as_ptr()),
+        );
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING,
+            HUD_MENU_DISCONNECT as usize,
+            PCWSTR(lbl_disconnect.as_ptr()),
+        );
+
+        let _ = SetForegroundWindow(parent);
+        let cmd = TrackPopupMenu(
+            hmenu,
+            TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            screen_x,
+            screen_y,
+            0,
+            parent,
+            None,
+        );
+        let _ = DestroyMenu(hmenu);
+        cmd.0 as u32
+    } else {
+        0
+    };
+
+    let after_ms = ctx.now_ms();
+    if let Ok(mut s) = ctx.hud.lock() {
+        s.set_menu_open(false, after_ms);
     }
 
-    let over_hud = if ctx.last_hud_visual != HudVisualState::Hidden && !ctx.hud_hwnd.0.is_null() {
-        let mut hrc = RECT::default();
-        if GetWindowRect(ctx.hud_hwnd, &mut hrc).is_ok() {
-            pt.x >= hrc.left && pt.x <= hrc.right && pt.y >= hrc.top && pt.y <= hrc.bottom
-        } else {
-            false
+    match selected_cmd {
+        HUD_MENU_LOCK => {
+            if let Ok(mut s) = ctx.hud.lock() {
+                s.set_action_feedback("锁屏中", false, after_ms);
+                s.peek_for_feedback(after_ms);
+            }
+            sync_hud_window(parent, ctx, false);
+            let _ = InvalidateRect(hud_hwnd, None, false);
+            (ctx.log_fn)("正在发送远端锁屏指令...");
+            (ctx.on_remote_lock)();
         }
-    } else {
-        false
-    };
-
-    let mut client_pt = pt;
-    let in_top_edge = if ScreenToClient(parent, &mut client_pt).as_bool() {
-        let mut rc = RECT::default();
-        let _ = GetClientRect(parent, &mut rc);
-        let cw = (rc.right - rc.left).max(1);
-        HudLayout::is_in_hidden_edge_zone(client_pt.x, client_pt.y, cw, ctx.dpi_scale)
-    } else {
-        false
-    };
-
-    (over_hud, in_top_edge)
+        HUD_MENU_SHUTDOWN => {
+            let title = to_wide_null("确认远程关机");
+            let body = to_wide_null("确定要关闭远端主机吗？\n\n未保存的工作可能会丢失。");
+            let answer = MessageBoxW(
+                parent,
+                PCWSTR(body.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+            );
+            if answer == IDYES {
+                let confirm_ms = ctx.now_ms();
+                if let Ok(mut s) = ctx.hud.lock() {
+                    s.set_action_feedback("关机中", false, confirm_ms);
+                    s.peek_for_feedback(confirm_ms);
+                }
+                sync_hud_window(parent, ctx, false);
+                let _ = InvalidateRect(hud_hwnd, None, false);
+                (ctx.log_fn)("远程关机已确认，正在发送远程关机指令...");
+                (ctx.on_remote_shutdown)();
+            }
+        }
+        HUD_MENU_PIN => {
+            let new_mode = ctx
+                .hud
+                .lock()
+                .map(|mut s| s.toggle_pin(after_ms))
+                .unwrap_or(HudVisibilityMode::AutoHide);
+            sync_hud_window(parent, ctx, false);
+            let _ = InvalidateRect(hud_hwnd, None, false);
+            (ctx.log_fn)(if new_mode == HudVisibilityMode::Pinned {
+                "顶部状态栏已固定显示"
+            } else {
+                "顶部状态栏已切换为自动收起"
+            });
+        }
+        HUD_MENU_CAPTURE_SYS_KEYS => {
+            apply_shortcut(parent, ctx, LocalShortcutAction::ToggleCaptureSysKeys);
+        }
+        HUD_MENU_DISCONNECT => {
+            apply_shortcut(parent, ctx, LocalShortcutAction::DisconnectLocal);
+        }
+        _ => {
+            let _ = InvalidateRect(hud_hwnd, None, false);
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -1138,65 +1228,16 @@ unsafe extern "system" fn hud_wnd_proc(
                                         LocalShortcutAction::ToggleFullscreen,
                                     );
                                 }
-                                HudButton::MouseMode => {
-                                    apply_shortcut(
-                                        parent,
-                                        ctx,
-                                        LocalShortcutAction::ToggleMouseMode,
-                                    );
-                                }
                                 HudButton::Privacy => {
                                     trigger_privacy_toggle(parent, ctx);
                                 }
-                                HudButton::Lock => {
-                                    if let Ok(mut s) = ctx.hud.lock() {
-                                        s.set_lock_feedback("锁屏中", now_ms);
-                                    }
-                                    let _ = InvalidateRect(hwnd, None, false);
-                                    (ctx.log_fn)("正在发送远端锁屏指令...");
-                                    (ctx.on_remote_lock)();
-                                }
-                                HudButton::Shutdown => {
-                                    let outcome = ctx
-                                        .hud
-                                        .lock()
-                                        .map(|mut s| s.on_shutdown_button_click(now_ms))
-                                        .unwrap_or(ShutdownClickOutcome::Armed);
-                                    let _ = InvalidateRect(hwnd, None, false);
-                                    match outcome {
-                                        ShutdownClickOutcome::Armed => {
-                                            (ctx.log_fn)(
-                                                "再次点击「确认关机?」执行远程关机（4秒内有效）",
-                                            );
-                                        }
-                                        ShutdownClickOutcome::Confirmed => {
-                                            (ctx.log_fn)("HUD 二次确认通过，正在发送远程关机指令...");
-                                            (ctx.on_remote_shutdown)();
-                                        }
-                                    }
-                                }
-                                HudButton::Pin => {
-                                    let new_mode = ctx
-                                        .hud
-                                        .lock()
-                                        .map(|mut s| s.toggle_pin(now_ms))
-                                        .unwrap_or(HudVisibilityMode::AutoHide);
-                                    sync_hud_window(parent, ctx, false);
-                                    let _ = InvalidateRect(hwnd, None, false);
-                                    (ctx.log_fn)(if new_mode == HudVisibilityMode::Pinned {
-                                        "顶部状态栏已固定显示"
-                                    } else {
-                                        "顶部状态栏已切换为自动隐藏"
-                                    });
-                                }
-                                HudButton::Hide => {
-                                    if let Ok(mut s) = ctx.hud.lock() {
-                                        s.hide_explicitly();
-                                    }
-                                    sync_hud_window(parent, ctx, false);
-                                    (ctx.log_fn)(
-                                        "顶部状态栏已完全隐藏（按 Ctrl+Alt+Shift+S 或悬停顶部中央边缘可恢复）",
-                                    );
+                                HudButton::More => {
+                                    let mut anchor = POINT {
+                                        x: layout.btn_more.0,
+                                        y: layout.pill_bottom + 4,
+                                    };
+                                    let _ = ClientToScreen(hwnd, &mut anchor);
+                                    show_hud_context_menu(parent, hwnd, ctx, anchor.x, anchor.y);
                                 }
                                 HudButton::Disconnect => {
                                     apply_shortcut(
@@ -1209,6 +1250,19 @@ unsafe extern "system" fn hud_wnd_proc(
                         }
                     }
                     // Always keep keyboard focus on the main stream window after HUD interaction
+                    let _ = SetFocus(parent);
+                }
+                return LRESULT(0);
+            }
+        }
+        WM_RBUTTONUP => {
+            if !ctx_ptr.is_null() {
+                let ctx = &mut *ctx_ptr;
+                if let Ok(parent) = GetParent(hwnd) {
+                    let mut pt = POINT::default();
+                    if GetCursorPos(&mut pt).is_ok() {
+                        show_hud_context_menu(parent, hwnd, ctx, pt.x, pt.y);
+                    }
                     let _ = SetFocus(parent);
                 }
                 return LRESULT(0);
@@ -1286,7 +1340,7 @@ unsafe extern "system" fn stream_wnd_proc(
         WM_TIMER => {
             if wparam.0 == HUD_TIMER_ID {
                 let now_ms = ctx.now_ms();
-                let (over_hud, in_top_edge) = cursor_state_for_hud(hwnd, ctx);
+                let over_hud = is_cursor_over_hud(ctx);
 
                 let poll_rtt = now_ms.saturating_sub(ctx.last_rtt_poll_ms) >= HUD_RTT_POLL_INTERVAL_MS;
                 let rtt_sample = if poll_rtt {
@@ -1300,20 +1354,16 @@ unsafe extern "system" fn stream_wnd_proc(
                     if let Some(rtt) = rtt_sample {
                         h.rtt_ms = Some(rtt);
                     }
-                    let (vc, nr) = h.tick(now_ms, over_hud, in_top_edge);
+                    let (vc, nr) = h.tick(now_ms, over_hud);
                     let cur = h.visual_state();
-                    let metric_repaint = poll_rtt && cur != HudVisualState::Hidden;
-                    (vc, nr || metric_repaint, cur)
+                    (vc, nr || poll_rtt, cur)
                 } else {
-                    (false, false, HudVisualState::Hidden)
+                    (false, false, HudVisualState::CollapsedTab)
                 };
 
                 if vis_changed || current_vis != ctx.last_hud_visual {
                     sync_hud_window(hwnd, ctx, false);
-                } else if needs_repaint
-                    && current_vis != HudVisualState::Hidden
-                    && !ctx.hud_hwnd.0.is_null()
-                {
+                } else if needs_repaint && !ctx.hud_hwnd.0.is_null() {
                     let _ = InvalidateRect(ctx.hud_hwnd, None, false);
                 }
             }
@@ -1350,14 +1400,13 @@ unsafe extern "system" fn stream_wnd_proc(
             let client_w = rc.right - rc.left;
             let client_h = rc.bottom - rc.top;
 
-            // Check top-center hotzone for auto-hide reveal / hidden edge dwell
+            // Check top-center hotzone for auto-hide reveal
             let in_hotzone = HudLayout::is_in_top_hotzone(x, y, client_w, ctx.dpi_scale);
-            let in_hidden_edge = HudLayout::is_in_hidden_edge_zone(x, y, client_w, ctx.dpi_scale);
             let now_ms = ctx.now_ms();
             let vis_changed = ctx
                 .hud
                 .lock()
-                .map(|mut h| h.on_parent_mouse_move(in_hotzone, in_hidden_edge, now_ms))
+                .map(|mut h| h.on_parent_mouse_move(in_hotzone, now_ms))
                 .unwrap_or(false);
             if vis_changed {
                 sync_hud_window(hwnd, ctx, false);

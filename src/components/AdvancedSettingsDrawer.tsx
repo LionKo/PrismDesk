@@ -296,12 +296,6 @@ export const AdvancedSettingsDrawer: React.FC<AdvancedSettingsDrawerProps> = ({
               onChange={(v) => update("frame_pacing", v)}
             />
             <ToggleRow
-              label="1:1 绝对鼠标"
-              subtitle="办公场景推荐开启，指针坐标与远端精准同步"
-              checked={options.absolute_mouse}
-              onChange={(v) => update("absolute_mouse", v)}
-            />
-            <ToggleRow
               label="捕获系统快捷键"
               subtitle="默认关闭，保留本机 Alt+Tab 与 Win 键切窗"
               checked={options.capture_sys_keys}

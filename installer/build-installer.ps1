@@ -29,7 +29,9 @@
 
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
-    [string]$Version = '0.1.4',
+    [string]$Version = '',
+
+    [string]$ReleaseRepo = 'LionKo/PrismDesk',
 
     [ValidateSet('Online', 'Offline')]
     [string]$WebView2Mode = 'Online',
@@ -60,6 +62,22 @@ $ErrorActionPreference = 'Stop'
 $isDryRun = [bool]($DryRun -or $WhatIfPreference)
 $installerRoot = $PSScriptRoot
 $repoRoot = Split-Path -Parent $installerRoot
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $tauriConfPath = Join-Path $repoRoot 'src-tauri\tauri.conf.json'
+    if (Test-Path -LiteralPath $tauriConfPath -PathType Leaf) {
+        try {
+            $tauriConf = Get-Content -LiteralPath $tauriConfPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            if (-not [string]::IsNullOrWhiteSpace($tauriConf.version)) {
+                $Version = [string]$tauriConf.version
+            }
+        } catch {
+            # fallback below
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($Version)) {
+        $Version = '0.1.5'
+    }
+}
 $distDir = Join-Path $installerRoot 'dist'
 $stagingDir = Join-Path $distDir 'staging'
 $nsiPath = Join-Path $installerRoot 'prismdesk.nsi'
@@ -421,6 +439,23 @@ $sumsLines = @(
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText((Join-Path $distDir 'SHA256SUMS.txt'), ($sumsLines + "`n"), $utf8NoBom)
 
-$exeSizeMb = [Math]::Round((Get-Item -LiteralPath $outputExe).Length / 1MB, 2)
+$exeItem = Get-Item -LiteralPath $outputExe
+$tagName = "v$Version"
+$latestManifest = [ordered]@{
+    version        = $Version
+    tag            = $tagName
+    published_at   = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    release_name   = "PrismDesk $tagName"
+    release_url    = "https://github.com/$ReleaseRepo/releases/tag/$tagName"
+    installer_name = $exeLeaf
+    installer_url  = "https://github.com/$ReleaseRepo/releases/download/$tagName/$exeLeaf"
+    installer_size = [int64]$exeItem.Length
+    sha256         = $installerHash
+}
+$latestManifestJson = ($latestManifest | ConvertTo-Json -Depth 4) + "`n"
+[System.IO.File]::WriteAllText((Join-Path $distDir 'latest.json'), $latestManifestJson, $utf8NoBom)
+
+$exeSizeMb = [Math]::Round($exeItem.Length / 1MB, 2)
 Write-Host "Build complete: $outputExe ($exeSizeMb MB)" -ForegroundColor Green
 Write-Host "SHA-256: $installerHash"
+Write-Host "Update manifest: $(Join-Path $distDir 'latest.json')"

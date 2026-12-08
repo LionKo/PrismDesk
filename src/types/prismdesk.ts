@@ -276,6 +276,11 @@ export interface AppConfig {
   host_lock_on_disconnect_delay_secs: number;
   host_block_local_input: boolean;
   auto_pair_same_tailnet: boolean;
+  auto_check_updates: boolean;
+  include_prerelease: boolean;
+  ignored_update_version: string | null;
+  update_channel_url: string | null;
+  update_github_token: string | null;
   host_listen_port: number;
   client_cert_path: string | null;
   client_key_path: string | null;
@@ -302,4 +307,54 @@ export interface RemotePowerResult {
   accepted: boolean;
   delay_secs: number;
   message: string;
+}
+
+export interface AppVersionInfo {
+  product_name: string;
+  version: string;
+  tag: string;
+  platform: string;
+  arch: string;
+  repository: string;
+  releases_url: string;
+  install_mode: "installed" | "portable" | string;
+  build_profile: string;
+}
+
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string;
+  latest_tag: string;
+  update_available: boolean;
+  is_prerelease: boolean;
+  published_at: string | null;
+  release_name: string | null;
+  release_notes: string;
+  release_url: string;
+  installer_name: string | null;
+  download_url: string | null;
+  asset_api_url: string | null;
+  expected_sha256: string | null;
+  file_size: number | null;
+  checked_at: string;
+  source: string;
+}
+
+export interface UpdateDownloadProgress {
+  version: string;
+  stage: "downloading" | "verifying" | "ready" | string;
+  downloaded_bytes: number;
+  total_bytes: number | null;
+  percent: number | null;
+  speed_bps: number;
+}
+
+export interface DownloadedUpdateInfo {
+  version: string;
+  installer_name: string;
+  installer_path: string;
+  file_size: number;
+  sha256: string;
+  sha256_verified: boolean;
+  reused_cached: boolean;
 }

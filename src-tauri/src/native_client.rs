@@ -380,7 +380,6 @@ pub async fn connect_native_session(options: StreamLaunchOptions) -> Result<Acti
         vsync: options.vsync,
         frame_pacing: options.frame_pacing,
         window_mode: map_window_mode(options.window_mode),
-        absolute_mouse: options.absolute_mouse,
         capture_sys_keys: options.capture_sys_keys,
     };
 
@@ -389,14 +388,13 @@ pub async fn connect_native_session(options: StreamLaunchOptions) -> Result<Acti
         LogComponent::Client,
         "prismdesk::native_client",
         format!(
-            "启动内置原生串流窗口 -> {} ({}) [{}x{} @{}fps, {:?}, 1:1鼠标={}]",
+            "启动内置原生串流窗口 -> {} ({}) [{}x{} @{}fps, {:?}]",
             host_name,
             host_ip,
             options.width,
             options.height,
             options.fps,
             options.codec,
-            options.absolute_mouse
         ),
     );
 
@@ -840,7 +838,7 @@ pub fn get_quality_presets() -> Result<Vec<QualityPreset>, String> {
             badges: vec![
                 "默认 2K".to_string(),
                 "HEVC 8-bit SDR".to_string(),
-                "1:1 鼠标".to_string(),
+                "无边框全屏".to_string(),
             ],
             capability_note: "诚实标注：SDR 默认 HEVC 8-bit（BT.709）；被控端自动启用 2K 原生/虚拟屏输出，开启 HDR 时自动协商 HEVC Main10（10-bit）。".to_string(),
             is_default: true,
@@ -909,22 +907,12 @@ pub fn get_shortcut_cheatsheet() -> Result<Vec<ShortcutItem>, String> {
         ShortcutItem {
             keys: "Ctrl + Alt + Shift + X".to_string(),
             action: "切换窗口 / 无边框全屏".to_string(),
-            description: "在独立窗口与无边框全屏之间瞬时切换，顶部悬浮 HUD 同步更新。".to_string(),
-        },
-        ShortcutItem {
-            keys: "Ctrl + Alt + Shift + M".to_string(),
-            action: "切换 1:1 绝对鼠标 / 相对鼠标".to_string(),
-            description: "办公默认 1:1 绝对坐标无漂移；需要 3D 视角旋转时一键切换相对模式。".to_string(),
-        },
-        ShortcutItem {
-            keys: "Ctrl + Alt + Shift + S".to_string(),
-            action: "显示 / 完全隐藏顶部 HUD".to_string(),
-            description: "顶部状态栏默认自动收起为极简拉手（仅显示延迟、帧率与含二次确认远程关机的快捷操作）；按此快捷键可随时完全隐藏或恢复（左右 Ctrl+Alt+Shift 均支持）。".to_string(),
+            description: "在独立窗口与无边框全屏之间瞬时切换，顶部悬浮状态栏同步更新。".to_string(),
         },
         ShortcutItem {
             keys: "Ctrl + Alt + Shift + K".to_string(),
             action: "切换系统键捕获 (Alt+Tab / Win)".to_string(),
-            description: "默认关闭，确保本地切窗顺手；开启后可将 Alt+Tab 与 Win 键发送至远端主机。".to_string(),
+            description: "默认关闭，确保本地切窗顺手；开启后可将 Alt+Tab 与 Win 键发送至远端主机（也可在顶部状态栏右键菜单切换）。".to_string(),
         },
         ShortcutItem {
             keys: "Ctrl + Alt + Shift + P".to_string(),
@@ -955,11 +943,13 @@ mod tests {
     }
 
     #[test]
-    fn shortcuts_cover_all_six_chord_actions_including_privacy() {
+    fn shortcuts_cover_all_four_chord_actions_including_privacy() {
         let items = get_shortcut_cheatsheet().expect("shortcuts");
-        assert_eq!(items.len(), 6);
+        assert_eq!(items.len(), 4);
         assert!(items.iter().all(|s| s.keys.starts_with("Ctrl + Alt + Shift + ")));
         assert!(items.iter().any(|s| s.keys == "Ctrl + Alt + Shift + P"));
+        assert!(!items.iter().any(|s| s.keys == "Ctrl + Alt + Shift + M"));
+        assert!(!items.iter().any(|s| s.keys == "Ctrl + Alt + Shift + S"));
     }
 
     #[test]

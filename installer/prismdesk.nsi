@@ -35,7 +35,7 @@ RequestExecutionLevel admin
   !define PRODUCT_NAME "PrismDesk"
 !endif
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "0.1.4"
+  !define PRODUCT_VERSION "0.1.5"
 !endif
 !ifndef PRODUCT_PUBLISHER
   !define PRODUCT_PUBLISHER "PrismDesk Open Source Contributors"
@@ -72,6 +72,8 @@ Var InstallVirtualAudio       ; 1 = Reuse existing or install bundled WHQL virtu
 Var ProgramDataDir            ; Resolved %ProgramData%\PrismDesk (runtime env lookup)
 Var OwnershipJsonPath         ; Resolved %ProgramData%\PrismDesk\ownership.json
 Var AudioOwnershipJsonPath    ; Resolved %ProgramData%\PrismDesk\audio-ownership.json
+Var IsUpgradeMode             ; 1 = In-place upgrade (/UPDATE=1), preserves existing role/autostart
+Var RelaunchAfterInstall      ; 1 = Relaunch PrismDesk.exe de-elevated on install success (/RELAUNCH=1)
 
 ; Dialog Control Handles
 Var hOptionsDialog
@@ -140,9 +142,39 @@ Function .onInit
   StrCpy $VdaReuseExisting "1"
   StrCpy $InstallVirtualAudio "1"
   StrCpy $TailscaleFound "0"
+  StrCpy $IsUpgradeMode "0"
+  StrCpy $RelaunchAfterInstall "0"
 
-  ; Optional CLI flags for unattended deployment
+  ; Optional CLI flags for unattended deployment & auto-update
   ${GetParameters} $0
+
+  ${GetOptions} $0 "/UPDATE=" $1
+  ${If} $1 == "1"
+    StrCpy $IsUpgradeMode "1"
+  ${EndIf}
+
+  ${GetOptions} $0 "/RELAUNCH=" $1
+  ${If} $1 == "1"
+    StrCpy $RelaunchAfterInstall "1"
+  ${EndIf}
+
+  ; Preserve existing deployment role & tray auto-start preference on in-place upgrade
+  ${If} $IsUpgradeMode == "1"
+    ReadRegStr $2 HKLM "Software\${PRODUCT_NAME}" "Role"
+    ${If} $2 == "0"
+      StrCpy $RoleHostMode "0"
+    ${ElseIf} $2 == "1"
+      StrCpy $RoleHostMode "1"
+    ${EndIf}
+
+    ReadRegStr $2 HKCU "${RUN_REG_KEY}" "${PRODUCT_NAME}"
+    ${If} $2 == ""
+      StrCpy $AutoStartMinimized "0"
+    ${Else}
+      StrCpy $AutoStartMinimized "1"
+    ${EndIf}
+  ${EndIf}
+
   ${GetOptions} $0 "/ROLE=" $1
   ${If} $1 == "client"
     StrCpy $RoleHostMode "0"
@@ -287,6 +319,11 @@ FunctionEnd
 ; ----------------------------------------------------------------------------
 Section "PrismDesk Unified Core" SEC_CORE
   SetOutPath "$INSTDIR"
+
+  ; 0. Wait briefly for any running PrismDesk.exe to exit gracefully before overwriting binaries
+  DetailPrint "正在检查并等待旧版 PrismDesk 主程序退出..."
+  nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$deadline=(Get-Date).AddSeconds(6); while((Get-Process -Name PrismDesk -ErrorAction SilentlyContinue) -and (Get-Date) -lt $$deadline){ Start-Sleep -Milliseconds 300 }; $$rem=Get-Process -Name PrismDesk -ErrorAction SilentlyContinue; if($$rem){ $$rem | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 400 }"'
+  Pop $1
 
   ; 1. Deploy PrismDesk.exe (Desktop UI + Native Embedded core-client + Tray) & compliance docs
   DetailPrint "正在部署 PrismDesk 主程序 (PrismDesk.exe) 与开源清单..."
@@ -444,6 +481,13 @@ Section "PrismDesk Unified Core" SEC_CORE
   WriteRegDWORD HKLM "${UNINST_REG_KEY}" "NoModify" 1
   WriteRegDWORD HKLM "${UNINST_REG_KEY}" "NoRepair" 1
 SectionEnd
+
+Function .onInstSuccess
+  ${If} $RelaunchAfterInstall == "1"
+    ; Launch PrismDesk.exe via explorer.exe so the restarted UI runs de-elevated in the user session
+    Exec '"$WINDIR\explorer.exe" "$INSTDIR\PrismDesk.exe"'
+  ${EndIf}
+FunctionEnd
 
 ; ----------------------------------------------------------------------------
 ; Ownership-Aware Clean Uninstaller (Zero Ghost Virtual Display Residue)

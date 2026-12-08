@@ -1,13 +1,11 @@
 //! Win32 keyboard & mouse input translation directly into `moonlight-common-c` `LiSend*` calls.
 //!
 //! Defaults (matching PrismDesk personal remote desktop ergonomics):
-//! - **1:1 absolute mouse** (`absolute_mouse = true`) by default — no cursor drift or acceleration.
+//! - **1:1 absolute mouse** always enabled — no cursor drift or acceleration.
 //! - **`capture_sys_keys = false`** by default — `Alt+Tab` and `Win` stay local unless toggled.
-//! - **Left `Ctrl+Alt+Shift` shortcuts** intercepted locally before forwarding:
+//! - **`Ctrl+Alt+Shift` shortcuts** intercepted locally before forwarding:
 //!   - `Q`: Local disconnect (`LiStopConnection`, NEVER `/cancel`)
 //!   - `X`: Toggle Windowed / Borderless Fullscreen
-//!   - `M`: Toggle 1:1 Absolute vs Relative Mouse
-//!   - `S`: Toggle in-window top-center HUD pill
 //!   - `K`: Toggle system key capture (`Alt+Tab` / `Win`)
 //!   - `P`: Toggle remote privacy mode (blackout / host mute / input guard)
 
@@ -17,15 +15,12 @@ use crate::ffi;
 pub enum LocalShortcutAction {
     DisconnectLocal,
     ToggleFullscreen,
-    ToggleMouseMode,
-    ToggleHud,
     ToggleCaptureSysKeys,
     TogglePrivacy,
 }
 
 #[derive(Debug, Clone)]
 pub struct InputState {
-    pub absolute_mouse: bool,
     pub capture_sys_keys: bool,
     pub left_ctrl_down: bool,
     pub left_alt_down: bool,
@@ -34,14 +29,11 @@ pub struct InputState {
     pub right_alt_down: bool,
     pub right_shift_down: bool,
     pub meta_down: bool,
-    pub last_mouse_x: Option<i32>,
-    pub last_mouse_y: Option<i32>,
 }
 
 impl InputState {
-    pub fn new(absolute_mouse: bool, capture_sys_keys: bool) -> Self {
+    pub fn new(capture_sys_keys: bool) -> Self {
         Self {
-            absolute_mouse,
             capture_sys_keys,
             left_ctrl_down: false,
             left_alt_down: false,
@@ -50,8 +42,6 @@ impl InputState {
             right_alt_down: false,
             right_shift_down: false,
             meta_down: false,
-            last_mouse_x: None,
-            last_mouse_y: None,
         }
     }
 
@@ -195,7 +185,7 @@ impl InputState {
         None
     }
 
-    /// Handles mouse movement inside the streaming viewport (`client_w x client_h`).
+    /// Handles 1:1 absolute mouse movement inside the streaming viewport (`client_w x client_h`).
     pub fn handle_mouse_move(
         &mut self,
         x: i32,
@@ -209,31 +199,16 @@ impl InputState {
         }
         let (clamped_x, clamped_y) = clamp_client_mouse_coords(x, y, client_w, client_h);
 
-        if self.absolute_mouse {
-            if forward_to_stream {
-                unsafe {
-                    ffi::LiSendMousePositionEvent(
-                        clamped_x as i16,
-                        clamped_y as i16,
-                        client_w as i16,
-                        client_h as i16,
-                    );
-                }
-            }
-        } else {
-            if let (Some(px), Some(py)) = (self.last_mouse_x, self.last_mouse_y) {
-                let dx = (clamped_x - px).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-                let dy = (clamped_y - py).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-                if forward_to_stream && (dx != 0 || dy != 0) {
-                    unsafe {
-                        ffi::LiSendMouseMoveEvent(dx, dy);
-                    }
-                }
+        if forward_to_stream {
+            unsafe {
+                ffi::LiSendMousePositionEvent(
+                    clamped_x as i16,
+                    clamped_y as i16,
+                    client_w as i16,
+                    client_h as i16,
+                );
             }
         }
-
-        self.last_mouse_x = Some(clamped_x);
-        self.last_mouse_y = Some(clamped_y);
     }
 
     pub fn handle_mouse_button(&self, button: i32, is_down: bool, forward_to_stream: bool) {
@@ -271,8 +246,6 @@ impl InputState {
         self.right_alt_down = false;
         self.right_shift_down = false;
         self.meta_down = false;
-        self.last_mouse_x = None;
-        self.last_mouse_y = None;
     }
 }
 
@@ -317,12 +290,10 @@ pub fn clamp_client_mouse_coords(x: i32, y: i32, client_w: i32, client_h: i32) -
 /// Maps Win32 virtual key under `Ctrl+Alt+Shift` to a local PrismDesk shortcut action.
 pub fn match_left_chord_shortcut(vk: u16) -> Option<LocalShortcutAction> {
     match vk {
-        0x51 => Some(LocalShortcutAction::DisconnectLocal), // 'Q'
-        0x58 => Some(LocalShortcutAction::ToggleFullscreen), // 'X'
-        0x4D => Some(LocalShortcutAction::ToggleMouseMode),  // 'M'
-        0x53 => Some(LocalShortcutAction::ToggleHud),        // 'S'
+        0x51 => Some(LocalShortcutAction::DisconnectLocal),      // 'Q'
+        0x58 => Some(LocalShortcutAction::ToggleFullscreen),     // 'X'
         0x4B => Some(LocalShortcutAction::ToggleCaptureSysKeys), // 'K'
-        0x50 => Some(LocalShortcutAction::TogglePrivacy),    // 'P'
+        0x50 => Some(LocalShortcutAction::TogglePrivacy),        // 'P'
         _ => None,
     }
 }
@@ -332,27 +303,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn toggle_hud_shortcut_works_with_synced_modifiers_and_ignores_auto_repeat() {
-        let mut input = InputState::new(true, false);
-
-        // Simulate modifier state synced after focus recovery (e.g. Right Shift + Left Ctrl + Left Alt)
-        input.reset_modifiers();
-        input.sync_modifiers(true, false, true, false, false, true);
+    fn removed_hide_and_mouse_shortcuts_are_not_intercepted() {
+        let mut input = InputState::new(false);
+        input.sync_modifiers(true, false, true, false, true, false);
         assert!(input.shortcut_chord_active());
 
-        // First keydown of 'S' triggers ToggleHud
+        // 'M' (mouse mode) and 'S' (hide HUD) are permanently removed
+        assert_eq!(input.handle_key_event(0x4D, 0, true, false), None);
+        assert_eq!(input.handle_key_event(0x53, 0, true, false), None);
+
+        // Remaining shortcuts work cleanly and ignore key auto-repeat
         assert_eq!(
-            input.handle_key_event(0x53, 0, true, false),
-            Some(LocalShortcutAction::ToggleHud)
+            input.handle_key_event(0x51, 0, true, false),
+            Some(LocalShortcutAction::DisconnectLocal)
         );
-        // Key auto-repeat (bit 30 = 1) is swallowed and does NOT bounce the HUD back visible
+        assert_eq!(
+            input.handle_key_event(0x58, 0, true, false),
+            Some(LocalShortcutAction::ToggleFullscreen)
+        );
+        assert_eq!(
+            input.handle_key_event(0x4B, 0, true, false),
+            Some(LocalShortcutAction::ToggleCaptureSysKeys)
+        );
         let repeat_lparam = 1isize << 30;
-        assert_eq!(input.handle_key_event(0x53, repeat_lparam, true, false), None);
+        assert_eq!(input.handle_key_event(0x58, repeat_lparam, true, false), None);
     }
 
     #[test]
     fn toggle_privacy_shortcut_supports_left_and_right_modifiers_and_ignores_auto_repeat() {
-        let mut input = InputState::new(true, false);
+        let mut input = InputState::new(false);
 
         // Left Ctrl + Left Alt + Left Shift + P
         input.sync_modifiers(true, false, true, false, true, false);

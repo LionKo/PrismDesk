@@ -293,6 +293,11 @@ mod tests {
         assert!(!loaded.host_lock_on_disconnect);
         assert_eq!(loaded.host_lock_on_disconnect_delay_secs, 0);
         assert!(!loaded.host_block_local_input);
+        assert!(loaded.auto_check_updates);
+        assert!(!loaded.include_prerelease);
+        assert!(loaded.ignored_update_version.is_none());
+        assert!(loaded.update_channel_url.is_none());
+        assert!(loaded.update_github_token.is_none());
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -332,7 +337,7 @@ mod tests {
         let mut current = AppConfig::default();
         current.paired_hosts.push(PairedHost {
             host_ip: "100.64.0.99".into(),
-            host_name: "KNIGHT".into(),
+            host_name: "Workstation-Host".into(),
             cert_fingerprint: "SHA256:112233".into(),
             paired_at: "2026-12-08T00:00:00Z".into(),
             role: AppRole::Host,

@@ -1,8 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertCircle,
+  ArrowUpCircle,
   Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Download,
+  ExternalLink,
+  Eye,
+  EyeOff,
   FileText,
   Keyboard,
   Loader2,
@@ -10,33 +18,57 @@ import {
   Moon,
   RefreshCw,
   Search,
+  ShieldCheck,
   Sliders,
   Sparkles,
   Sun,
+  X,
 } from "lucide-react";
 import type {
   AppConfig,
+  AppVersionInfo,
+  DownloadedUpdateInfo,
   LogComponent,
   LogLevel,
   QualityPreset,
   ShortcutItem,
   UnifiedLogEntry,
   UnifiedLogExport,
+  UpdateCheckResult,
+  UpdateDownloadProgress,
 } from "../types/prismdesk";
 import { exportUnifiedLogs, getUnifiedLogs } from "../lib/tauri";
 import type { ThemeMode } from "./Sidebar";
+import { formatBytes, formatPublishedDate } from "./UpdateModal";
 
 export type SettingsSubTab = "general" | "shortcuts" | "logs";
 
 interface SettingsViewProps {
   initialSubTab?: SettingsSubTab;
   appConfig: AppConfig | null;
+  versionInfo: AppVersionInfo | null;
+  updateCheck: UpdateCheckResult | null;
+  checkingUpdate: boolean;
+  updateError: string | null;
+  downloadingUpdate: boolean;
+  downloadProgress: UpdateDownloadProgress | null;
+  downloadedUpdate: DownloadedUpdateInfo | null;
+  installingUpdate: boolean;
   presets: QualityPreset[];
   shortcuts: ShortcutItem[];
   theme: ThemeMode;
   onSetTheme: (theme: ThemeMode) => void;
   onToggleAutostartMinimized: (enabled: boolean) => void;
   onToggleMinimizeToTrayOnClose: (enabled: boolean) => void;
+  onToggleAutoCheckUpdates: (enabled: boolean) => void;
+  onToggleIncludePrerelease: (enabled: boolean) => void;
+  onSaveUpdateSource: (channelUrl: string | null, githubToken: string | null) => void;
+  onCheckForUpdates: () => void;
+  onStartDownloadUpdate: () => void;
+  onCancelDownloadUpdate: () => void;
+  onInstallUpdate: (silent: boolean) => void;
+  onOpenUpdateModal: () => void;
+  onOpenReleasePage: (url?: string | null) => void;
   onHideToTray: () => void;
   onNotify: (msg: string) => void;
 }
@@ -80,16 +112,46 @@ function formatLogTime(iso: string): string {
 export const SettingsView: React.FC<SettingsViewProps> = ({
   initialSubTab = "general",
   appConfig,
+  versionInfo,
+  updateCheck,
+  checkingUpdate,
+  updateError,
+  downloadingUpdate,
+  downloadProgress,
+  downloadedUpdate,
+  installingUpdate,
   presets,
   shortcuts,
   theme,
   onSetTheme,
   onToggleAutostartMinimized,
   onToggleMinimizeToTrayOnClose,
+  onToggleAutoCheckUpdates,
+  onToggleIncludePrerelease,
+  onSaveUpdateSource,
+  onCheckForUpdates,
+  onStartDownloadUpdate,
+  onCancelDownloadUpdate,
+  onInstallUpdate,
+  onOpenUpdateModal,
+  onOpenReleasePage,
   onHideToTray,
   onNotify,
 }) => {
   const [subTab, setSubTab] = useState<SettingsSubTab>(initialSubTab);
+  const [advancedUpdateOpen, setAdvancedUpdateOpen] = useState(false);
+  const [channelUrlDraft, setChannelUrlDraft] = useState(
+    appConfig?.update_channel_url ?? ""
+  );
+  const [githubTokenDraft, setGithubTokenDraft] = useState(
+    appConfig?.update_github_token ?? ""
+  );
+  const [showToken, setShowToken] = useState(false);
+
+  useEffect(() => {
+    setChannelUrlDraft(appConfig?.update_channel_url ?? "");
+    setGithubTokenDraft(appConfig?.update_github_token ?? "");
+  }, [appConfig?.update_channel_url, appConfig?.update_github_token]);
 
   useEffect(() => {
     setSubTab(initialSubTab);
@@ -196,6 +258,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const autostartMinimized = Boolean(appConfig?.autostart_minimized);
   const minimizeToTrayOnClose = appConfig?.minimize_to_tray_on_close ?? true;
+  const autoCheckUpdates = appConfig?.auto_check_updates ?? true;
+  const includePrerelease = Boolean(appConfig?.include_prerelease);
+  const hasDownloadedCurrentLatest = Boolean(
+    downloadedUpdate &&
+      updateCheck &&
+      downloadedUpdate.version === updateCheck.latest_version
+  );
+  const downloadPercent = downloadProgress?.percent ?? 0;
 
   return (
     <div className="space-y-5">
@@ -243,9 +313,336 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
       </div>
 
-      {/* Sub-tab 1: General, Appearance, Tray & Default Presets */}
+      {/* Sub-tab 1: General, Appearance, Tray, Auto-Update & Default Presets */}
       {subTab === "general" && (
         <div className="space-y-5">
+          {/* Version & Auto-Update Card */}
+          <div className="pd-card overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-5 py-4 dark:border-white/[0.06]">
+              <div className="flex items-center gap-3">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-blue-50 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400">
+                  <ArrowUpCircle className="h-5 w-5" />
+                </div>
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      版本信息与自动更新
+                    </h2>
+                    <span className="tabular-metric rounded-md bg-slate-100 px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-700 dark:bg-white/[0.08] dark:text-slate-200">
+                      {versionInfo ? versionInfo.tag : "v0.1.5"}
+                    </span>
+                    {versionInfo && (
+                      <span className="rounded-md bg-slate-100/80 px-1.5 py-0.5 text-[10px] font-medium text-slate-500 dark:bg-white/[0.05] dark:text-slate-400">
+                        Windows {versionInfo.arch} ·{" "}
+                        {versionInfo.install_mode === "installed"
+                          ? "安装版"
+                          : "便携运行"}
+                      </span>
+                    )}
+                  </div>
+                  <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                    支持检测 GitHub Release 新版本、SHA-256 完整性校验与一键静默覆盖升级
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    onOpenReleasePage(
+                      updateCheck?.release_url ?? versionInfo?.releases_url
+                    )
+                  }
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-white/[0.1] dark:bg-[#1E222E] dark:text-slate-200 dark:hover:bg-white/[0.08]"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  <span>Release 页面</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={checkingUpdate || downloadingUpdate || installingUpdate}
+                  onClick={onCheckForUpdates}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 text-xs font-semibold text-white transition hover:bg-blue-700 disabled:opacity-55"
+                >
+                  {checkingUpdate ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="h-3.5 w-3.5" />
+                  )}
+                  <span>{checkingUpdate ? "正在检查…" : "检查更新"}</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Update Status Result Strip */}
+            <div className="space-y-3 border-b border-slate-100 px-5 py-3.5 dark:border-white/[0.06]">
+              {updateCheck?.update_available ? (
+                <div className="space-y-3 rounded-xl border border-blue-200/80 bg-blue-50/70 p-3.5 dark:border-blue-500/25 dark:bg-blue-500/10">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-blue-900 dark:text-blue-200">
+                        <span>
+                          发现新版本 PrismDesk v{updateCheck.latest_version}
+                        </span>
+                        {updateCheck.is_prerelease && (
+                          <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] text-amber-700 dark:bg-amber-500/20 dark:text-amber-300">
+                            预发布
+                          </span>
+                        )}
+                        {updateCheck.file_size ? (
+                          <span className="tabular-metric font-mono text-[11px] font-normal text-blue-700/80 dark:text-blue-300/80">
+                            ({formatBytes(updateCheck.file_size)})
+                          </span>
+                        ) : null}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-blue-700/80 dark:text-blue-300/80">
+                        {updateCheck.published_at && (
+                          <span>
+                            发布于 {formatPublishedDate(updateCheck.published_at)}
+                          </span>
+                        )}
+                        {updateCheck.expected_sha256 && (
+                          <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400">
+                            <ShieldCheck className="h-3 w-3" />
+                            <span>已匹配 SHA-256 校验值</span>
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={onOpenUpdateModal}
+                        className="inline-flex h-8 items-center gap-1 rounded-lg border border-blue-200 bg-white px-2.5 text-xs font-medium text-blue-700 transition hover:bg-blue-50 dark:border-blue-500/30 dark:bg-[#1A2030] dark:text-blue-300"
+                      >
+                        <span>查看说明</span>
+                      </button>
+
+                      {downloadingUpdate ? (
+                        <button
+                          type="button"
+                          onClick={onCancelDownloadUpdate}
+                          className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-white/[0.1] dark:bg-[#1E222E] dark:text-slate-200"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                          <span>取消下载</span>
+                        </button>
+                      ) : hasDownloadedCurrentLatest ? (
+                        <button
+                          type="button"
+                          disabled={installingUpdate}
+                          onClick={() => onInstallUpdate(true)}
+                          className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-emerald-600 px-3 text-xs font-semibold text-white transition hover:bg-emerald-700 disabled:opacity-55"
+                        >
+                          {installingUpdate ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <RefreshCw className="h-3.5 w-3.5" />
+                          )}
+                          <span>
+                            {installingUpdate ? "正在启动更新…" : "立即重启并安装"}
+                          </span>
+                        </button>
+                      ) : updateCheck.download_url && updateCheck.installer_name ? (
+                        <button
+                          type="button"
+                          onClick={onStartDownloadUpdate}
+                          className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-blue-600 px-3 text-xs font-semibold text-white transition hover:bg-blue-700"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                          <span>下载并更新</span>
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+
+                  {downloadingUpdate && (
+                    <div className="space-y-1.5 pt-1">
+                      <div className="flex items-center justify-between text-[11px] text-blue-800 dark:text-blue-200">
+                        <span>
+                          {downloadProgress?.stage === "verifying"
+                            ? "正在校验 SHA-256 完整性…"
+                            : "正在下载更新包…"}
+                        </span>
+                        <span className="tabular-metric font-mono">
+                          {formatBytes(downloadProgress?.downloaded_bytes ?? 0)}
+                          {downloadProgress?.total_bytes
+                            ? ` / ${formatBytes(downloadProgress.total_bytes)}`
+                            : ""}
+                          {downloadProgress && downloadProgress.speed_bps > 0
+                            ? ` · ${formatBytes(downloadProgress.speed_bps)}/s`
+                            : ""}
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-blue-100 dark:bg-blue-950/70">
+                        <div
+                          className="h-full rounded-full bg-blue-600 transition-all duration-150 dark:bg-blue-400"
+                          style={{
+                            width: `${Math.min(100, Math.max(4, downloadPercent))}%`,
+                          }}
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ) : updateCheck && !updateCheck.update_available ? (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-2 text-emerald-700 dark:text-emerald-400">
+                    <CheckCircle2 className="h-4 w-4 shrink-0" />
+                    <span className="font-medium">
+                      当前已是最新版本（v{updateCheck.current_version}）
+                    </span>
+                  </div>
+                  <span className="tabular-metric text-[11px] text-slate-400">
+                    上次检查：{formatPublishedDate(updateCheck.checked_at)}
+                  </span>
+                </div>
+              ) : (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+                  <span>
+                    {checkingUpdate
+                      ? "正在连接更新源检查最新版本…"
+                      : "尚未执行更新检查，点击右上角「检查更新」立即获取最新版本信息"}
+                  </span>
+                  <span className="tabular-metric font-mono text-[11px] text-slate-400">
+                    {versionInfo?.repository ?? "LionKo/PrismDesk"}
+                  </span>
+                </div>
+              )}
+
+              {updateError && (
+                <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50/85 px-3 py-2.5 text-xs text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-200">
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-500" />
+                  <span className="break-words leading-relaxed">{updateError}</span>
+                </div>
+              )}
+            </div>
+
+            {/* Auto-Update Preferences */}
+            <div className="divide-y divide-slate-100 dark:divide-white/[0.06]">
+              <div className="flex items-center justify-between gap-4 px-5 py-3.5">
+                <div>
+                  <div className="text-[13px] font-medium text-slate-900 dark:text-slate-100">
+                    启动时自动检查更新
+                  </div>
+                  <div className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                    应用启动后静默检查一次新版本，发现更新时仅在顶部轻提示，不会强制打断当前会话
+                  </div>
+                </div>
+                <SwitchButton
+                  checked={autoCheckUpdates}
+                  onChange={onToggleAutoCheckUpdates}
+                />
+              </div>
+
+              <div className="flex items-center justify-between gap-4 px-5 py-3.5">
+                <div>
+                  <div className="text-[13px] font-medium text-slate-900 dark:text-slate-100">
+                    包含预发布版本（Pre-release）
+                  </div>
+                  <div className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                    开启后可提前体验测试版或 RC 版本更新，日常使用建议保持关闭
+                  </div>
+                </div>
+                <SwitchButton
+                  checked={includePrerelease}
+                  onChange={onToggleIncludePrerelease}
+                />
+              </div>
+
+              {/* Collapsible Advanced Update Source / Mirror / Private Repo Token */}
+              <div className="px-5 py-3">
+                <button
+                  type="button"
+                  onClick={() => setAdvancedUpdateOpen((prev) => !prev)}
+                  className="flex w-full items-center justify-between text-xs font-medium text-slate-600 transition hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200"
+                >
+                  <span>
+                    高级更新源设置（下载镜像加速 / 自定义清单 URL / 私有仓库 Token）
+                  </span>
+                  {advancedUpdateOpen ? (
+                    <ChevronUp className="h-4 w-4" />
+                  ) : (
+                    <ChevronDown className="h-4 w-4" />
+                  )}
+                </button>
+
+                {advancedUpdateOpen && (
+                  <div className="mt-3 space-y-3 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3.5 dark:border-white/[0.07] dark:bg-[#11141C]">
+                    <div className="space-y-1">
+                      <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300">
+                        自定义更新清单 URL（latest.json）或 GitHub 下载镜像前缀（可选）
+                      </label>
+                      <input
+                        type="text"
+                        value={channelUrlDraft}
+                        onChange={(e) => setChannelUrlDraft(e.target.value)}
+                        placeholder="例如：https://ghfast.top/ 或 https://example.com/prismdesk/latest.json"
+                        className="h-8 w-full rounded-lg border border-slate-200 bg-white px-2.5 font-mono text-xs text-slate-800 placeholder-slate-400 outline-none focus:border-blue-500 dark:border-white/[0.1] dark:bg-[#181C26] dark:text-slate-100"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300">
+                        GitHub Access Token（可选，私有仓库或解除 API 匿名限流时填写；绝不写入日志）
+                      </label>
+                      <div className="relative">
+                        <input
+                          type={showToken ? "text" : "password"}
+                          value={githubTokenDraft}
+                          onChange={(e) => setGithubTokenDraft(e.target.value)}
+                          placeholder="github_pat_... 或 ghp_...（留空则匿名访问）"
+                          className="h-8 w-full rounded-lg border border-slate-200 bg-white pr-9 pl-2.5 font-mono text-xs text-slate-800 placeholder-slate-400 outline-none focus:border-blue-500 dark:border-white/[0.1] dark:bg-[#181C26] dark:text-slate-100"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowToken((prev) => !prev)}
+                          aria-label={showToken ? "隐藏 Token" : "显示 Token"}
+                          className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                        >
+                          {showToken ? (
+                            <EyeOff className="h-3.5 w-3.5" />
+                          ) : (
+                            <Eye className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setChannelUrlDraft("");
+                          setGithubTokenDraft("");
+                          onSaveUpdateSource(null, null);
+                        }}
+                        className="inline-flex h-8 items-center rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-600 transition hover:bg-slate-50 dark:border-white/[0.1] dark:bg-[#1E222E] dark:text-slate-300"
+                      >
+                        恢复默认
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onSaveUpdateSource(
+                            channelUrlDraft.trim() || null,
+                            githubTokenDraft.trim() || null
+                          )
+                        }
+                        className="inline-flex h-8 items-center rounded-lg bg-blue-600 px-3 text-xs font-semibold text-white transition hover:bg-blue-700"
+                      >
+                        保存更新源
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
           {/* Appearance & Window/Tray Preferences */}
           <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
             {/* Appearance Card */}

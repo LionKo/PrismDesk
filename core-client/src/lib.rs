@@ -676,11 +676,10 @@ mod tests {
 
     #[test]
     fn input_shortcuts_and_hud_hit_testing() {
-        let mut input = InputState::new(true, false);
-        assert!(input.absolute_mouse);
+        let mut input = InputState::new(false);
         assert!(!input.capture_sys_keys);
 
-        // Press Left Ctrl + Left Alt + Left Shift + Q
+        // Press Left Ctrl + Left Alt + Left Shift + Q/X/K/P
         assert_eq!(input.handle_key_event(0x11, 0, true, false), None);
         assert_eq!(input.handle_key_event(0x12, 0, true, false), None);
         assert_eq!(input.handle_key_event(0x10, 0x002A << 16, true, false), None);
@@ -694,13 +693,16 @@ mod tests {
             Some(LocalShortcutAction::ToggleFullscreen)
         );
         assert_eq!(
-            input.handle_key_event(0x4D, 0, true, false),
-            Some(LocalShortcutAction::ToggleMouseMode)
+            input.handle_key_event(0x4B, 0, true, false),
+            Some(LocalShortcutAction::ToggleCaptureSysKeys)
         );
         assert_eq!(
             input.handle_key_event(0x50, 0, true, false),
             Some(LocalShortcutAction::TogglePrivacy)
         );
+        // Removed mouse mode ('M') and hide HUD ('S') shortcuts are no longer intercepted
+        assert_eq!(input.handle_key_event(0x4D, 0, true, false), None);
+        assert_eq!(input.handle_key_event(0x53, 0, true, false), None);
 
         let layout = HudLayout::compute(1920);
         let (dx0, dy0, dx1, dy1) = layout.btn_disconnect;
@@ -708,20 +710,20 @@ mod tests {
             layout.hit_test_button((dx0 + dx1) / 2, (dy0 + dy1) / 2),
             Some(HudButton::Disconnect)
         );
-        let (mx0, my0, mx1, my1) = layout.btn_mouse;
+        let (mx0, my0, mx1, my1) = layout.btn_more;
         assert_eq!(
             layout.hit_test_button((mx0 + mx1) / 2, (my0 + my1) / 2),
-            Some(HudButton::MouseMode)
+            Some(HudButton::More)
         );
         let (px0, py0, px1, py1) = layout.btn_privacy;
         assert_eq!(
             layout.hit_test_button((px0 + px1) / 2, (py0 + py1) / 2),
             Some(HudButton::Privacy)
         );
-        let (lx0, ly0, lx1, ly1) = layout.btn_lock;
+        let (fx0, fy0, fx1, fy1) = layout.btn_fullscreen;
         assert_eq!(
-            layout.hit_test_button((lx0 + lx1) / 2, (ly0 + ly1) / 2),
-            Some(HudButton::Lock)
+            layout.hit_test_button((fx0 + fx1) / 2, (fy0 + fy1) / 2),
+            Some(HudButton::Fullscreen)
         );
     }
 
@@ -777,7 +779,7 @@ mod tests {
         assert_eq!(local_hud.pill_right, HudLayout::PILL_WIDTH);
         assert_eq!(local_hud.pill_bottom, HudLayout::PILL_HEIGHT);
         let (dx0, dy0, dx1, dy1) = local_hud.btn_disconnect;
-        assert_eq!(dx1, HudLayout::PILL_WIDTH - 8);
+        assert_eq!(dx1, HudLayout::PILL_WIDTH - 7);
         assert_eq!(
             local_hud.hit_test_button((dx0 + dx1) / 2, (dy0 + dy1) / 2),
             Some(HudButton::Disconnect)

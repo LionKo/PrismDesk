@@ -1,6 +1,7 @@
 import React from "react";
 import {
   Activity,
+  ArrowUpCircle,
   Laptop,
   LogIn,
   Monitor,
@@ -32,6 +33,9 @@ interface SidebarProps {
   onRefresh: () => void;
   onOpenTailscaleLogin: () => void;
   isDemoMode: boolean;
+  appVersion: string | null;
+  availableUpdateVersion: string | null;
+  onOpenUpdate: () => void;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -46,6 +50,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onRefresh,
   onOpenTailscaleLogin,
   isDemoMode,
+  appVersion,
+  availableUpdateVersion,
+  onOpenUpdate,
 }) => {
   const peers = tailscaleStatus?.peers ?? [];
   const onlinePeerCount = peers.filter((p) => p.online).length;
@@ -113,6 +120,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
       id: "settings",
       label: "系统设置",
       icon: Settings,
+      badge: availableUpdateVersion ? (
+        <span
+          className="rounded-full bg-blue-600 px-1.5 py-0.5 text-[10px] font-semibold text-white dark:bg-blue-500"
+          title={`发现新版本 v${availableUpdateVersion}`}
+        >
+          新
+        </span>
+      ) : undefined,
     },
   ];
 
@@ -128,8 +143,28 @@ export const Sidebar: React.FC<SidebarProps> = ({
           className="h-9 w-9 shrink-0"
         />
         <div className="min-w-0">
-          <div className="text-[15px] font-bold tracking-tight text-slate-900 dark:text-slate-100">
-            PrismDesk
+          <div className="flex items-center gap-1.5">
+            <span className="text-[15px] font-bold tracking-tight text-slate-900 dark:text-slate-100">
+              PrismDesk
+            </span>
+            {appVersion && (
+              <button
+                type="button"
+                onClick={onOpenUpdate}
+                title={
+                  availableUpdateVersion
+                    ? `当前 v${appVersion} · 发现新版本 v${availableUpdateVersion}`
+                    : `当前版本 v${appVersion} · 点击检查更新`
+                }
+                className={`tabular-metric rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold transition ${
+                  availableUpdateVersion
+                    ? "bg-blue-600 text-white hover:bg-blue-700 dark:bg-blue-500 dark:hover:bg-blue-400"
+                    : "bg-slate-100 text-slate-500 hover:bg-slate-200/80 hover:text-slate-700 dark:bg-white/[0.07] dark:text-slate-400 dark:hover:bg-white/[0.12] dark:hover:text-slate-200"
+                }`}
+              >
+                v{appVersion}
+              </button>
+            )}
           </div>
           <div className="flex items-center gap-1.5">
             <span className="truncate text-[11px] text-slate-400 dark:text-slate-500">
@@ -178,6 +213,27 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
       {/* Sidebar Footer */}
       <div className="space-y-2.5 border-t border-[#E5E9F0] p-3 dark:border-white/[0.07]">
+        {/* Available Update Compact Pill */}
+        {availableUpdateVersion && (
+          <button
+            type="button"
+            onClick={onOpenUpdate}
+            className="flex w-full items-center justify-between gap-2 rounded-xl border border-blue-200 bg-blue-50/90 px-3 py-2 text-left transition hover:bg-blue-100/80 dark:border-blue-500/30 dark:bg-blue-500/15 dark:hover:bg-blue-500/20"
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <ArrowUpCircle className="h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" />
+              <div className="min-w-0">
+                <div className="truncate text-[11px] font-semibold text-blue-800 dark:text-blue-200">
+                  发现新版本 v{availableUpdateVersion}
+                </div>
+                <div className="truncate text-[10px] text-blue-600/85 dark:text-blue-300/80">
+                  点击查看并一键更新
+                </div>
+              </div>
+            </div>
+          </button>
+        )}
+
         {/* Compact Tailscale Network Status Card */}
         {tsReady ? (
           <div className="rounded-xl border border-slate-200/80 bg-slate-50/90 px-3 py-2.5 dark:border-white/[0.06] dark:bg-[#1B1F2A]">

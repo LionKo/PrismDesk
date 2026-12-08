@@ -46,7 +46,6 @@ pub struct NativeConnectRequest {
     pub vsync: bool,
     pub frame_pacing: bool,
     pub window_mode: StreamWindowMode,
-    pub absolute_mouse: bool,
     pub capture_sys_keys: bool,
 }
 
@@ -591,7 +590,6 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
             height: req.height,
             fps: req.fps,
             window_mode: req.window_mode,
-            absolute_mouse: req.absolute_mouse,
             capture_sys_keys: req.capture_sys_keys,
         },
         forward_input.clone(),

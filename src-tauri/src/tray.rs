@@ -537,7 +537,10 @@ pub fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     let menu = Menu::with_items(app, &[&show_hide, &toggle_host, &recent_submenu, &sep, &quit])?;
 
     let mut builder = TrayIconBuilder::with_id("prismdesk-tray")
-        .tooltip("PrismDesk — 个人一体远程桌面")
+        .tooltip(format!(
+            "PrismDesk v{} — 个人一体远程桌面",
+            env!("CARGO_PKG_VERSION")
+        ))
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| {

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
+  ArrowUpCircle,
   FileText,
   KeyRound,
   Loader2,
@@ -14,7 +15,9 @@ import {
 import type {
   ActiveSession,
   AppConfig,
+  AppVersionInfo,
   DevicePresetOverride,
+  DownloadedUpdateInfo,
   HostPrivacyPolicyPatch,
   PairedHost,
   PendingPairRequest,
@@ -26,19 +29,27 @@ import type {
   TailscalePeer,
   TailscaleStatus,
   UnifiedHostStatus,
+  UpdateCheckResult,
+  UpdateDownloadProgress,
 } from "./types/prismdesk";
 import {
+  cancelUpdateDownload,
+  checkForUpdates,
   connectNativeSession,
   disconnectNativeSession,
+  downloadUpdate,
   getActiveSessions,
   getAppConfig,
+  getAppVersionInfo,
   getQualityPresets,
   getShortcutCheatsheet,
   getTailscaleStatus,
   getUnifiedHostStatus,
   hideToTray,
+  installDownloadedUpdate,
   isTauriRuntime,
   listPairedHosts,
+  openReleasePage,
   openTailscaleLogin,
   pingTailscalePeer,
   remotePowerAction,
@@ -47,6 +58,7 @@ import {
   setHostAutoPairSameTailnet,
   startHostService,
   stopHostService,
+  subscribeUpdateDownloadProgress,
   updateAppConfig,
   updateHostPrivacyPolicy,
 } from "./lib/tauri";
@@ -62,6 +74,7 @@ import { AdvancedSettingsDrawer } from "./components/AdvancedSettingsDrawer";
 import { PairingModal } from "./components/PairingModal";
 import { IncomingPairModal } from "./components/IncomingPairModal";
 import { ShortcutModal } from "./components/ShortcutModal";
+import { UpdateModal } from "./components/UpdateModal";
 import {
   RemotePowerModal,
   type RemotePowerTarget,
@@ -186,7 +199,7 @@ const FALLBACK_PRESET: QualityPreset = {
   name: "办公极清 2K 60fps",
   tagline: "原生 2560×1440 · 点对点锐利文字 · 默认推荐",
   description:
-    "2560×1440 @ 60fps，内置原生硬解 HEVC 8-bit (BT.709)，1:1 绝对鼠标，默认无边框全屏。",
+    "2560×1440 @ 60fps，内置原生硬解 HEVC 8-bit (BT.709)，默认无边框全屏。",
   width: 2560,
   height: 1440,
   fps: 60,
@@ -199,7 +212,7 @@ const FALLBACK_PRESET: QualityPreset = {
   window_mode: "borderless",
   absolute_mouse: true,
   capture_sys_keys: false,
-  badges: ["默认推荐", "HEVC 8-bit SDR", "1:1 鼠标"],
+  badges: ["默认推荐", "HEVC 8-bit SDR", "无边框全屏"],
   capability_note:
     "SDR 默认使用 HEVC 8-bit；开启 HDR 后启用 HEVC Main10 (10-bit)。",
   is_default: true,
@@ -238,6 +251,21 @@ export function App() {
   const [shortcuts, setShortcuts] = useState<ShortcutItem[]>([]);
   const [activeSessions, setActiveSessions] = useState<ActiveSession[]>([]);
   const [hostStatus, setHostStatus] = useState<UnifiedHostStatus | null>(null);
+  const [versionInfo, setVersionInfo] = useState<AppVersionInfo | null>(null);
+
+  // Auto-Updater State
+  const [updateCheck, setUpdateCheck] = useState<UpdateCheckResult | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [downloadingUpdate, setDownloadingUpdate] = useState(false);
+  const [downloadProgress, setDownloadProgress] =
+    useState<UpdateDownloadProgress | null>(null);
+  const [downloadedUpdate, setDownloadedUpdate] =
+    useState<DownloadedUpdateInfo | null>(null);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
+  const autoUpdateCheckedRef = useRef(false);
 
   // Action Loading States
   const [isRefreshing, setIsRefreshing] = useState(false);
@@ -469,7 +497,31 @@ export function App() {
   // Initial load + cleanup
   useEffect(() => {
     refreshAll();
+    getAppVersionInfo()
+      .then((info) => setVersionInfo(info))
+      .catch(() => {});
+
+    let unlistenProgress: (() => void) | null = null;
+    let disposed = false;
+    subscribeUpdateDownloadProgress((progress) => {
+      if (!disposed) {
+        setDownloadProgress(progress);
+      }
+    })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlistenProgress = fn;
+        }
+      })
+      .catch(() => {});
+
     return () => {
+      disposed = true;
+      if (unlistenProgress) {
+        unlistenProgress();
+      }
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
       }
@@ -983,6 +1035,174 @@ export function App() {
     setActiveTab("settings");
   }, []);
 
+  const handleCheckForUpdates = useCallback(
+    async (silent = false) => {
+      setCheckingUpdate(true);
+      if (!silent) {
+        setUpdateError(null);
+      }
+      try {
+        await configWriteChainRef.current;
+        const res = await checkForUpdates(
+          appConfigRef.current?.include_prerelease
+        );
+        setUpdateCheck(res);
+        setUpdateError(null);
+        if (res.update_available) {
+          setUpdateBannerDismissed(false);
+          if (!silent) {
+            notify(`发现新版本 PrismDesk v${res.latest_version}`, "success");
+          }
+        } else if (!silent) {
+          notify(`当前已是最新版本（v${res.current_version}）`, "success");
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!silent) {
+          setUpdateError(msg);
+          notify(`检查更新失败：${msg}`, "error");
+        }
+      } finally {
+        setCheckingUpdate(false);
+      }
+    },
+    [notify]
+  );
+
+  // Startup background auto-check for updates (non-blocking, silent on offline/error)
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    if (!appConfig || autoUpdateCheckedRef.current) return;
+    autoUpdateCheckedRef.current = true;
+    if (!appConfig.auto_check_updates) return;
+
+    const timer = window.setTimeout(() => {
+      handleCheckForUpdates(true);
+    }, 3000);
+    return () => window.clearTimeout(timer);
+  }, [appConfig, handleCheckForUpdates]);
+
+  const handleStartDownloadUpdate = useCallback(async () => {
+    if (!updateCheck?.download_url || !updateCheck.installer_name) {
+      notify("当前版本未提供可直接下载的安装包，请前往 Release 页面查看", "error");
+      return;
+    }
+    setDownloadingUpdate(true);
+    setUpdateError(null);
+    setDownloadProgress({
+      version: updateCheck.latest_version,
+      stage: "downloading",
+      downloaded_bytes: 0,
+      total_bytes: updateCheck.file_size,
+      percent: 0,
+      speed_bps: 0,
+    });
+    try {
+      const info = await downloadUpdate({
+        downloadUrl: updateCheck.download_url,
+        assetApiUrl: updateCheck.asset_api_url,
+        installerName: updateCheck.installer_name,
+        expectedSha256: updateCheck.expected_sha256,
+        version: updateCheck.latest_version,
+      });
+      setDownloadedUpdate(info);
+      notify(
+        info.sha256_verified
+          ? `v${info.version} 下载并校验完成，可立即安装升级`
+          : `v${info.version} 下载完成，可立即安装升级`,
+        "success"
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes("取消")) {
+        notify("已取消下载更新包", "info");
+      } else {
+        setUpdateError(msg);
+        notify(`下载更新失败：${msg}`, "error");
+      }
+    } finally {
+      setDownloadingUpdate(false);
+    }
+  }, [updateCheck, notify]);
+
+  const handleCancelDownloadUpdate = useCallback(async () => {
+    try {
+      await cancelUpdateDownload();
+    } catch {
+      // ignore cancel errors
+    }
+  }, []);
+
+  const handleInstallUpdate = useCallback(
+    async (silent = true) => {
+      if (!downloadedUpdate) return;
+      setInstallingUpdate(true);
+      setUpdateError(null);
+      try {
+        await installDownloadedUpdate({
+          installerPath: downloadedUpdate.installer_path,
+          expectedSha256: updateCheck?.expected_sha256 ?? downloadedUpdate.sha256,
+          silent,
+        });
+        notify(
+          isTauriRuntime()
+            ? "正在启动更新程序并退出当前实例，稍后将自动重启…"
+            : "预览模式：已模拟启动安装包并重启 PrismDesk",
+          "success"
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setUpdateError(msg);
+        notify(msg, "error");
+      } finally {
+        setInstallingUpdate(false);
+      }
+    },
+    [downloadedUpdate, updateCheck, notify]
+  );
+
+  const handleIgnoreUpdateVersion = useCallback(
+    (version: string) => {
+      persistConfigPatch(
+        { ignored_update_version: version },
+        `已忽略 v${version} 的更新提醒（仍可在系统设置中手动检查）`
+      );
+    },
+    [persistConfigPatch]
+  );
+
+  const handleOpenReleasePage = useCallback(
+    async (url?: string | null) => {
+      try {
+        await openReleasePage(url ?? versionInfo?.releases_url ?? null);
+      } catch (err) {
+        notify(
+          `打开 Release 页面失败：${err instanceof Error ? err.message : String(err)}`,
+          "error"
+        );
+      }
+    },
+    [versionInfo, notify]
+  );
+
+  const availableUpdateVersion =
+    updateCheck?.update_available &&
+    updateCheck.latest_version !== appConfig?.ignored_update_version
+      ? updateCheck.latest_version
+      : null;
+
+  const handleOpenUpdateFromSidebar = useCallback(() => {
+    if (updateCheck?.update_available) {
+      setUpdateModalOpen(true);
+      return;
+    }
+    setSettingsSubTab("general");
+    setActiveTab("settings");
+    if (!checkingUpdate) {
+      handleCheckForUpdates(false);
+    }
+  }, [updateCheck, checkingUpdate, handleCheckForUpdates]);
+
   const advancedPeer = useMemo(
     () =>
       mergedTailscaleStatus?.peers.find(
@@ -1031,12 +1251,50 @@ export function App() {
         onRefresh={refreshAll}
         onOpenTailscaleLogin={handleOpenTailscaleLogin}
         isDemoMode={isDemoMode}
+        appVersion={versionInfo?.version ?? null}
+        availableUpdateVersion={availableUpdateVersion}
+        onOpenUpdate={handleOpenUpdateFromSidebar}
       />
 
       {/* Main Content Workspace */}
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
         <div className="flex-1 overflow-y-auto px-6 py-6 lg:px-8">
           <div className="mx-auto max-w-[1160px] space-y-5">
+            {/* Global Non-Intrusive Update Available Banner */}
+            {availableUpdateVersion && !updateBannerDismissed && (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-blue-200 bg-blue-50/90 px-4 py-2.5 dark:border-blue-500/30 dark:bg-blue-500/10">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <ArrowUpCircle className="h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" />
+                  <span className="font-semibold text-blue-900 dark:text-blue-200">
+                    发现新版本 PrismDesk v{availableUpdateVersion}
+                  </span>
+                  {versionInfo && (
+                    <span className="tabular-metric rounded-md bg-white/80 px-2 py-0.5 font-mono text-[11px] font-medium text-slate-600 dark:bg-black/30 dark:text-slate-300">
+                      当前 v{versionInfo.version}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setUpdateModalOpen(true)}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-blue-700"
+                  >
+                    <span>查看并更新</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setUpdateBannerDismissed(true)}
+                    aria-label="稍后提醒更新"
+                    className="rounded-lg p-1 text-blue-500 transition hover:bg-blue-100 dark:text-blue-300 dark:hover:bg-blue-500/20"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+
             {/* Global Incoming Pair Request Banner (non-intrusive, visible from any tab) */}
             {pendingPairs.length > 0 && activeTab !== "host" && (
               <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50/90 px-4 py-2.5 dark:border-amber-500/30 dark:bg-amber-500/10">
@@ -1194,6 +1452,14 @@ export function App() {
               <SettingsView
                 initialSubTab={settingsSubTab}
                 appConfig={appConfig}
+                versionInfo={versionInfo}
+                updateCheck={updateCheck}
+                checkingUpdate={checkingUpdate}
+                updateError={updateError}
+                downloadingUpdate={downloadingUpdate}
+                downloadProgress={downloadProgress}
+                downloadedUpdate={downloadedUpdate}
+                installingUpdate={installingUpdate}
                 presets={presets}
                 shortcuts={shortcuts}
                 theme={theme}
@@ -1210,6 +1476,35 @@ export function App() {
                     next ? "关闭窗口时将最小化到托盘" : "关闭窗口时将直接退出"
                   )
                 }
+                onToggleAutoCheckUpdates={(next) =>
+                  persistConfigPatch(
+                    { auto_check_updates: next },
+                    next ? "已开启启动时自动检查更新" : "已关闭启动时自动检查更新"
+                  )
+                }
+                onToggleIncludePrerelease={(next) =>
+                  persistConfigPatch(
+                    { include_prerelease: next },
+                    next ? "已开启接收预发布版本更新" : "已切换为仅接收正式版更新"
+                  )
+                }
+                onSaveUpdateSource={(channelUrl, githubToken) =>
+                  persistConfigPatch(
+                    {
+                      update_channel_url: channelUrl,
+                      update_github_token: githubToken,
+                    },
+                    channelUrl || githubToken
+                      ? "已保存高级更新源配置"
+                      : "已恢复默认官方更新源"
+                  )
+                }
+                onCheckForUpdates={() => handleCheckForUpdates(false)}
+                onStartDownloadUpdate={handleStartDownloadUpdate}
+                onCancelDownloadUpdate={handleCancelDownloadUpdate}
+                onInstallUpdate={handleInstallUpdate}
+                onOpenUpdateModal={() => setUpdateModalOpen(true)}
+                onOpenReleasePage={handleOpenReleasePage}
                 onHideToTray={handleHideToTray}
                 onNotify={(msg) => notify(msg, "info")}
               />
@@ -1290,6 +1585,22 @@ export function App() {
         open={shortcutsOpen}
         shortcuts={shortcuts}
         onClose={() => setShortcutsOpen(false)}
+      />
+
+      <UpdateModal
+        open={updateModalOpen}
+        updateCheck={updateCheck}
+        downloading={downloadingUpdate}
+        downloadProgress={downloadProgress}
+        downloadedUpdate={downloadedUpdate}
+        installing={installingUpdate}
+        error={updateError}
+        onStartDownload={handleStartDownloadUpdate}
+        onCancelDownload={handleCancelDownloadUpdate}
+        onInstallUpdate={handleInstallUpdate}
+        onIgnoreVersion={handleIgnoreUpdateVersion}
+        onOpenReleasePage={handleOpenReleasePage}
+        onClose={() => setUpdateModalOpen(false)}
       />
 
       {/* Interactive 5-Second Remote Shutdown / Reboot Undo Toast */}

@@ -562,7 +562,7 @@ mod tests {
 
     #[test]
     fn maps_absolute_mouse_strictly_to_captured_monitor_in_multimonitor_virtual_desktop() {
-        // Host KNIGHT scenario: DISPLAY1 (1920x1080 at 0,0) + extended virtual display (2560x1440 at 1920,0)
+        // Dual-display host scenario: DISPLAY1 (1920x1080 at 0,0) + extended virtual display (2560x1440 at 1920,0)
         // Total virtual desktop: 4480x1440 starting at (0, 0).
         let mon = MonitorBounds {
             left: 0,

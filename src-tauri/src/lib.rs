@@ -4,6 +4,7 @@ pub mod host_ipc;
 pub mod logger;
 pub mod models;
 pub mod native_client;
+pub mod network;
 pub mod tailscale;
 pub mod tray;
 pub mod updater;
@@ -39,6 +40,40 @@ pub fn run() {
                     cfg.auto_check_updates
                 ),
             );
+
+            // Embedded network daemon auto-start: if user has saved embedded tsnet/headscale
+            // credentials or explicitly selected embedded mode, start prismdesk-net in background
+            // and sync host relay state without blocking UI startup.
+            {
+                let net_cfg = cfg.clone();
+                let _ = std::thread::Builder::new()
+                    .name("prismdesk-net-autostart".to_string())
+                    .spawn(move || {
+                        use crate::models::NetworkProviderMode;
+                        let control_url = if net_cfg.network_provider == NetworkProviderMode::Headscale {
+                            net_cfg.headscale_control_url.as_deref()
+                        } else {
+                            None
+                        };
+                        let should_boot = matches!(
+                            net_cfg.network_provider,
+                            NetworkProviderMode::EmbeddedTsnet | NetworkProviderMode::Headscale
+                        ) || (net_cfg.network_provider == NetworkProviderMode::Auto
+                            && crate::network::has_persisted_embedded_state(None));
+                        if should_boot && crate::network::find_net_daemon_exe().is_some() {
+                            if let Ok(()) = crate::network::ensure_net_daemon_running_sync(
+                                control_url,
+                                true,
+                                net_cfg.allow_remote_control,
+                            ) {
+                                crate::network::sync_embedded_host_relay_sync(
+                                    net_cfg.allow_remote_control,
+                                    net_cfg.host_listen_port,
+                                );
+                            }
+                        }
+                    });
+            }
 
             // Unified lifecycle: when remote control of this PC is enabled, ensure
             // PrismDeskService starts cleanly in a non-blocking background thread
@@ -141,10 +176,15 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            // Tailscale & Read-Only Preflight Diagnostics
+            // Tailscale, Embedded NetworkProvider & Read-Only Preflight Diagnostics
             tailscale::get_tailscale_status,
             tailscale::ping_tailscale_peer,
             tailscale::open_tailscale_login,
+            network::set_network_provider,
+            network::start_network_login,
+            network::logout_network_account,
+            network::add_manual_lan_peer,
+            network::remove_manual_lan_peer,
             diagnostics::run_preflight_diagnostics,
             // Native Embedded Streaming Client (core-client)
             native_client::connect_native_session,

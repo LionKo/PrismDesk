@@ -178,6 +178,13 @@ pub fn update_app_config(config: AppConfig) -> Result<AppConfig, String> {
     let updated = mutate_config(|cfg| {
         *cfg = merge_user_preferences_preserving_backend_fields(cfg, config);
     })?;
+    let allow_remote = updated.allow_remote_control;
+    let listen_port = updated.host_listen_port;
+    let _ = std::thread::Builder::new()
+        .name("prismdesk-net-host-relay-sync".to_string())
+        .spawn(move || {
+            crate::network::sync_embedded_host_relay_sync(allow_remote, listen_port);
+        });
     logger::log_entry(
         LogLevel::Info,
         LogComponent::App,

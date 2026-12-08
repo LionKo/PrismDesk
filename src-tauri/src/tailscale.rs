@@ -10,7 +10,8 @@ use serde_json::Value;
 use crate::config;
 use crate::logger;
 use crate::models::{
-    ConnectionType, LogComponent, LogLevel, PairedHost, PingResult, TailscalePeer, TailscaleStatus,
+    ConnectionType, LogComponent, LogLevel, NetworkProviderMode, PairedHost, PingResult,
+    TailscalePeer, TailscaleStatus,
 };
 
 #[cfg(windows)]
@@ -22,7 +23,6 @@ pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_CAPTURE_BYTES: u64 = 2 * 1024 * 1024;
 const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 const PREFS_TIMEOUT: Duration = Duration::from_secs(3);
-const PING_PROCESS_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[cfg(windows)]
 const TRUSTED_WINDOWS_CLI_PATHS: &[&str] = &[
@@ -645,6 +645,16 @@ pub fn parse_tailscale_status_json(
         self_node,
         peers,
         error,
+        active_provider: NetworkProviderMode::SystemTailscale,
+        configured_provider: NetworkProviderMode::SystemTailscale,
+        embedded_available: false,
+        embedded_running: false,
+        system_tailscale_installed: true,
+        system_tailscale_logged_in: logged_in,
+        auth_url: None,
+        account_email: None,
+        control_url: None,
+        host_relay_active: false,
     })
 }
 
@@ -711,6 +721,16 @@ pub fn query_tailscale_status_sync() -> TailscaleStatus {
                 "未检测到系统级 Tailscale，请先安装并登录官方 Tailscale 客户端作为组网底座。"
                     .to_string(),
             ),
+            active_provider: NetworkProviderMode::SystemTailscale,
+            configured_provider: NetworkProviderMode::SystemTailscale,
+            embedded_available: false,
+            embedded_running: false,
+            system_tailscale_installed: false,
+            system_tailscale_logged_in: false,
+            auth_url: None,
+            account_email: None,
+            control_url: None,
+            host_relay_active: false,
         };
     };
 
@@ -733,6 +753,16 @@ pub fn query_tailscale_status_sync() -> TailscaleStatus {
                 self_node: None,
                 peers: Vec::new(),
                 error: Some(format!("执行 tailscale status 失败: {}", err)),
+                active_provider: NetworkProviderMode::SystemTailscale,
+                configured_provider: NetworkProviderMode::SystemTailscale,
+                embedded_available: false,
+                embedded_running: false,
+                system_tailscale_installed: true,
+                system_tailscale_logged_in: false,
+                auth_url: None,
+                account_email: None,
+                control_url: None,
+                host_relay_active: false,
             };
         }
     };
@@ -756,6 +786,16 @@ pub fn query_tailscale_status_sync() -> TailscaleStatus {
             error: Some(
                 "查询 tailscale status --json 超时（>5s），请检查 Tailscale 服务状态。".to_string(),
             ),
+            active_provider: NetworkProviderMode::SystemTailscale,
+            configured_provider: NetworkProviderMode::SystemTailscale,
+            embedded_available: false,
+            embedded_running: false,
+            system_tailscale_installed: true,
+            system_tailscale_logged_in: false,
+            auth_url: None,
+            account_email: None,
+            control_url: None,
+            host_relay_active: false,
         };
     }
 
@@ -777,6 +817,16 @@ pub fn query_tailscale_status_sync() -> TailscaleStatus {
             self_node: None,
             peers: Vec::new(),
             error: Some(err_text),
+            active_provider: NetworkProviderMode::SystemTailscale,
+            configured_provider: NetworkProviderMode::SystemTailscale,
+            embedded_available: false,
+            embedded_running: false,
+            system_tailscale_installed: true,
+            system_tailscale_logged_in: false,
+            auth_url: None,
+            account_email: None,
+            control_url: None,
+            host_relay_active: false,
         };
     }
 
@@ -802,6 +852,16 @@ pub fn query_tailscale_status_sync() -> TailscaleStatus {
                 self_node: None,
                 peers: Vec::new(),
                 error: Some(parse_err),
+                active_provider: NetworkProviderMode::SystemTailscale,
+                configured_provider: NetworkProviderMode::SystemTailscale,
+                embedded_available: false,
+                embedded_running: false,
+                system_tailscale_installed: true,
+                system_tailscale_logged_in: false,
+                auth_url: None,
+                account_email: None,
+                control_url: None,
+                host_relay_active: false,
             }
         }
     }
@@ -931,32 +991,16 @@ pub fn parse_tailscale_ping_output(
 
 #[tauri::command]
 pub async fn get_tailscale_status() -> Result<TailscaleStatus, String> {
-    tokio::task::spawn_blocking(query_tailscale_status_sync)
+    tokio::task::spawn_blocking(crate::network::query_network_status_sync)
         .await
-        .map_err(|e| format!("查询 Tailscale 状态任务异常: {}", e))
+        .map_err(|e| format!("查询网络与 Tailscale 状态任务异常: {}", e))
 }
 
 #[tauri::command]
 pub async fn ping_tailscale_peer(host_ip: String) -> Result<PingResult, String> {
     let validated = validate_tailscale_target(&host_ip)?;
     tokio::task::spawn_blocking(move || {
-        let cli_path = find_trusted_tailscale_cli().ok_or_else(|| {
-            "未检测到系统级 Tailscale 可执行文件，无法执行 Tailscale Ping。".to_string()
-        })?;
-
-        let output = run_command_with_timeout(
-            &cli_path,
-            &["ping", "--c", "1", "--timeout", "2s", &validated],
-            PING_PROCESS_TIMEOUT,
-        )?;
-
-        let result = parse_tailscale_ping_output(
-            &validated,
-            &output.stdout,
-            &output.stderr,
-            output.success,
-            output.timed_out,
-        );
+        let result = crate::network::ping_network_peer_sync(&validated)?;
 
         logger::log_entry(
             if result.reachable {
@@ -967,7 +1011,7 @@ pub async fn ping_tailscale_peer(host_ip: String) -> Result<PingResult, String> 
             LogComponent::Network,
             "prismdesk::tailscale",
             format!(
-                "Tailscale Ping {} -> reachable={}, type={:?}, rtt_ms={:?}",
+                "Network Ping {} -> reachable={}, type={:?}, rtt_ms={:?}",
                 validated, result.reachable, result.connection_type, result.tailscale_rtt_ms
             ),
         );
@@ -975,7 +1019,7 @@ pub async fn ping_tailscale_peer(host_ip: String) -> Result<PingResult, String> 
         Ok(result)
     })
     .await
-    .map_err(|e| format!("执行 Tailscale Ping 任务异常: {}", e))?
+    .map_err(|e| format!("执行网络 Ping 任务异常: {}", e))?
 }
 
 #[tauri::command]

@@ -65,6 +65,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
   );
   const selfIp = tailscaleStatus?.self_node?.tailscale_ip ?? null;
   const diagOverall = preflightReport?.overall ?? null;
+  const activeProvider = tailscaleStatus?.active_provider ?? "embedded_tsnet";
+  const providerTitle =
+    activeProvider === "embedded_tsnet"
+      ? "Tailscale 内置"
+      : activeProvider === "headscale"
+        ? "Headscale 内置"
+        : activeProvider === "direct_lan"
+          ? "局域网直连"
+          : "系统 Tailscale";
 
   const navItems: {
     id: NavTab;
@@ -234,9 +243,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </button>
         )}
 
-        {/* Compact Tailscale Network Status Card */}
+        {/* Compact Account / Network Pathway Status Card (always clickable to switch pathway or sign out) */}
         {tsReady ? (
-          <div className="rounded-xl border border-slate-200/80 bg-slate-50/90 px-3 py-2.5 dark:border-white/[0.06] dark:bg-[#1B1F2A]">
+          <button
+            type="button"
+            onClick={onOpenTailscaleLogin}
+            title="点击管理账号或切换组网登录途径"
+            className="w-full rounded-xl border border-slate-200/80 bg-slate-50/90 px-3 py-2.5 text-left transition hover:border-blue-300 hover:bg-blue-50/40 dark:border-white/[0.06] dark:bg-[#1B1F2A] dark:hover:border-blue-500/35"
+          >
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5">
                 <span className="relative flex h-2 w-2">
@@ -244,19 +258,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-500" />
                 </span>
                 <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-200">
-                  Tailscale 已就绪
+                  {providerTitle}
                 </span>
               </div>
               <span className="tabular-metric text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
                 {onlinePeerCount} 台在线
               </span>
             </div>
-            {selfIp && (
+            {(tailscaleStatus?.account_email || selfIp) && (
               <div className="tabular-metric mt-1 truncate font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                {selfIp}
+                {tailscaleStatus?.account_email ?? selfIp}
               </div>
             )}
-          </div>
+          </button>
         ) : (
           <button
             type="button"
@@ -267,13 +281,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <div className="flex items-center gap-1.5">
                 <span className="h-2 w-2 rounded-full bg-amber-500" />
                 <span className="text-[11px] font-semibold text-amber-800 dark:text-amber-300">
-                  {tailscaleStatus?.installed
-                    ? "登录 Tailscale"
-                    : "未检测到 Tailscale"}
+                  登录 / 组网方式
                 </span>
               </div>
               <p className="mt-0.5 truncate text-[10px] text-amber-700/80 dark:text-amber-400/80">
-                点击唤起组网客户端
+                内置 Tailscale 免装直连
               </p>
             </div>
             <LogIn className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />

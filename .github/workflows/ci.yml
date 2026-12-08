@@ -72,6 +72,12 @@ jobs:
         with:
           toolchain: stable-x86_64-pc-windows-gnullvm
 
+      - name: Setup Go (for core-net)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: core-net/go.mod
+          cache-dependency-path: core-net/go.sum
+
       - name: Configure gnullvm + LLVM-MinGW build environment
         run: |
           $bin = Join-Path $env:RUNNER_TEMP 'llvm-mingw\bin'
@@ -101,6 +107,13 @@ jobs:
             --skip probes_live_windows11_d3d11_mft_decoders_and_wasapi `
             --skip live_windows_mft_hardware_encoder_enumeration_succeeds `
             --skip live_moonlight_common_c_full_pair_rtsp_enet_video_and_input_e2e
+
+      - name: Build & test embedded core-net engine (Go tsnet)
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File core-net/build.ps1
+          Push-Location core-net
+          go test -v -count=1 -timeout 90s ./...
+          Pop-Location
 
       - name: Run installer AST & zero-mutation dry-run tests
         run: |

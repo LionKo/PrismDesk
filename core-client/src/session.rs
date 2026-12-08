@@ -30,10 +30,13 @@ pub enum ClientCodec {
 #[derive(Debug, Clone)]
 pub struct NativeConnectRequest {
     pub host_ip: String,
+    /// Optional logical peer IP (e.g. `100.64.x.y`) when `host_ip` is a local tunnel (`127.0.0.1`).
+    pub logical_host_ip: Option<String>,
     pub host_name: String,
     pub app_name: String,
     pub http_port: u16,
     pub https_port: u16,
+    pub rtsp_port_override: Option<u16>,
     pub pinned_server_cert_pem: Option<String>,
     pub certs_dir: PathBuf,
     pub width: u32,
@@ -456,7 +459,8 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
                 .map_err(|e| format!("查询目标主机 /serverinfo 失败: {e} (HTTPS: {https_err})"))?
         }
     };
-    if server_info.https_port > 0 {
+    // Only adopt server-advertised https_port when caller used default ports (not a dynamic local tunnel).
+    if server_info.https_port > 0 && https_port == DEFAULT_HTTPS_PORT {
         gs.https_port = server_info.https_port;
     }
 
@@ -787,14 +791,19 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
         Arc::new(|m| emit_log("info", m)),
     )?);
 
+    let logical_ip = req
+        .logical_host_ip
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| req.host_ip.clone());
     let session_id = format!(
         "native-{}-{}",
-        req.host_ip.replace(['.', ':'], "-"),
+        logical_ip.replace(['.', ':'], "-"),
         Utc::now().timestamp_millis()
     );
     let session_info = NativeSessionInfo {
         session_id,
-        host_ip: req.host_ip.clone(),
+        host_ip: logical_ip,
         host_name: req.host_name.clone(),
         app_name: req.app_name.clone(),
         started_at: Utc::now().to_rfc3339(),
@@ -817,8 +826,12 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
     let hwnd_raw = window.hwnd_raw();
     let host_ip_c = CString::new(req.host_ip.clone()).map_err(|e| e.to_string())?;
     let app_ver_c = CString::new(server_info.app_version.clone()).map_err(|e| e.to_string())?;
+    let effective_rtsp_url = match req.rtsp_port_override {
+        Some(port) if port > 0 => rewrite_rtsp_url_port(&launch_resp.session_url, &req.host_ip, port),
+        _ => launch_resp.session_url.clone(),
+    };
     let gfe_ver_c = CString::new(server_info.gfe_version.clone()).map_err(|e| e.to_string())?;
-    let rtsp_url_c = CString::new(launch_resp.session_url.clone()).map_err(|e| e.to_string())?;
+    let rtsp_url_c = CString::new(effective_rtsp_url).map_err(|e| e.to_string())?;
     let server_codec_support = server_info.server_codec_mode_support;
     let vsync_flag = if req.vsync { 1 } else { 0 };
     let (conn_tx, conn_rx) = std::sync::mpsc::channel::<Result<(), String>>();
@@ -1083,5 +1096,47 @@ fn stop_session_handle(sess: ActiveNativeSession) {
     } else {
         // Already stopping via WM_CLOSE; wait until serialized teardown finishes.
         stop_limelight_serialized();
+    }
+}
+
+/// Rewrites the host and port in an RTSP URL (preserving scheme `rtsp://` or `rtspenc://` and any path)
+/// so `moonlight-common-c` connects through a dynamic local loopback tunnel port.
+pub fn rewrite_rtsp_url_port(url: &str, new_host: &str, new_port: u16) -> String {
+    let trimmed = url.trim();
+    let (scheme, rest) = if let Some((s, r)) = trimmed.split_once("://") {
+        (s, r)
+    } else {
+        ("rtsp", trimmed)
+    };
+    let path_suffix = match rest.find('/') {
+        Some(idx) => &rest[idx..],
+        None => "",
+    };
+    let host_part = if new_host.contains(':') && !new_host.starts_with('[') {
+        format!("[{new_host}]")
+    } else {
+        new_host.to_string()
+    };
+    format!("{scheme}://{host_part}:{new_port}{path_suffix}")
+}
+
+#[cfg(test)]
+mod rtsp_rewrite_tests {
+    use super::rewrite_rtsp_url_port;
+
+    #[test]
+    fn rewrites_rtsp_and_rtspenc_urls_cleanly() {
+        assert_eq!(
+            rewrite_rtsp_url_port("rtsp://100.64.0.10:48010", "127.0.0.1", 5230),
+            "rtsp://127.0.0.1:5230"
+        );
+        assert_eq!(
+            rewrite_rtsp_url_port("rtspenc://100.64.0.10:48010/stream", "127.0.0.1", 5230),
+            "rtspenc://127.0.0.1:5230/stream"
+        );
+        assert_eq!(
+            rewrite_rtsp_url_port("rtsp://[fd7a:115c:a1e0::1]:48010", "127.0.0.1", 6000),
+            "rtsp://127.0.0.1:6000"
+        );
     }
 }

@@ -1,5 +1,34 @@
 export type AppRole = "client" | "host";
 
+export type NetworkProviderMode =
+  | "auto"
+  | "embedded_tsnet"
+  | "system_tailscale"
+  | "headscale"
+  | "direct_lan";
+
+export interface ManualLanPeer {
+  id: string;
+  hostname: string;
+  ip: string;
+  notes: string | null;
+}
+
+export interface NetworkStartLoginRequest {
+  provider: NetworkProviderMode;
+  control_url?: string | null;
+  auth_key?: string | null;
+  open_browser?: boolean;
+}
+
+export interface NetworkStartLoginResult {
+  provider: NetworkProviderMode;
+  already_logged_in: boolean;
+  auth_url: string | null;
+  backend_state: string;
+  message: string;
+}
+
 export type ConnectionType = "direct" | "peer_relay" | "derp" | "unknown";
 
 export interface TailscalePeer {
@@ -28,6 +57,16 @@ export interface TailscaleStatus {
   self_node: TailscalePeer | null;
   peers: TailscalePeer[];
   error: string | null;
+  active_provider?: NetworkProviderMode;
+  configured_provider?: NetworkProviderMode;
+  embedded_available?: boolean;
+  embedded_running?: boolean;
+  system_tailscale_installed?: boolean;
+  system_tailscale_logged_in?: boolean;
+  auth_url?: string | null;
+  account_email?: string | null;
+  control_url?: string | null;
+  host_relay_active?: boolean;
 }
 
 export interface PingResult {
@@ -281,6 +320,9 @@ export interface AppConfig {
   ignored_update_version: string | null;
   update_channel_url: string | null;
   update_github_token: string | null;
+  network_provider?: NetworkProviderMode;
+  headscale_control_url?: string | null;
+  manual_lan_peers?: ManualLanPeer[];
   host_listen_port: number;
   client_cert_path: string | null;
   client_key_path: string | null;

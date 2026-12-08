@@ -571,6 +571,7 @@ pub fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
                     "正在断开本地原生会话并退出 PrismDesk",
                 );
                 crate::native_client::stop_all_local_sessions_silent();
+                crate::network::shutdown_net_daemon_if_running();
                 app.exit(0);
             }
         })

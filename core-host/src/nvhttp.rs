@@ -4,7 +4,10 @@ use crate::log_ring::HostLogRing;
 use crate::power::{default_power_executor, PowerAction, PowerExecutor};
 use crate::privacy::{HostPrivacyCoordinator, RemotePrivacyParams};
 use crate::stream::{SessionCleanupReason, StreamSessionConfig, StreamingSessionManager};
-use crate::tailscale_whois::{verify_same_tailscale_owner_live, VerifiedTailscalePeer};
+use crate::tailscale_whois::{
+    verify_same_tailscale_owner_live, verify_same_tailscale_owner_via_net_ipc_port,
+    VerifiedTailscalePeer,
+};
 use crate::vda::VirtualDisplayManager;
 use rustls::client::danger::HandshakeSignatureValid;
 use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms};
@@ -976,7 +979,20 @@ async fn handle_autopair_endpoint(
     };
 
     let verifier = state.tailscale_verifier.clone();
-    let verified = match tokio::task::spawn_blocking(move || (verifier)(peer_ip)).await {
+    let peer_port = peer.port();
+    let verified = match tokio::task::spawn_blocking(move || match (verifier)(peer_ip) {
+        Ok(peer_info) => Ok(peer_info),
+        Err(primary_err) => {
+            if peer_ip.is_loopback() {
+                if let Ok(via_net) = verify_same_tailscale_owner_via_net_ipc_port(peer_port) {
+                    return Ok(via_net);
+                }
+            }
+            Err(primary_err)
+        }
+    })
+    .await
+    {
         Ok(Ok(peer_info)) => peer_info,
         Ok(Err(reason)) => {
             state

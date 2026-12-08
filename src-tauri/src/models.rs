@@ -8,6 +8,46 @@ pub enum AppRole {
     Host,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkProviderMode {
+    #[default]
+    Auto,
+    EmbeddedTsnet,
+    SystemTailscale,
+    Headscale,
+    DirectLan,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManualLanPeer {
+    pub id: String,
+    pub hostname: String,
+    pub ip: String,
+    #[serde(default)]
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkStartLoginRequest {
+    pub provider: NetworkProviderMode,
+    #[serde(default)]
+    pub control_url: Option<String>,
+    #[serde(default)]
+    pub auth_key: Option<String>,
+    #[serde(default = "default_true")]
+    pub open_browser: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkStartLoginResult {
+    pub provider: NetworkProviderMode,
+    pub already_logged_in: bool,
+    pub auth_url: Option<String>,
+    pub backend_state: String,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConnectionType {
@@ -45,6 +85,26 @@ pub struct TailscaleStatus {
     pub self_node: Option<TailscalePeer>,
     pub peers: Vec<TailscalePeer>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub active_provider: NetworkProviderMode,
+    #[serde(default)]
+    pub configured_provider: NetworkProviderMode,
+    #[serde(default)]
+    pub embedded_available: bool,
+    #[serde(default)]
+    pub embedded_running: bool,
+    #[serde(default)]
+    pub system_tailscale_installed: bool,
+    #[serde(default)]
+    pub system_tailscale_logged_in: bool,
+    #[serde(default)]
+    pub auth_url: Option<String>,
+    #[serde(default)]
+    pub account_email: Option<String>,
+    #[serde(default)]
+    pub control_url: Option<String>,
+    #[serde(default)]
+    pub host_relay_active: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -405,6 +465,12 @@ pub struct AppConfig {
     pub update_channel_url: Option<String>,
     #[serde(default)]
     pub update_github_token: Option<String>,
+    #[serde(default)]
+    pub network_provider: NetworkProviderMode,
+    #[serde(default)]
+    pub headscale_control_url: Option<String>,
+    #[serde(default)]
+    pub manual_lan_peers: Vec<ManualLanPeer>,
     pub host_listen_port: u16,
     pub client_cert_path: Option<String>,
     pub client_key_path: Option<String>,
@@ -436,6 +502,9 @@ impl Default for AppConfig {
             ignored_update_version: None,
             update_channel_url: None,
             update_github_token: None,
+            network_provider: NetworkProviderMode::Auto,
+            headscale_control_url: None,
+            manual_lan_peers: Vec::new(),
             host_listen_port: 47989,
             client_cert_path: None,
             client_key_path: None,

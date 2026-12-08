@@ -11,9 +11,9 @@ use crate::config;
 use crate::logger;
 use crate::models::{
     AppRole, DiagnosticCategory, DiagnosticItem, DiagnosticSeverity, GpuEncoderInfo, LogComponent,
-    LogLevel, PreflightReport, TailscaleStatus,
+    LogLevel, NetworkProviderMode, PreflightReport, TailscaleStatus,
 };
-use crate::tailscale::{query_tailscale_status_sync, validate_tailscale_target};
+use crate::tailscale::validate_tailscale_target;
 
 #[cfg(windows)]
 use crate::tailscale::run_command_with_timeout;
@@ -755,13 +755,35 @@ fn build_tailscale_diagnostic_items(ts: &TailscaleStatus) -> Vec<DiagnosticItem>
             .map(|s| s.tailscale_ip.as_str())
             .filter(|s| !s.is_empty())
             .unwrap_or("未知 IP");
+        let provider_label = match ts.active_provider {
+            NetworkProviderMode::EmbeddedTsnet => "内置 Tailscale 引擎（tsnet）运行正常",
+            NetworkProviderMode::Headscale => "内置 Headscale 引擎运行正常",
+            NetworkProviderMode::DirectLan => "局域网直连模式就绪",
+            NetworkProviderMode::SystemTailscale | NetworkProviderMode::Auto => {
+                "系统级 Tailscale 运行正常"
+            }
+        };
+        let provider_detail = match ts.active_provider {
+            NetworkProviderMode::EmbeddedTsnet => {
+                "正在使用 PrismDesk 内置用户态 Tailscale 引擎（prismdesk-net），无需安装外部 Tailscale 客户端，天然绕过 Clash Fake-IP 污染。"
+            }
+            NetworkProviderMode::Headscale => {
+                "正在使用 PrismDesk 内置引擎连接自定义 Headscale 控制面。"
+            }
+            NetworkProviderMode::DirectLan => {
+                "当前为免登录局域网直连模式，仅通过本地局域网 IP 直连并走标准 PIN 配对。"
+            }
+            NetworkProviderMode::SystemTailscale | NetworkProviderMode::Auto => {
+                "已零侵入复用本机系统级 Tailscale（Wintun 内核态直通），完整保留用户现有 Profile、Exit Node 与 DNS 策略。"
+            }
+        };
         items.push(DiagnosticItem {
             id: "ts-health".to_string(),
             category: DiagnosticCategory::Tailscale,
-            title: "系统级 Tailscale 运行正常".to_string(),
+            title: provider_label.to_string(),
             summary: format!("{} · 本机 {} · {} 台在线设备", tailnet, self_ip, online_peers),
             severity: DiagnosticSeverity::Ok,
-            detail: "已零侵入复用本机系统级 Tailscale（Wintun 内核态直通），完整保留用户现有 Profile、Exit Node 与 DNS 策略。".to_string(),
+            detail: provider_detail.to_string(),
             copyable_snippet: None,
         });
     }
@@ -845,7 +867,11 @@ fn build_clash_diagnostic_item(
         })
         .unwrap_or_else(|| Ipv4Addr::new(100, 100, 100, 100));
 
-    let route_verdict = if ts.running {
+    let route_verdict = if ts.running
+        && matches!(
+            ts.active_provider,
+            NetworkProviderMode::SystemTailscale | NetworkProviderMode::Auto
+        ) {
         probe_tailscale_route_egress(route_probe_ip)
     } else {
         RouteEgressVerdict::Unknown
@@ -1050,7 +1076,7 @@ pub fn build_host_ipc_diagnostic_item(
 
 pub fn run_preflight_diagnostics_sync(target_host_ip: Option<String>) -> PreflightReport {
     let app_cfg = config::get_config_snapshot();
-    let ts_status = query_tailscale_status_sync();
+    let ts_status = crate::network::query_network_status_sync();
     let mut items = build_tailscale_diagnostic_items(&ts_status);
 
     let (clash_item, clash_fake_ip_detected) =

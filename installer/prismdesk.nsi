@@ -35,7 +35,7 @@ RequestExecutionLevel admin
   !define PRODUCT_NAME "PrismDesk"
 !endif
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "0.1.5"
+  !define PRODUCT_VERSION "0.1.6"
 !endif
 !ifndef PRODUCT_PUBLISHER
   !define PRODUCT_PUBLISHER "PrismDesk Open Source Contributors"
@@ -320,14 +320,17 @@ FunctionEnd
 Section "PrismDesk Unified Core" SEC_CORE
   SetOutPath "$INSTDIR"
 
-  ; 0. Wait briefly for any running PrismDesk.exe to exit gracefully before overwriting binaries
-  DetailPrint "正在检查并等待旧版 PrismDesk 主程序退出..."
-  nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$deadline=(Get-Date).AddSeconds(6); while((Get-Process -Name PrismDesk -ErrorAction SilentlyContinue) -and (Get-Date) -lt $$deadline){ Start-Sleep -Milliseconds 300 }; $$rem=Get-Process -Name PrismDesk -ErrorAction SilentlyContinue; if($$rem){ $$rem | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 400 }"'
+  ; 0. Wait briefly for any running PrismDesk.exe / prismdesk-net.exe to exit gracefully before overwriting binaries
+  DetailPrint "正在检查并等待旧版 PrismDesk 主程序与内置网络引擎退出..."
+  nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$deadline=(Get-Date).AddSeconds(6); while((Get-Process -Name PrismDesk,prismdesk-net -ErrorAction SilentlyContinue) -and (Get-Date) -lt $$deadline){ Start-Sleep -Milliseconds 300 }; $$rem=Get-Process -Name PrismDesk,prismdesk-net -ErrorAction SilentlyContinue; if($$rem){ $$rem | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 400 }"'
   Pop $1
 
-  ; 1. Deploy PrismDesk.exe (Desktop UI + Native Embedded core-client + Tray) & compliance docs
-  DetailPrint "正在部署 PrismDesk 主程序 (PrismDesk.exe) 与开源清单..."
+  ; 1. Deploy PrismDesk.exe (Desktop UI + Native Embedded core-client + Tray), prismdesk-net.exe & compliance docs
+  DetailPrint "正在部署 PrismDesk 主程序 (PrismDesk.exe)、内置组网引擎与开源清单..."
   File "${STAGING_DIR}\PrismDesk.exe"
+  !if /FileExists "${STAGING_DIR}\prismdesk-net.exe"
+    File "${STAGING_DIR}\prismdesk-net.exe"
+  !endif
   !if /FileExists "${STAGING_DIR}\WebView2Loader.dll"
     File "${STAGING_DIR}\WebView2Loader.dll"
   !endif
@@ -463,11 +466,12 @@ Section "PrismDesk Unified Core" SEC_CORE
   DetailPrint "$TailscaleStatusText"
 
   ; 6. Shortcuts & Add/Remove Programs Registration
+  SetOutPath "$INSTDIR"
   SetShellVarContext all
   CreateDirectory "$SMPROGRAMS\${PRODUCT_NAME}"
-  CreateShortCut "$SMPROGRAMS\${PRODUCT_NAME}\${PRODUCT_NAME}.lnk" "$INSTDIR\PrismDesk.exe"
-  CreateShortCut "$SMPROGRAMS\${PRODUCT_NAME}\卸载 ${PRODUCT_NAME}.lnk" "$INSTDIR\Uninstall.exe"
-  CreateShortCut "$DESKTOP\${PRODUCT_NAME}.lnk" "$INSTDIR\PrismDesk.exe"
+  CreateShortCut "$SMPROGRAMS\${PRODUCT_NAME}\${PRODUCT_NAME}.lnk" "$INSTDIR\PrismDesk.exe" "" "$INSTDIR\PrismDesk.exe" 0
+  CreateShortCut "$SMPROGRAMS\${PRODUCT_NAME}\卸载 ${PRODUCT_NAME}.lnk" "$INSTDIR\Uninstall.exe" "" "$INSTDIR\Uninstall.exe" 0
+  CreateShortCut "$DESKTOP\${PRODUCT_NAME}.lnk" "$INSTDIR\PrismDesk.exe" "" "$INSTDIR\PrismDesk.exe" 0
 
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
@@ -475,11 +479,15 @@ Section "PrismDesk Unified Core" SEC_CORE
   WriteRegStr HKLM "Software\${PRODUCT_NAME}" "Role" "$RoleHostMode"
   WriteRegStr HKLM "${UNINST_REG_KEY}" "DisplayName" "${PRODUCT_NAME}"
   WriteRegStr HKLM "${UNINST_REG_KEY}" "DisplayVersion" "${PRODUCT_VERSION}"
+  WriteRegStr HKLM "${UNINST_REG_KEY}" "DisplayIcon" "$INSTDIR\PrismDesk.exe,0"
   WriteRegStr HKLM "${UNINST_REG_KEY}" "Publisher" "${PRODUCT_PUBLISHER}"
   WriteRegStr HKLM "${UNINST_REG_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegStr HKLM "${UNINST_REG_KEY}" "InstallLocation" "$INSTDIR"
   WriteRegDWORD HKLM "${UNINST_REG_KEY}" "NoModify" 1
   WriteRegDWORD HKLM "${UNINST_REG_KEY}" "NoRepair" 1
+
+  ; Notify Windows Shell to refresh desktop / Start Menu shortcut icons after in-place upgrade
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 SectionEnd
 
 Function .onInstSuccess
@@ -548,6 +556,7 @@ Section "Uninstall"
   RMDir /r "$SMPROGRAMS\${PRODUCT_NAME}"
 
   Delete "$INSTDIR\PrismDesk.exe"
+  Delete "$INSTDIR\prismdesk-net.exe"
   Delete "$INSTDIR\WebView2Loader.dll"
   Delete "$INSTDIR\PrismDeskService.exe"
   Delete "$INSTDIR\LICENSE"

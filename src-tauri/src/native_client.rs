@@ -15,7 +15,7 @@ use chrono::Utc;
 use prismdesk_client::certs::{generate_pairing_pin, parse_pem_certificate, ClientIdentity};
 use prismdesk_client::gamestream::{
     normalize_remote_power_delay, validate_host, validate_remote_power_action, GameStreamClient,
-    GameStreamError, DEFAULT_HTTPS_PORT, DEFAULT_HTTP_PORT, DEFAULT_REMOTE_POWER_DELAY_SECS,
+    GameStreamError, DEFAULT_REMOTE_POWER_DELAY_SECS,
 };
 use prismdesk_client::session::{
     self, ClientCodec, NativeConnectRequest, NativeSessionInfo,
@@ -149,10 +149,11 @@ fn attempt_tailscale_autopair(
     fallback_host_name: &str,
     identity: ClientIdentity,
 ) -> Result<(String, String), String> {
+    let ep = crate::network::resolve_transport_endpoint_sync(host_ip)?;
     let mut client = GameStreamClient::new(
-        host_ip,
-        DEFAULT_HTTP_PORT,
-        DEFAULT_HTTPS_PORT,
+        &ep.transport_host,
+        ep.http_port,
+        ep.https_port,
         identity,
         None,
     )
@@ -362,12 +363,21 @@ pub async fn connect_native_session(options: StreamLaunchOptions) -> Result<Acti
         did_autopair = true;
     }
 
+    let ep_host_ip = host_ip.clone();
+    let endpoint = tokio::task::spawn_blocking(move || {
+        crate::network::resolve_transport_endpoint_sync(&ep_host_ip)
+    })
+    .await
+    .map_err(|e| format!("解析网络隧道任务异常: {e}"))??;
+
     let mut req = NativeConnectRequest {
-        host_ip: host_ip.clone(),
+        host_ip: endpoint.transport_host.clone(),
+        logical_host_ip: Some(host_ip.clone()),
         host_name: host_name.clone(),
         app_name: app_name.clone(),
-        http_port: DEFAULT_HTTP_PORT,
-        https_port: DEFAULT_HTTPS_PORT,
+        http_port: endpoint.http_port,
+        https_port: endpoint.https_port,
+        rtsp_port_override: endpoint.rtsp_port_override,
         pinned_server_cert_pem: pinned_cert,
         certs_dir: config::certs_dir_path(),
         width: options.width,
@@ -529,10 +539,11 @@ pub async fn remote_power_action(
     let req_ip = target_ip.clone();
     let req_action = canonical_action.to_string();
     let resp = tokio::task::spawn_blocking(move || {
+        let ep = crate::network::resolve_transport_endpoint_sync(&req_ip)?;
         let client = GameStreamClient::new(
-            &req_ip,
-            DEFAULT_HTTP_PORT,
-            DEFAULT_HTTPS_PORT,
+            &ep.transport_host,
+            ep.http_port,
+            ep.https_port,
             identity,
             pinned_cert.as_deref(),
         )
@@ -640,10 +651,22 @@ pub async fn start_native_pairing(
     thread::Builder::new()
         .name("prismdesk-native-pair".to_string())
         .spawn(move || {
+            let ep = match crate::network::resolve_transport_endpoint_sync(&bg_ip) {
+                Ok(e) => e,
+                Err(e) => {
+                    update_pairing_outcome(
+                        &bg_ip,
+                        PairingStage::Failed,
+                        format!("建立内置组网隧道失败: {e}"),
+                    );
+                    return;
+                }
+            };
+
             let mut client = match GameStreamClient::new(
-                &bg_ip,
-                DEFAULT_HTTP_PORT,
-                DEFAULT_HTTPS_PORT,
+                &ep.transport_host,
+                ep.http_port,
+                ep.https_port,
                 identity,
                 None,
             ) {

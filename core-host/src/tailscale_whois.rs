@@ -295,6 +295,11 @@ pub fn verify_same_tailscale_owner_live(peer_ip: IpAddr) -> Result<VerifiedTails
         ));
     }
 
+    // Prefer in-process embedded prismdesk-net IPC if running (~0.5ms vs subprocess ~150ms)
+    if let Ok(verified) = verify_same_tailscale_owner_via_net_ipc_ip(peer_ip) {
+        return Ok(verified);
+    }
+
     let cli_path = find_trusted_tailscale_exe()
         .ok_or_else(|| "Trusted Tailscale CLI executable not found on host".to_string())?;
 
@@ -316,6 +321,106 @@ pub fn verify_same_tailscale_owner_live(peer_ip: IpAddr) -> Result<VerifiedTails
     }
 
     verify_same_tailscale_owner_from_json(trimmed, peer_ip)
+}
+
+#[cfg(windows)]
+const NET_IPC_PIPE_NAME: &str = r"\\.\pipe\PrismDeskNetIPC";
+
+#[cfg(windows)]
+fn query_net_ipc_whois(request_json: &str) -> Result<VerifiedTailscalePeer, String> {
+    use std::io::{BufRead, BufReader, Write};
+
+    let mut pipe = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(NET_IPC_PIPE_NAME)
+        .map_err(|e| format!("prismdesk-net IPC unavailable: {e}"))?;
+
+    pipe.write_all(request_json.as_bytes())
+        .and_then(|_| pipe.write_all(b"\n"))
+        .and_then(|_| pipe.flush())
+        .map_err(|e| format!("failed to write prismdesk-net IPC: {e}"))?;
+
+    let mut line = String::new();
+    let mut reader = BufReader::new(pipe);
+    reader
+        .read_line(&mut line)
+        .map_err(|e| format!("failed to read prismdesk-net IPC: {e}"))?;
+
+    let root: Value = serde_json::from_str(line.trim())
+        .map_err(|e| format!("invalid prismdesk-net IPC JSON: {e}"))?;
+    if !root.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+        let err = root
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("prismdesk-net IPC error");
+        return Err(err.to_string());
+    }
+    let data = root
+        .get("data")
+        .ok_or_else(|| "prismdesk-net IPC response missing data".to_string())?;
+    let verified = data
+        .get("verified")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !verified {
+        let reason = data
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("peer not verified by prismdesk-net");
+        return Err(reason.to_string());
+    }
+
+    let ip = non_empty_str(data, "ip").unwrap_or_default();
+    let hostname = non_empty_str(data, "hostname").unwrap_or_else(|| ip.clone());
+    let dns_name = non_empty_str(data, "dns_name").unwrap_or_default();
+    let tailnet_name = non_empty_str(data, "tailnet_name").unwrap_or_default();
+    let user_id = data
+        .get("user_id")
+        .and_then(|v| v.as_i64())
+        .filter(|&id| id > 0)
+        .ok_or_else(|| "prismdesk-net returned invalid user_id".to_string())?;
+
+    Ok(VerifiedTailscalePeer {
+        hostname,
+        dns_name,
+        ip,
+        user_id,
+        tailnet_name,
+    })
+}
+
+#[cfg(not(windows))]
+fn query_net_ipc_whois(_request_json: &str) -> Result<VerifiedTailscalePeer, String> {
+    Err("prismdesk-net Named Pipe IPC is only supported on Windows".to_string())
+}
+
+/// Verifies an incoming `127.0.0.1:<port>` TCP connection forwarded by `prismdesk-net.exe`
+/// by querying its exact live ephemeral source-port -> Tailscale WhoIs mapping over ACL-protected IPC.
+pub fn verify_same_tailscale_owner_via_net_ipc_port(
+    local_port: u16,
+) -> Result<VerifiedTailscalePeer, String> {
+    if local_port == 0 {
+        return Err("Invalid local port 0".to_string());
+    }
+    let req = format!(
+        r#"{{"method":"whois_local_port","params":{{"local_port":{local_port}}}}}"#
+    );
+    query_net_ipc_whois(&req)
+}
+
+pub fn verify_same_tailscale_owner_via_net_ipc_ip(
+    peer_ip: IpAddr,
+) -> Result<VerifiedTailscalePeer, String> {
+    if !is_tailscale_ip(peer_ip) {
+        return Err(format!("Peer IP {peer_ip} is not a Tailscale IP"));
+    }
+    let req = serde_json::json!({
+        "method": "whois_ip",
+        "params": { "peer_ip": peer_ip.to_string() }
+    })
+    .to_string();
+    query_net_ipc_whois(&req)
 }
 
 #[cfg(test)]

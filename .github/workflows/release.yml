@@ -89,6 +89,12 @@ jobs:
         with:
           toolchain: stable-x86_64-pc-windows-gnullvm
 
+      - name: Setup Go (for embedded core-net tsnet engine)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: core-net/go.mod
+          cache-dependency-path: core-net/go.sum
+
       - name: Configure gnullvm + LLVM-MinGW build environment
         run: |
           $bin = Join-Path $env:RUNNER_TEMP 'llvm-mingw\bin'
@@ -109,13 +115,15 @@ jobs:
       - name: Rust build cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Build release prismdesk.exe and prismdesk-service.exe
+      - name: Build release prismdesk.exe, prismdesk-service.exe, and prismdesk-net.exe
         run: |
           npm run tauri build -- --no-bundle
           cargo build --release -p prismdesk-host --bin prismdesk-service
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File core-net/build.ps1
           Get-Item `
             "target/x86_64-pc-windows-gnullvm/release/prismdesk.exe", `
-            "target/x86_64-pc-windows-gnullvm/release/prismdesk-service.exe" | Format-Table Name, Length
+            "target/x86_64-pc-windows-gnullvm/release/prismdesk-service.exe", `
+            "core-net/prismdesk-net.exe" | Format-Table Name, Length
 
       - name: Install NSIS (makensis)
         run: |
@@ -147,4 +155,5 @@ jobs:
             installer/dist/latest.json
             target/x86_64-pc-windows-gnullvm/release/prismdesk.exe
             target/x86_64-pc-windows-gnullvm/release/prismdesk-service.exe
+            core-net/prismdesk-net.exe
             installer/BOM.md

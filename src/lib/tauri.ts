@@ -8,6 +8,10 @@ import type {
   HostAudioPrivacyMode,
   HostPrivacyPolicyPatch,
   LogComponent,
+  ManualLanPeer,
+  NetworkProviderMode,
+  NetworkStartLoginRequest,
+  NetworkStartLoginResult,
   PairedHost,
   PairingSession,
   PendingPairRequest,
@@ -225,6 +229,16 @@ const DEMO_TAILSCALE_STATUS: TailscaleStatus = {
     },
   ],
   error: null,
+  active_provider: "embedded_tsnet",
+  configured_provider: "auto",
+  embedded_available: true,
+  embedded_running: true,
+  system_tailscale_installed: true,
+  system_tailscale_logged_in: true,
+  auth_url: null,
+  account_email: "demo@example.com",
+  control_url: null,
+  host_relay_active: true,
 };
 
 let demoActiveSessions: ActiveSession[] = [];
@@ -276,6 +290,9 @@ let demoAppConfig: AppConfig = {
   ignored_update_version: null,
   update_channel_url: null,
   update_github_token: null,
+  network_provider: "auto",
+  headscale_control_url: null,
+  manual_lan_peers: [],
   host_listen_port: 47989,
   client_cert_path: "%LOCALAPPDATA%\\PrismDesk\\certs\\client.pem",
   client_key_path: "%LOCALAPPDATA%\\PrismDesk\\certs\\client.key",
@@ -417,6 +434,102 @@ export async function openTailscaleLogin(): Promise<string> {
     return "预览模式：实际桌面端将唤起官方 Tailscale 客户端完成登录。";
   }
   return invoke<string>("open_tailscale_login");
+}
+
+export async function setNetworkProvider(
+  provider: NetworkProviderMode,
+  headscaleControlUrl?: string | null
+): Promise<TailscaleStatus> {
+  if (!isTauriRuntime()) {
+    await demoDelay(150);
+    demoAppConfig = {
+      ...demoAppConfig,
+      network_provider: provider,
+      headscale_control_url: headscaleControlUrl ?? demoAppConfig.headscale_control_url ?? null,
+    };
+    const base = await getTailscaleStatus();
+    return {
+      ...base,
+      active_provider: provider === "auto" ? "embedded_tsnet" : provider,
+      configured_provider: provider,
+      control_url: headscaleControlUrl ?? base.control_url ?? null,
+    };
+  }
+  return invoke<TailscaleStatus>("set_network_provider", {
+    provider,
+    headscaleControlUrl: headscaleControlUrl ?? null,
+  });
+}
+
+export async function startNetworkLogin(
+  request: NetworkStartLoginRequest
+): Promise<NetworkStartLoginResult> {
+  if (!isTauriRuntime()) {
+    await demoDelay(220);
+    return {
+      provider: request.provider,
+      already_logged_in: true,
+      auth_url: null,
+      backend_state: "Running",
+      message: "预览模式：内置 Tailscale 登录已就绪。",
+    };
+  }
+  return invoke<NetworkStartLoginResult>("start_network_login", { request });
+}
+
+export async function logoutNetworkAccount(): Promise<TailscaleStatus> {
+  if (!isTauriRuntime()) {
+    await demoDelay(160);
+    const base = await getTailscaleStatus();
+    return {
+      ...base,
+      logged_in: false,
+      peers: [],
+      account_email: null,
+      error: "已退出内置 Tailscale 账号，请重新登录。",
+    };
+  }
+  return invoke<TailscaleStatus>("logout_network_account");
+}
+
+export async function addManualLanPeer(
+  hostname: string,
+  ip: string,
+  notes?: string | null
+): Promise<TailscaleStatus> {
+  if (!isTauriRuntime()) {
+    await demoDelay(120);
+    const entry: ManualLanPeer = {
+      id: `lan-${ip.replace(/[.:]/g, "-")}`,
+      hostname,
+      ip,
+      notes: notes ?? null,
+    };
+    const current = demoAppConfig.manual_lan_peers ?? [];
+    demoAppConfig = {
+      ...demoAppConfig,
+      manual_lan_peers: [...current.filter((p) => p.ip !== ip), entry],
+    };
+    return getTailscaleStatus();
+  }
+  return invoke<TailscaleStatus>("add_manual_lan_peer", {
+    hostname,
+    ip,
+    notes: notes ?? null,
+  });
+}
+
+export async function removeManualLanPeer(ip: string): Promise<TailscaleStatus> {
+  if (!isTauriRuntime()) {
+    await demoDelay(120);
+    const current = demoAppConfig.manual_lan_peers ?? [];
+    demoAppConfig = {
+      ...demoAppConfig,
+      manual_lan_peers: current.filter((p) => p.ip !== ip),
+    };
+    return getTailscaleStatus();
+  }
+  return invoke<TailscaleStatus>("remove_manual_lan_peer", { ip });
 }
 
 export async function runPreflightDiagnostics(

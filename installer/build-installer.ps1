@@ -75,7 +75,7 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
         }
     }
     if ([string]::IsNullOrWhiteSpace($Version)) {
-        $Version = '0.1.5'
+        $Version = '0.1.6'
     }
 }
 $distDir = Join-Path $installerRoot 'dist'
@@ -239,7 +239,7 @@ if ($isDryRun) {
         nsi_script            = $nsiPath
         staging_dir           = $stagingDir
         output_exe            = $outputExe
-        packaged_artifacts    = @('PrismDesk.exe', 'PrismDeskService.exe', 'driver-vda (optional)', 'driver-audio (WHQL signed)', 'scripts\*', 'LICENSE', 'BOM.md')
+        packaged_artifacts    = @('PrismDesk.exe', 'PrismDeskService.exe', 'prismdesk-net.exe (embedded tsnet)', 'driver-vda (optional)', 'driver-audio (WHQL signed)', 'scripts\*', 'LICENSE', 'BOM.md')
         virtual_audio_payload = $audioPayloadInfo
         toolchain             = [ordered]@{
             npm_found      = [bool]($null -ne $npmCmd)
@@ -293,6 +293,12 @@ if (-not $SkipNativeBuild) {
 
         & cargo build --release -p prismdesk-host --bin prismdesk-service
         if ($LASTEXITCODE -ne 0) { throw "Host service release build failed ($LASTEXITCODE)." }
+
+        $coreNetBuild = Join-Path $repoRoot 'core-net\build.ps1'
+        if (Test-Path -LiteralPath $coreNetBuild -PathType Leaf) {
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $coreNetBuild
+            if ($LASTEXITCODE -ne 0) { throw "Embedded network engine (core-net) build failed ($LASTEXITCODE)." }
+        }
     } finally {
         Pop-Location
     }
@@ -327,8 +333,16 @@ $serviceCandidates = @(
     (Join-Path $repoRoot 'core-host\target\release\prismdesk-service.exe')
 )
 
+$netCandidates = @(
+    (Join-Path $repoRoot 'core-net\prismdesk-net.exe'),
+    (Join-Path $repoRoot 'target\x86_64-pc-windows-gnullvm\release\prismdesk-net.exe'),
+    (Join-Path $repoRoot 'target\x86_64-pc-windows-msvc\release\prismdesk-net.exe'),
+    (Join-Path $repoRoot 'target\release\prismdesk-net.exe')
+)
+
 $desktopExe = Select-NewestExistingBinary -Candidates $desktopCandidates
 $serviceExe = Select-NewestExistingBinary -Candidates $serviceCandidates
+$netExe = Select-NewestExistingBinary -Candidates $netCandidates
 
 if ($null -eq $desktopExe) { throw 'Built PrismDesk.exe not found under target\x86_64-pc-windows-gnullvm\release\, target\release\, or src-tauri\target\release\.' }
 if ($null -eq $serviceExe) { throw 'Built prismdesk-service.exe / PrismDeskService.exe not found under target\x86_64-pc-windows-gnullvm\release\ or target\release\.' }
@@ -337,6 +351,12 @@ Write-Host "  Desktop binary : $desktopExe"
 Write-Host "  Service binary : $serviceExe"
 Copy-Item -LiteralPath $desktopExe -Destination (Join-Path $stagingDir 'PrismDesk.exe') -Force
 Copy-Item -LiteralPath $serviceExe -Destination (Join-Path $stagingDir 'PrismDeskService.exe') -Force
+if ($null -ne $netExe) {
+    Write-Host "  Network engine : $netExe"
+    Copy-Item -LiteralPath $netExe -Destination (Join-Path $stagingDir 'prismdesk-net.exe') -Force
+} else {
+    Write-Host '  Network engine : not found (embedded tsnet login will require system Tailscale fallback)' -ForegroundColor Yellow
+}
 
 # Stage WebView2Loader.dll alongside PrismDesk.exe when present (required for gnullvm/GNU builds)
 $webview2LoaderSrc = Join-Path (Split-Path -Parent $desktopExe) 'WebView2Loader.dll'
@@ -431,11 +451,17 @@ $installerHash = (Get-FileHash -LiteralPath $outputExe -Algorithm SHA256).Hash.T
 $desktopHash = (Get-FileHash -LiteralPath (Join-Path $stagingDir 'PrismDesk.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
 $serviceHash = (Get-FileHash -LiteralPath (Join-Path $stagingDir 'PrismDeskService.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
 $exeLeaf = Split-Path -Leaf $outputExe
-$sumsLines = @(
+$sumsArray = @(
     "$installerHash  $exeLeaf",
     "$desktopHash  PrismDesk.exe",
     "$serviceHash  PrismDeskService.exe"
-) -join "`n"
+)
+$stagedNetExe = Join-Path $stagingDir 'prismdesk-net.exe'
+if (Test-Path -LiteralPath $stagedNetExe -PathType Leaf) {
+    $netHash = (Get-FileHash -LiteralPath $stagedNetExe -Algorithm SHA256).Hash.ToLowerInvariant()
+    $sumsArray += "$netHash  prismdesk-net.exe"
+}
+$sumsLines = $sumsArray -join "`n"
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText((Join-Path $distDir 'SHA256SUMS.txt'), ($sumsLines + "`n"), $utf8NoBom)
 

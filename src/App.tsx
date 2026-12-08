@@ -50,7 +50,6 @@ import {
   isTauriRuntime,
   listPairedHosts,
   openReleasePage,
-  openTailscaleLogin,
   pingTailscalePeer,
   remotePowerAction,
   revokePairedHost,
@@ -75,6 +74,7 @@ import { PairingModal } from "./components/PairingModal";
 import { IncomingPairModal } from "./components/IncomingPairModal";
 import { ShortcutModal } from "./components/ShortcutModal";
 import { UpdateModal } from "./components/UpdateModal";
+import { NetworkAuthModal } from "./components/NetworkAuthModal";
 import {
   RemotePowerModal,
   type RemotePowerTarget,
@@ -295,6 +295,7 @@ export function App() {
   const [reviewingPairRequest, setReviewingPairRequest] =
     useState<PendingPairRequest | null>(null);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [networkModalOpen, setNetworkModalOpen] = useState(false);
 
   // Remote Power Modal + 5s Undo Countdown Toast
   const [powerTarget, setPowerTarget] = useState<RemotePowerTarget | null>(null);
@@ -801,17 +802,9 @@ export function App() {
     [notify]
   );
 
-  const handleOpenTailscaleLogin = useCallback(async () => {
-    try {
-      const msg = await openTailscaleLogin();
-      notify(msg || "已唤起官方 Tailscale 登录界面");
-    } catch (err) {
-      notify(
-        `唤起 Tailscale 失败：${err instanceof Error ? err.message : String(err)}`,
-        "error"
-      );
-    }
-  }, [notify]);
+  const handleOpenTailscaleLogin = useCallback(() => {
+    setNetworkModalOpen(true);
+  }, []);
 
   const handleHideToTray = useCallback(async () => {
     try {
@@ -1601,6 +1594,16 @@ export function App() {
         onIgnoreVersion={handleIgnoreUpdateVersion}
         onOpenReleasePage={handleOpenReleasePage}
         onClose={() => setUpdateModalOpen(false)}
+      />
+
+      <NetworkAuthModal
+        open={networkModalOpen}
+        tailscaleStatus={mergedTailscaleStatus}
+        appConfig={appConfig}
+        onClose={() => setNetworkModalOpen(false)}
+        onStatusUpdated={(next) => setTailscaleStatus(next)}
+        onRefreshAll={refreshAll}
+        onNotify={notify}
       />
 
       {/* Interactive 5-Second Remote Shutdown / Reboot Undo Toast */}

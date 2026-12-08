@@ -1,6 +1,6 @@
 [package]
 name = "prismdesk"
-version = "0.1.5"
+version = "0.1.6"
 description = "PrismDesk — Unified 4-in-1 personal remote desktop (native client + headless host + VDA + Tailscale)"
 authors = ["PrismDesk Contributors"]
 license = "GPL-3.0-only"

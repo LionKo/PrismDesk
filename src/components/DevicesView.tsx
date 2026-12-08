@@ -399,26 +399,24 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
         </div>
       ) : !tsReady ? (
         <div className="pd-card flex flex-col items-center justify-center px-6 py-16 text-center">
-          <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-amber-50 text-amber-600 dark:bg-amber-500/15 dark:text-amber-400">
+          <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-blue-50 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400">
             <LogIn className="h-6 w-6" />
           </div>
           <h2 className="mt-4 text-base font-semibold text-slate-900 dark:text-slate-100">
-            {tailscaleStatus.installed
-              ? "请先登录 Tailscale 组网"
-              : "未检测到系统级 Tailscale"}
+            登录账号或选择组网途径
           </h2>
           <p className="mt-1.5 max-w-md text-xs leading-relaxed text-slate-500 dark:text-slate-400">
             {tailscaleStatus.error ??
-              "PrismDesk 依托系统级 Tailscale 构建加密点对点隧道，登录同一账号即可自动发现您的全部设备并实现免密直连。"}
+              "PrismDesk 内置 Tailscale 引擎，无需安装或启动第二个软件，直接通过 Tailscale / Headscale 登录即可自动发现全部设备，也支持免登录局域网直连。"}
           </p>
-          <div className="mt-5 flex items-center gap-2.5">
+          <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
             <button
               type="button"
               onClick={onOpenTailscaleLogin}
               className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white shadow-sm shadow-blue-600/25 transition hover:bg-blue-700"
             >
               <LogIn className="h-3.5 w-3.5" />
-              <span>打开 Tailscale 登录</span>
+              <span>使用 Tailscale 登录（内置免装）</span>
             </button>
             <button
               type="button"
@@ -440,9 +438,21 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
           </h2>
           <p className="mt-1 max-w-sm text-xs text-slate-500 dark:text-slate-400">
             {peers.length === 0
-              ? "在您的另一台电脑上安装并登录同一 Tailscale 账号后，设备会自动出现在这里。"
+              ? tailscaleStatus?.active_provider === "direct_lan"
+                ? "当前为局域网直连模式，点击下方按钮手动添加局域网设备 IP 后即可连接。"
+                : "在另一台电脑上打开 PrismDesk 并登录同一 Tailscale 账号后，设备会自动出现在这里。"
               : "尝试清空搜索关键字或切换上方的设备筛选条件。"}
           </p>
+          {peers.length === 0 && tailscaleStatus?.active_provider === "direct_lan" && (
+            <button
+              type="button"
+              onClick={onOpenTailscaleLogin}
+              className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-blue-700"
+            >
+              <LogIn className="h-3.5 w-3.5" />
+              <span>添加局域网设备</span>
+            </button>
+          )}
           {(searchQuery || filterMode !== "all") && (
             <button
               type="button"

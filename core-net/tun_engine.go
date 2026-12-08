@@ -27,6 +27,7 @@ import (
 	"tailscale.com/types/logid"
 	"tailscale.com/wgengine"
 	"tailscale.com/wgengine/router"
+	_ "tailscale.com/wgengine/router/osrouter"
 )
 
 const DefaultWintunAdapterName = "PrismDesk"
@@ -211,7 +212,7 @@ func StartWintunEngine(cfg WintunEngineConfig) (*WintunEngine, error) {
 	lah.PermitRead = true
 	lah.PermitWrite = true
 
-	lal := memnet.Listen("local-prismdesk-tun.sock:80")
+	lal := memnet.Listen("local-tailscaled.sock:80")
 	apiSrv := &http.Server{Handler: lah}
 	go func() {
 		if serr := apiSrv.Serve(lal); serr != nil && serr != http.ErrServerClosed {
@@ -222,7 +223,7 @@ func StartWintunEngine(cfg WintunEngineConfig) (*WintunEngine, error) {
 	lc := &local.Client{Dial: lal.Dial}
 
 	return &WintunEngine{
-		adapterName: devName,
+		adapterName: adapterName,
 		sys:         sys,
 		netMon:      netMon,
 		dialer:      dialer,

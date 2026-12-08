@@ -4,6 +4,19 @@
 
 ---
 
+## [v0.1.8] — 2026-12-08
+
+### 修复
+- **修复内置 Wintun 整机虚拟网卡模式 Windows 路由与 LocalAPI 初始化失败 (`core-net/tun_engine.go`, `core-net/daemon_test.go`)**：
+  - 补全 `_ "tailscale.com/wgengine/router/osrouter"` 导入注册 `router.HookNewUserspaceRouter`，彻底解决开启 Wintun 模式或发起 Tailscale 登录时报 `初始化 Windows 路由管理器失败: unsupported OS "windows"` 的问题，并新增 `TestOSRouterHookRegistered` 单元测试防止回归。
+  - 修正 Wintun 内嵌 LocalAPI 的内存监听地址为 `memnet.Listen("local-tailscaled.sock:80")`（与 `local.Client` 拨号地址一致），修复创建网卡后查询状态/登录时报 `invalid address` 的问题；`tun_adapter_name` 改回友好网卡名 `PrismDesk`。
+- **修复首次未登录前启用整机虚拟网卡模式状态滞留与假成功 (`core-net/main.go`, `src-tauri/src/network.rs`)**：
+  - 修复 `prismdesk-net.exe --tun --autostart` 在尚无历史 `tailscaled.state` 时未立即初始化 Wintun 引擎的问题；委托 `PrismDeskService` 启用 Wintun 后同步调用 `set_tun_mode` 校验，若底层初始化失败则自动回滚并即时展示真实错误。
+- **修复系统服务托管 Wintun 模式下 OAuth 登录拉起浏览器失败 (`src-tauri/src/network.rs`)**：
+  - 将 Tailscale OAuth 浏览器打开逻辑改由当前用户桌面进程 `PrismDesk.exe` 执行，避免 `LocalSystem` 权限运行的 `prismdesk-net.exe` 无法在用户默认浏览器中打开授权页面。
+
+---
+
 ## [v0.1.7] — 2026-12-08
 
 ### 重大性能与画质升级（对标超低延迟付费级远控体验）

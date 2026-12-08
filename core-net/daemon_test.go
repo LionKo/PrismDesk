@@ -15,6 +15,7 @@ import (
 	"github.com/tailscale/go-winio"
 	"tailscale.com/tstest/integration"
 	"tailscale.com/tstest/integration/testcontrol"
+	"tailscale.com/wgengine/router"
 )
 
 func ipcCallPipe(t *testing.T, pipePath, method string, params any) IpcResponse {
@@ -235,5 +236,11 @@ func TestNetDaemonNamedPipeTunnelAndWhoIsLocalPort(t *testing.T) {
 	closeResp := ipcCallPipe(t, clientPipe, "close_tunnel", map[string]string{"peer_ip": hostIP})
 	if !closeResp.Ok {
 		t.Fatalf("close_tunnel failed: %+v", closeResp)
+	}
+}
+
+func TestOSRouterHookRegistered(t *testing.T) {
+	if !router.HookNewUserspaceRouter.IsSet() {
+		t.Fatalf("router.HookNewUserspaceRouter is not registered; blank import _ \"tailscale.com/wgengine/router/osrouter\" is required for Wintun OS-level TUN mode")
 	}
 }

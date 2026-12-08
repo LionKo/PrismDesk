@@ -985,12 +985,15 @@ pub async fn start_network_login(
                     cfg_snap.host_listen_port,
                 );
 
+                // Always open the OAuth browser from the interactive user process (PrismDesk.exe)
+                // rather than from prismdesk-net.exe, because in Wintun TUN mode prismdesk-net.exe
+                // runs as LocalSystem under PrismDeskService and cannot open the user's browser profile.
                 let val = call_net_ipc(
                     "start_login",
                     Some(json!({
                         "control_url": control_url.unwrap_or_default(),
                         "auth_key": auth_key.unwrap_or_default(),
-                        "open_browser": open_browser,
+                        "open_browser": false,
                     })),
                 )?;
 
@@ -1004,6 +1007,20 @@ pub async fn start_network_login(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(ToOwned::to_owned);
+                if open_browser && !already {
+                    if let Some(ref url) = auth_url {
+                        #[cfg(windows)]
+                        {
+                            let mut cmd = Command::new("rundll32");
+                            cmd.args(["url.dll,FileProtocolHandler", url])
+                                .stdin(Stdio::null())
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .creation_flags(CREATE_NO_WINDOW);
+                            let _ = cmd.spawn();
+                        }
+                    }
+                }
                 let backend_state = val
                     .get("backend_state")
                     .and_then(|v| v.as_str())
@@ -1123,6 +1140,22 @@ pub async fn set_embedded_tun_mode(enabled: bool) -> Result<TailscaleStatus, Str
                 seed_str,
             )? {
                 Some(true) => {
+                    // Verify/boot the Wintun engine synchronously so any OS router/Wintun error is
+                    // surfaced immediately instead of leaving tun_active=false.
+                    if let Err(err) = call_net_ipc(
+                        "set_tun_mode",
+                        Some(json!({
+                            "enabled": true,
+                            "control_url": control_url.clone().unwrap_or_default(),
+                        })),
+                    ) {
+                        let _ = crate::host_ipc::try_delegate_embedded_tun_to_service_sync(
+                            false,
+                            control_url.clone(),
+                            None,
+                        );
+                        return Err(format!("启用 Wintun 整机虚拟网卡失败：{err}"));
+                    }
                     logger::log_entry(
                         LogLevel::Info,
                         LogComponent::Network,

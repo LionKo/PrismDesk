@@ -39,7 +39,8 @@ func main() {
 	// Only auto-boot on startup if requested and persisted state already exists (or --tun requested).
 	if *autoStart {
 		targetState := filepath.Join(daemon.stateDirForControlURL(*controlURL), "tailscaled.state")
-		if _, err := os.Stat(targetState); err == nil {
+		_, statErr := os.Stat(targetState)
+		if statErr == nil || *tunMode {
 			if err := daemon.EnsureStarted(*controlURL, "", *hostname); err != nil {
 				log.Printf("[core-net] autostart skipped: %v", err)
 			}

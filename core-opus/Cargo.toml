@@ -1,6 +1,6 @@
 [package]
 name = "core-opus"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2021"
 license = "BSD-3-Clause"
 description = "Shared static libopus (Xiph Opus 1.5.2) low-latency encoder & decoder crate for PrismDesk"

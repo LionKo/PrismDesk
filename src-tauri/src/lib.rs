@@ -42,7 +42,7 @@ pub fn run() {
                 let _ = std::thread::Builder::new()
                     .name("prismdesk-host-autostart".to_string())
                     .spawn(|| {
-                        match crate::host_ipc::get_unified_host_status() {
+                        match crate::host_ipc::get_unified_host_status_sync() {
                             Ok(status) => {
                                 if status.service_running {
                                     logger::log_entry(
@@ -72,7 +72,7 @@ pub fn run() {
                                         return;
                                     }
                                 }
-                                match crate::host_ipc::start_host_service() {
+                                match crate::host_ipc::start_host_service_sync() {
                                     Ok(started) if started.service_running => {
                                         logger::log_entry(
                                             LogLevel::Info,
@@ -145,7 +145,9 @@ pub fn run() {
             native_client::connect_native_session,
             native_client::disconnect_native_session,
             native_client::get_active_sessions,
+            native_client::remote_power_action,
             native_client::start_native_pairing,
+            native_client::get_pairing_status,
             native_client::cancel_native_pairing,
             native_client::list_paired_hosts,
             native_client::revoke_paired_host,

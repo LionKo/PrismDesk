@@ -448,11 +448,24 @@ pub fn send_ipc_request_sync(
     pipe_name: &str,
     request: IpcRequest,
 ) -> Result<IpcEnvelopeResponse, String> {
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(pipe_name)
-        .map_err(|e| format!("Named Pipe {pipe_name} unavailable: {e}"))?;
+    let mut attempts = 0u32;
+    let mut file = loop {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(pipe_name)
+        {
+            Ok(f) => break f,
+            Err(e) if e.raw_os_error() == Some(231) && attempts < 10 => {
+                // ERROR_PIPE_BUSY: wait briefly for next pipe instance
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => {
+                return Err(format!("Named Pipe {pipe_name} unavailable: {e}"));
+            }
+        }
+    };
 
     let env = IpcEnvelopeRequest { id: 1, request };
     let mut line = serde_json::to_string(&env).map_err(|e| e.to_string())?;

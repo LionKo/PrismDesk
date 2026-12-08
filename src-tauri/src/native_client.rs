@@ -8,12 +8,14 @@ use crate::config;
 use crate::logger;
 use crate::models::{
     ActiveSession, AppRole, LogComponent, LogLevel, PairedHost, PairingSession, PairingStage,
-    QualityPreset, QualityPresetId, ShortcutItem, StreamLaunchOptions, VideoCodec, WindowMode,
+    QualityPreset, QualityPresetId, RemotePowerResult, ShortcutItem, StreamLaunchOptions,
+    VideoCodec, WindowMode,
 };
 use chrono::Utc;
 use prismdesk_client::certs::{generate_pairing_pin, parse_pem_certificate, ClientIdentity};
 use prismdesk_client::gamestream::{
-    validate_host, GameStreamClient, GameStreamError, DEFAULT_HTTPS_PORT, DEFAULT_HTTP_PORT,
+    normalize_remote_power_delay, validate_host, validate_remote_power_action, GameStreamClient,
+    GameStreamError, DEFAULT_HTTPS_PORT, DEFAULT_HTTP_PORT, DEFAULT_REMOTE_POWER_DELAY_SECS,
 };
 use prismdesk_client::session::{
     self, ClientCodec, NativeConnectRequest, NativeSessionInfo,
@@ -139,6 +141,7 @@ fn should_retry_with_autopair(err: &str) -> bool {
         || lower.contains("not paired")
         || lower.contains("远端主机启动/恢复会话失败")
         || lower.contains("查询目标主机 /serverinfo 失败")
+        || lower.contains("查询目标主机 /applist 失败")
 }
 
 fn attempt_tailscale_autopair(
@@ -446,17 +449,20 @@ pub async fn connect_native_session(options: StreamLaunchOptions) -> Result<Acti
 }
 
 #[tauri::command]
-pub fn disconnect_native_session(host_ip: String) -> Result<bool, String> {
+pub async fn disconnect_native_session(host_ip: String) -> Result<bool, String> {
     ensure_client_log_sink();
     let target = validate_host(&host_ip).map_err(|e| format!("目标地址非法: {e}"))?;
-    let stopped = session::disconnect_local_session(&target);
+    let target_for_log = target.clone();
+    let stopped = tokio::task::spawn_blocking(move || session::disconnect_local_session(&target))
+        .await
+        .map_err(|e| format!("断开本地串流会话任务异常: {e}"))?;
     logger::log_entry(
         LogLevel::Info,
         LogComponent::Client,
         "prismdesk::native_client",
         format!(
             "本地安全断开会话 {}（stopped={}，未向远端发送 /cancel）",
-            target, stopped
+            target_for_log, stopped
         ),
     );
     Ok(stopped)
@@ -469,6 +475,100 @@ pub fn get_active_sessions() -> Result<Vec<ActiveSession>, String> {
         .map(|s| to_active_session(s, None))
         .collect();
     Ok(sessions)
+}
+
+fn format_remote_power_error(host_ip: &str, err: GameStreamError) -> String {
+    match err {
+        GameStreamError::Http {
+            status: 401 | 403,
+            message,
+        } => format!(
+            "目标主机 {host_ip} 拒绝了远程电源请求（未配对或证书未授权：{message}），请先完成设备配对。"
+        ),
+        GameStreamError::Http { status: 404, .. } => format!(
+            "目标主机 {host_ip} 不支持远程电源接口（请确认目标设备运行最新版本的 PrismDesk 被控服务）。"
+        ),
+        GameStreamError::Http { status, message } => {
+            format!("目标主机 {host_ip} 返回错误（HTTP {status}）：{message}")
+        }
+        GameStreamError::Tls(detail) => format!(
+            "与目标主机 {host_ip} 建立 mTLS 安全连接失败（{detail}），请检查证书配对状态或重新配对。"
+        ),
+        GameStreamError::Network(detail) => format!(
+            "无法连接目标主机 {host_ip}（{detail}），请确认目标设备在线且 PrismDesk 被控服务正在运行。"
+        ),
+        other => format!("向目标主机 {host_ip} 发送远程电源指令失败：{other}"),
+    }
+}
+
+#[tauri::command]
+pub async fn remote_power_action(
+    host_ip: String,
+    action: String,
+) -> Result<RemotePowerResult, String> {
+    ensure_client_log_sink();
+
+    let target_ip = validate_host(&host_ip).map_err(|e| format!("目标主机地址非法: {e}"))?;
+    let canonical_action =
+        validate_remote_power_action(&action).map_err(|e| format!("不支持的远程电源操作: {e}"))?;
+    let delay_secs =
+        normalize_remote_power_delay(canonical_action, DEFAULT_REMOTE_POWER_DELAY_SECS);
+
+    let identity = ensure_client_identity()?;
+    let pinned_cert = load_pinned_host_cert(&target_ip)
+        .filter(|pem| !pem.trim().is_empty() && parse_pem_certificate(pem).is_ok());
+
+    logger::log_entry(
+        LogLevel::Info,
+        LogComponent::Client,
+        "prismdesk::power",
+        format!(
+            "发起远程电源操作 -> {} (action={}, delay={}s)",
+            target_ip, canonical_action, delay_secs
+        ),
+    );
+
+    let req_ip = target_ip.clone();
+    let req_action = canonical_action.to_string();
+    let resp = tokio::task::spawn_blocking(move || {
+        let client = GameStreamClient::new(
+            &req_ip,
+            DEFAULT_HTTP_PORT,
+            DEFAULT_HTTPS_PORT,
+            identity,
+            pinned_cert.as_deref(),
+        )
+        .map_err(|e| format_remote_power_error(&req_ip, e))?;
+        client
+            .remote_power_action(&req_action, delay_secs)
+            .map_err(|e| format_remote_power_error(&req_ip, e))
+    })
+    .await
+    .map_err(|e| format!("执行远程电源操作任务异常: {e}"))??;
+
+    let result = RemotePowerResult {
+        host_ip: target_ip.clone(),
+        action: resp.action,
+        accepted: resp.accepted,
+        delay_secs: resp.delay_secs,
+        message: resp.message,
+    };
+
+    logger::log_entry(
+        if result.accepted {
+            LogLevel::Info
+        } else {
+            LogLevel::Warn
+        },
+        LogComponent::Client,
+        "prismdesk::power",
+        format!(
+            "远程电源操作结果 -> {} (action={}, accepted={}, delay={}s): {}",
+            result.host_ip, result.action, result.accepted, result.delay_secs, result.message
+        ),
+    );
+
+    Ok(result)
 }
 
 /// Internal cleanup hook called by `tray.rs` when quitting PrismDesk cleanly.
@@ -655,6 +755,12 @@ fn update_pairing_outcome(host_ip: &str, stage: PairingStage, message: String) {
 }
 
 #[tauri::command]
+pub fn get_pairing_status() -> Result<Option<PairingSession>, String> {
+    let guard = pairing_store().lock().unwrap_or_else(|e| e.into_inner());
+    Ok(guard.as_ref().map(|state| state.session.clone()))
+}
+
+#[tauri::command]
 pub fn cancel_native_pairing() -> Result<bool, String> {
     let prev = {
         let mut guard = pairing_store().lock().unwrap_or_else(|e| e.into_inner());
@@ -716,9 +822,9 @@ pub fn get_quality_presets() -> Result<Vec<QualityPreset>, String> {
     Ok(vec![
         QualityPreset {
             id: QualityPresetId::Office1440p60,
-            name: "办公极清 1440p60".to_string(),
-            tagline: "文字锐利 · 1:1 绝对鼠标 · 推荐默认".to_string(),
-            description: "2560×1440 @ 60fps · 40 Mbps HEVC 8-bit (SDR) · 内置 D3D11VA 硬解，文字边缘清晰，不抢占 Alt+Tab / Win。".to_string(),
+            name: "办公极清 2K 60fps".to_string(),
+            tagline: "原生 2560×1440 · 点对点锐利文字 · 默认推荐".to_string(),
+            description: "2560×1440 @ 60fps · 40 Mbps HEVC 8-bit (SDR) · 默认无边框全屏实现 2K 物理像素 1:1 清晰显示，按 Left Ctrl+Alt+Shift+X 可切窗口化。".to_string(),
             width: 2560,
             height: 1440,
             fps: 60,
@@ -728,15 +834,15 @@ pub fn get_quality_presets() -> Result<Vec<QualityPreset>, String> {
             yuv444: false,
             vsync: false,
             frame_pacing: false,
-            window_mode: WindowMode::Windowed,
+            window_mode: WindowMode::Borderless,
             absolute_mouse: true,
             capture_sys_keys: false,
             badges: vec![
-                "默认推荐".to_string(),
+                "默认 2K".to_string(),
                 "HEVC 8-bit SDR".to_string(),
                 "1:1 鼠标".to_string(),
             ],
-            capability_note: "诚实标注：SDR 默认 HEVC 8-bit（4:2:0）；开启 HDR 时自动协商 HEVC Main10（10-bit）；不支持 AV1 硬编的显卡默认关闭 AV1。".to_string(),
+            capability_note: "诚实标注：SDR 默认 HEVC 8-bit（BT.709）；被控端自动启用 2K 原生/虚拟屏输出，开启 HDR 时自动协商 HEVC Main10（10-bit）。".to_string(),
             is_default: true,
         },
         QualityPreset {
@@ -796,27 +902,27 @@ pub fn get_quality_presets() -> Result<Vec<QualityPreset>, String> {
 pub fn get_shortcut_cheatsheet() -> Result<Vec<ShortcutItem>, String> {
     Ok(vec![
         ShortcutItem {
-            keys: "Left Ctrl + Alt + Shift + Q".to_string(),
+            keys: "Ctrl + Alt + Shift + Q".to_string(),
             action: "安全断开本地会话".to_string(),
-            description: "仅调用 LiStopConnection 断开本地串流窗口，绝不关闭远端电脑正在运行的应用。".to_string(),
+            description: "仅调用 LiStopConnection 断开本地串流窗口，绝不关闭远端电脑正在运行的应用（左右修饰键均可）。".to_string(),
         },
         ShortcutItem {
-            keys: "Left Ctrl + Alt + Shift + X".to_string(),
+            keys: "Ctrl + Alt + Shift + X".to_string(),
             action: "切换窗口 / 无边框全屏".to_string(),
             description: "在独立窗口与无边框全屏之间瞬时切换，顶部悬浮 HUD 同步更新。".to_string(),
         },
         ShortcutItem {
-            keys: "Left Ctrl + Alt + Shift + M".to_string(),
+            keys: "Ctrl + Alt + Shift + M".to_string(),
             action: "切换 1:1 绝对鼠标 / 相对鼠标".to_string(),
             description: "办公默认 1:1 绝对坐标无漂移；需要 3D 视角旋转时一键切换相对模式。".to_string(),
         },
         ShortcutItem {
-            keys: "Left Ctrl + Alt + Shift + S".to_string(),
-            action: "显示 / 隐藏顶部悬浮 HUD".to_string(),
-            description: "开关内置串流窗口顶部状态胶囊（实时展示编码、FPS、RTT 与快捷按钮）。".to_string(),
+            keys: "Ctrl + Alt + Shift + S".to_string(),
+            action: "显示 / 完全隐藏顶部 HUD".to_string(),
+            description: "顶部状态栏默认自动收起为极简拉手（仅显示延迟、帧率与含二次确认远程关机的快捷操作）；按此快捷键可随时完全隐藏或恢复（左右 Ctrl+Alt+Shift 均支持）。".to_string(),
         },
         ShortcutItem {
-            keys: "Left Ctrl + Alt + Shift + K".to_string(),
+            keys: "Ctrl + Alt + Shift + K".to_string(),
             action: "切换系统键捕获 (Alt+Tab / Win)".to_string(),
             description: "默认关闭，确保本地切窗顺手；开启后可将 Alt+Tab 与 Win 键发送至远端主机。".to_string(),
         },
@@ -847,7 +953,7 @@ mod tests {
     fn shortcuts_cover_all_five_left_chord_actions() {
         let items = get_shortcut_cheatsheet().expect("shortcuts");
         assert_eq!(items.len(), 5);
-        assert!(items.iter().all(|s| s.keys.starts_with("Left Ctrl + Alt + Shift")));
+        assert!(items.iter().all(|s| s.keys.starts_with("Ctrl + Alt + Shift + ")));
     }
 
     #[test]
@@ -869,8 +975,80 @@ mod tests {
         assert!(should_retry_with_autopair(
             "远端主机启动/恢复会话失败: HTTP protocol error (status 401): Unauthorized"
         ));
+        assert!(should_retry_with_autopair(
+            "查询目标主机 /applist 失败: HTTP protocol error (status 403): Client certificate not paired"
+        ));
         assert!(!should_retry_with_autopair(
             "查询目标主机 /serverinfo 失败: network/socket error: connect 100.64.0.20:47989: connection refused"
         ));
+    }
+
+    #[test]
+    fn pairing_status_tracks_stage_updates_and_cancellation() {
+        let _ = cancel_native_pairing();
+        assert_eq!(get_pairing_status().unwrap(), None);
+
+        {
+            let mut guard = pairing_store().lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(ActivePairingState {
+                session: PairingSession {
+                    host_ip: "100.64.0.77".into(),
+                    host_name: "Test-Host".into(),
+                    pin: Some("1234".into()),
+                    client_cert_fingerprint: Some("SHA256:ABCDEF".into()),
+                    stage: PairingStage::WaitingHostConfirm,
+                    message: "waiting".into(),
+                    granted_baseline: vec![],
+                },
+                cancelled: Arc::new(AtomicBool::new(false)),
+            });
+        }
+
+        let s1 = get_pairing_status().unwrap().expect("active pairing");
+        assert_eq!(s1.stage, PairingStage::WaitingHostConfirm);
+
+        update_pairing_outcome("100.64.0.77", PairingStage::Paired, "ok".into());
+        let s2 = get_pairing_status().unwrap().expect("paired");
+        assert_eq!(s2.stage, PairingStage::Paired);
+        assert_eq!(s2.message, "ok");
+
+        assert!(cancel_native_pairing().unwrap());
+        assert_eq!(get_pairing_status().unwrap(), None);
+    }
+
+    #[test]
+    fn remote_power_error_formatting_and_result_serialization_match_contract() {
+        let auth_err = format_remote_power_error(
+            "100.64.0.10",
+            GameStreamError::Http {
+                status: 403,
+                message: "Client certificate not paired".into(),
+            },
+        );
+        assert!(auth_err.contains("拒绝了远程电源请求"));
+        assert!(auth_err.contains("配对"));
+
+        let not_found_err = format_remote_power_error(
+            "100.64.0.10",
+            GameStreamError::Http {
+                status: 404,
+                message: "Not Found".into(),
+            },
+        );
+        assert!(not_found_err.contains("不支持远程电源接口"));
+
+        let res = RemotePowerResult {
+            host_ip: "100.64.0.10".into(),
+            action: "shutdown".into(),
+            accepted: true,
+            delay_secs: 5,
+            message: "已计划在 5 秒后关闭远端主机".into(),
+        };
+        let json = serde_json::to_string(&res).unwrap();
+        assert!(json.contains("\"host_ip\":\"100.64.0.10\""));
+        assert!(json.contains("\"action\":\"shutdown\""));
+        assert!(json.contains("\"accepted\":true"));
+        assert!(json.contains("\"delay_secs\":5"));
+        assert!(json.contains("\"message\":"));
     }
 }

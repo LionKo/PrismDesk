@@ -96,6 +96,7 @@ mod windows_impl {
 
     const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
     const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+    const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x2;
 
     fn parse_format(wfx: &WAVEFORMATEX) -> AudioFormatInfo {
         let is_float = wfx.wFormatTag == WAVE_FORMAT_IEEE_FLOAT
@@ -202,15 +203,18 @@ mod windows_impl {
                     .GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
                     .map_err(|e| AudioError::Wasapi(format!("GetBuffer: {e}")))?;
 
+                let is_silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
                 let byte_len = (num_frames as usize) * self.bytes_per_frame;
-                let raw = if data_ptr.is_null() || byte_len == 0 {
+                let raw = if is_silent || data_ptr.is_null() || byte_len == 0 {
                     Vec::new()
                 } else {
                     std::slice::from_raw_parts(data_ptr, byte_len).to_vec()
                 };
                 let _ = self.capture_client.ReleaseBuffer(num_frames);
 
-                let pcm_i16 = if format.is_float {
+                let pcm_i16 = if is_silent {
+                    vec![0i16; (num_frames as usize) * (format.channels.max(1) as usize)]
+                } else if format.is_float {
                     f32_bytes_to_i16(&raw)
                 } else {
                     raw.chunks_exact(2)

@@ -7,6 +7,7 @@ pub mod input;
 pub mod ipc;
 pub mod log_ring;
 pub mod nvhttp;
+pub mod power;
 pub mod rtsp;
 pub mod session_broker;
 pub mod stream;
@@ -107,6 +108,10 @@ impl HostEngine {
         let encoder_caps = probe_host_encoder_capabilities();
         let vda = Arc::new(VirtualDisplayManager::new_windows());
         let sessions = StreamingSessionManager::new(logs.clone());
+        let vda_for_cleanup = vda.clone();
+        sessions.set_cleanup_hook(Arc::new(move || {
+            let _ = vda_for_cleanup.restore_physical_displays();
+        }));
 
         let hostname = std::env::var("COMPUTERNAME")
             .or_else(|_| std::env::var("HOSTNAME"))

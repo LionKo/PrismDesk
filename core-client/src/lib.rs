@@ -708,6 +708,82 @@ mod tests {
         );
     }
 
+    #[test]
+    fn codec_fallback_vk_resolution_mouse_clamp_hud_local_and_ipv6_host() {
+        use crate::gamestream::validate_host;
+        use crate::input::{clamp_client_mouse_coords, resolve_specific_vk};
+        use crate::session::{
+            build_supported_video_formats, resolve_effective_codec_and_formats, ClientCodec,
+        };
+
+        // 1. HEVC format mask always includes H.264 fallback bit
+        let hevc_mask = build_supported_video_formats(ClientCodec::Hevc, false, false);
+        assert_ne!(hevc_mask & ffi::VIDEO_FORMAT_H265, 0);
+        assert_ne!(hevc_mask & ffi::VIDEO_FORMAT_H264, 0);
+
+        // When client lacks HEVC MFT, automatically falls back to H.264 (and disables HEVC Main10 HDR)
+        let (eff_codec, eff_mask) =
+            resolve_effective_codec_and_formats(ClientCodec::Hevc, true, false, false);
+        assert_eq!(eff_codec, ClientCodec::H264);
+        assert_eq!(eff_mask, ffi::VIDEO_FORMAT_H264);
+
+        let (eff_codec_hw, eff_mask_hw) =
+            resolve_effective_codec_and_formats(ClientCodec::Hevc, true, false, true);
+        assert_eq!(eff_codec_hw, ClientCodec::Hevc);
+        assert_ne!(eff_mask_hw & ffi::VIDEO_FORMAT_H265_MAIN10, 0);
+        assert_ne!(eff_mask_hw & ffi::VIDEO_FORMAT_H264, 0);
+
+        // 2. Modifier VK resolution (generic -> explicit L/R)
+        assert_eq!(resolve_specific_vk(0x10, 0x2A, false), 0xA0); // LShift
+        assert_eq!(resolve_specific_vk(0x10, 0x36, false), 0xA1); // RShift
+        assert_eq!(resolve_specific_vk(0x11, 0x1D, false), 0xA2); // LCtrl
+        assert_eq!(resolve_specific_vk(0x11, 0x1D, true), 0xA3); // RCtrl
+        assert_eq!(resolve_specific_vk(0x12, 0x38, false), 0xA4); // LAlt
+        assert_eq!(resolve_specific_vk(0x12, 0x38, true), 0xA5); // RAlt
+        assert_eq!(resolve_specific_vk(0x41, 0x1E, false), 0x41); // 'A' unchanged
+
+        // 3. Mouse coordinate clamping stays within [0..client_w-1, 0..client_h-1]
+        assert_eq!(clamp_client_mouse_coords(-10, -5, 1920, 1080), (0, 0));
+        assert_eq!(
+            clamp_client_mouse_coords(1920, 1080, 1920, 1080),
+            (1919, 1079)
+        );
+        assert_eq!(
+            clamp_client_mouse_coords(5000, 3000, 2560, 1440),
+            (2559, 1439)
+        );
+
+        // 4. Local HUD layout avoids double-insetting
+        let local_hud = HudLayout::compute_local(HudLayout::PILL_WIDTH, HudLayout::PILL_HEIGHT);
+        assert_eq!(local_hud.pill_left, 0);
+        assert_eq!(local_hud.pill_top, 0);
+        assert_eq!(local_hud.pill_right, HudLayout::PILL_WIDTH);
+        assert_eq!(local_hud.pill_bottom, HudLayout::PILL_HEIGHT);
+        let (dx0, dy0, dx1, dy1) = local_hud.btn_disconnect;
+        assert_eq!(dx1, HudLayout::PILL_WIDTH - 8);
+        assert_eq!(
+            local_hud.hit_test_button((dx0 + dx1) / 2, (dy0 + dy1) / 2),
+            Some(HudButton::Disconnect)
+        );
+        let (fx0, fy0, fx1, fy1) = local_hud.btn_fullscreen;
+        assert_eq!(
+            local_hud.hit_test_button((fx0 + fx1) / 2, (fy0 + fy1) / 2),
+            Some(HudButton::Fullscreen)
+        );
+
+        // 5. Tailscale IPv6 validation works while rejecting injection
+        assert_eq!(
+            validate_host("fd7a:115c:a1e0::1").unwrap(),
+            "fd7a:115c:a1e0::1"
+        );
+        assert_eq!(
+            validate_host("[fd7a:115c:a1e0::1]").unwrap(),
+            "fd7a:115c:a1e0::1"
+        );
+        assert!(validate_host("100.64.0.20;calc").is_err());
+        assert!(validate_host("http://100.64.0.20").is_err());
+    }
+
     #[cfg(windows)]
     #[test]
     fn probes_live_windows11_d3d11_mft_decoders_and_wasapi() {

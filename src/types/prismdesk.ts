@@ -258,3 +258,17 @@ export interface ShortcutItem {
   action: string;
   description: string;
 }
+
+export type RemotePowerActionType =
+  | "shutdown"
+  | "reboot"
+  | "lock"
+  | "cancel_shutdown";
+
+export interface RemotePowerResult {
+  host_ip: string;
+  action: RemotePowerActionType;
+  accepted: boolean;
+  delay_secs: number;
+  message: string;
+}

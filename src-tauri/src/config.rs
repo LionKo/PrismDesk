@@ -151,6 +151,21 @@ pub fn record_recent_host(host_ip: &str) -> Result<AppConfig, String> {
     })
 }
 
+/// Merges user-editable preference fields from `incoming` onto `current` while preserving
+/// backend-owned pairing/certificate/history records (`paired_hosts`, `recent_hosts`,
+/// `client_cert_path`, `client_key_path`) so UI writes never clobber concurrent auto-pair/pair updates.
+pub fn merge_user_preferences_preserving_backend_fields(
+    current: &AppConfig,
+    incoming: AppConfig,
+) -> AppConfig {
+    let mut merged = incoming;
+    merged.paired_hosts = current.paired_hosts.clone();
+    merged.recent_hosts = current.recent_hosts.clone();
+    merged.client_cert_path = current.client_cert_path.clone();
+    merged.client_key_path = current.client_key_path.clone();
+    merged
+}
+
 #[tauri::command]
 pub fn get_app_config() -> Result<AppConfig, String> {
     Ok(get_config_snapshot())
@@ -159,7 +174,7 @@ pub fn get_app_config() -> Result<AppConfig, String> {
 #[tauri::command]
 pub fn update_app_config(config: AppConfig) -> Result<AppConfig, String> {
     let updated = mutate_config(|cfg| {
-        *cfg = config;
+        *cfg = merge_user_preferences_preserving_backend_fields(cfg, config);
     })?;
     logger::log_entry(
         LogLevel::Info,
@@ -272,5 +287,47 @@ mod tests {
         assert_eq!(loaded.role, AppRole::Client);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn update_app_config_preserves_backend_managed_pairing_and_cert_fields() {
+        let mut current = AppConfig::default();
+        current.paired_hosts.push(PairedHost {
+            host_ip: "100.64.0.99".into(),
+            host_name: "KNIGHT".into(),
+            cert_fingerprint: "SHA256:112233".into(),
+            paired_at: "2026-12-08T00:00:00Z".into(),
+            role: AppRole::Host,
+            app_names: vec!["Desktop".into()],
+        });
+        current.recent_hosts = vec!["100.64.0.99".into()];
+        current.client_cert_path = Some(r"C:\certs\client.pem".into());
+        current.client_key_path = Some(r"C:\certs\client.key".into());
+
+        // Simulate stale frontend AppConfig that has empty paired_hosts/recent_hosts/cert paths
+        let mut incoming = AppConfig::default();
+        incoming.allow_remote_control = false;
+        incoming.host_privacy_blackout = true;
+        incoming.minimize_to_tray_on_close = false;
+        incoming.paired_hosts.clear();
+        incoming.recent_hosts.clear();
+        incoming.client_cert_path = None;
+        incoming.client_key_path = None;
+
+        let merged = merge_user_preferences_preserving_backend_fields(&current, incoming);
+        assert!(!merged.allow_remote_control);
+        assert!(merged.host_privacy_blackout);
+        assert!(!merged.minimize_to_tray_on_close);
+        assert_eq!(merged.paired_hosts.len(), 1);
+        assert_eq!(merged.paired_hosts[0].host_ip, "100.64.0.99");
+        assert_eq!(merged.recent_hosts, vec!["100.64.0.99"]);
+        assert_eq!(
+            merged.client_cert_path.as_deref(),
+            Some(r"C:\certs\client.pem")
+        );
+        assert_eq!(
+            merged.client_key_path.as_deref(),
+            Some(r"C:\certs\client.key")
+        );
     }
 }

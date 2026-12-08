@@ -21,10 +21,25 @@ pub struct DxgiOutputInfo {
     pub vendor_id: u32,
     pub device_id: u32,
     pub output_name: String,
+    #[serde(default)]
+    pub left: i32,
+    #[serde(default)]
+    pub top: i32,
     pub width: u32,
     pub height: u32,
     pub attached_to_desktop: bool,
     pub is_virtual_display: bool,
+}
+
+impl DxgiOutputInfo {
+    pub fn monitor_bounds(&self) -> crate::input::MonitorBounds {
+        crate::input::MonitorBounds {
+            left: self.left,
+            top: self.top,
+            width: self.width,
+            height: self.height,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -60,12 +75,22 @@ pub fn enumerate_dxgi_adapters() -> Result<Vec<(String, u32, u32)>, CaptureError
     }
 }
 
-/// Selects the best capture output: prefers SudoVDA virtual display when `prefer_virtual` is true,
-/// otherwise prefers the primary attached physical output.
-pub fn select_capture_output(
-    outputs: &[DxgiOutputInfo],
+/// Selects the best capture output: prefers an explicit `target_output_name` (e.g. a newly
+/// created SudoVDA 2K display `\\.\DISPLAY28`) first, then SudoVDA virtual display when
+/// `prefer_virtual` is true, otherwise the primary attached physical output.
+pub fn select_capture_output_with_target<'a>(
+    outputs: &'a [DxgiOutputInfo],
     prefer_virtual: bool,
-) -> Option<&DxgiOutputInfo> {
+    target_output_name: Option<&str>,
+) -> Option<&'a DxgiOutputInfo> {
+    if let Some(target) = target_output_name.filter(|s| !s.trim().is_empty()) {
+        if let Some(exact) = outputs
+            .iter()
+            .find(|o| o.attached_to_desktop && o.output_name.eq_ignore_ascii_case(target))
+        {
+            return Some(exact);
+        }
+    }
     if prefer_virtual {
         if let Some(vda) = outputs
             .iter()
@@ -81,28 +106,47 @@ pub fn select_capture_output(
         .or_else(|| outputs.first())
 }
 
+/// Selects the best capture output: prefers SudoVDA virtual display when `prefer_virtual` is true,
+/// otherwise prefers the primary attached physical output.
+pub fn select_capture_output(
+    outputs: &[DxgiOutputInfo],
+    prefer_virtual: bool,
+) -> Option<&DxgiOutputInfo> {
+    select_capture_output_with_target(outputs, prefer_virtual, None)
+}
+
 /// Direct3D 11 + DXGI Desktop Duplication capturer with automatic `LogonUI` / UAC desktop
 /// switch recovery (`OpenInputDesktop` + `SetThreadDesktop` + duplication re-creation).
 pub struct DxgiDesktopCapturer {
     #[cfg(windows)]
     inner: windows_impl::DxgiCapturerInner,
     prefer_virtual: bool,
+    target_output_name: Option<String>,
 }
 
 impl DxgiDesktopCapturer {
     pub fn open(prefer_virtual: bool) -> Result<Self, CaptureError> {
+        Self::open_with_target(prefer_virtual, None)
+    }
+
+    pub fn open_with_target(
+        prefer_virtual: bool,
+        target_output_name: Option<&str>,
+    ) -> Result<Self, CaptureError> {
         #[cfg(windows)]
         {
             windows_impl::attach_thread_to_input_desktop();
-            let inner = windows_impl::DxgiCapturerInner::create(prefer_virtual)?;
+            let inner =
+                windows_impl::DxgiCapturerInner::create(prefer_virtual, target_output_name)?;
             Ok(Self {
                 inner,
                 prefer_virtual,
+                target_output_name: target_output_name.map(|s| s.to_string()),
             })
         }
         #[cfg(not(windows))]
         {
-            let _ = prefer_virtual;
+            let _ = (prefer_virtual, target_output_name);
             Err(CaptureError::NoOutputFound)
         }
     }
@@ -124,7 +168,10 @@ impl DxgiDesktopCapturer {
         #[cfg(windows)]
         {
             windows_impl::attach_thread_to_input_desktop();
-            self.inner = windows_impl::DxgiCapturerInner::create(self.prefer_virtual)?;
+            self.inner = windows_impl::DxgiCapturerInner::create(
+                self.prefer_virtual,
+                self.target_output_name.as_deref(),
+            )?;
             Ok(())
         }
         #[cfg(not(windows))]
@@ -136,20 +183,38 @@ impl DxgiDesktopCapturer {
     /// Acquires the next desktop frame from `IDXGIOutputDuplication` with automatic recovery
     /// on `DXGI_ERROR_ACCESS_LOST`.
     pub fn acquire_frame(&mut self, timeout_ms: u32) -> Result<CapturedFrame, CaptureError> {
+        let mut bgra = Vec::new();
+        let (width, height, timestamp_100ns) = self.acquire_frame_into(timeout_ms, &mut bgra)?;
+        Ok(CapturedFrame {
+            width,
+            height,
+            timestamp_100ns,
+            bgra_data: bgra,
+        })
+    }
+
+    /// Acquires the next desktop frame directly into a caller-supplied reusable `bgra_out` buffer
+    /// (avoiding per-frame 8–15MB heap reallocations on 1080p/1440p/4K streams).
+    /// Returns `(width, height, timestamp_100ns)`.
+    pub fn acquire_frame_into(
+        &mut self,
+        timeout_ms: u32,
+        bgra_out: &mut Vec<u8>,
+    ) -> Result<(u32, u32, i64), CaptureError> {
         #[cfg(windows)]
         {
-            match self.inner.acquire_frame_once(timeout_ms) {
-                Ok(frame) => Ok(frame),
+            match self.inner.acquire_frame_once_into(timeout_ms, bgra_out) {
+                Ok(meta) => Ok(meta),
                 Err(CaptureError::AccessLost) => {
                     self.recover_after_desktop_switch()?;
-                    self.inner.acquire_frame_once(timeout_ms)
+                    self.inner.acquire_frame_once_into(timeout_ms, bgra_out)
                 }
                 Err(e) => Err(e),
             }
         }
         #[cfg(not(windows))]
         {
-            let _ = timeout_ms;
+            let _ = (timeout_ms, bgra_out);
             Err(CaptureError::NoOutputFound)
         }
     }
@@ -234,12 +299,10 @@ mod windows_impl {
                     while let Ok(output) = adapter.EnumOutputs(output_idx) {
                         if let Ok(out_desc) = output.GetDesc() {
                             let output_name = utf16_cstr(&out_desc.DeviceName);
-                            let width = (out_desc.DesktopCoordinates.right
-                                - out_desc.DesktopCoordinates.left)
-                                .max(0) as u32;
-                            let height = (out_desc.DesktopCoordinates.bottom
-                                - out_desc.DesktopCoordinates.top)
-                                .max(0) as u32;
+                            let left = out_desc.DesktopCoordinates.left;
+                            let top = out_desc.DesktopCoordinates.top;
+                            let width = (out_desc.DesktopCoordinates.right - left).max(0) as u32;
+                            let height = (out_desc.DesktopCoordinates.bottom - top).max(0) as u32;
                             results.push(DxgiOutputInfo {
                                 adapter_index: adapter_idx,
                                 output_index: output_idx,
@@ -247,6 +310,8 @@ mod windows_impl {
                                 vendor_id: adapter_desc.VendorId,
                                 device_id: adapter_desc.DeviceId,
                                 output_name,
+                                left,
+                                top,
                                 width,
                                 height,
                                 attached_to_desktop: out_desc.AttachedToDesktop.as_bool(),
@@ -271,11 +336,15 @@ mod windows_impl {
     }
 
     impl DxgiCapturerInner {
-        pub fn create(prefer_virtual: bool) -> Result<Self, CaptureError> {
+        pub fn create(
+            prefer_virtual: bool,
+            target_output_name: Option<&str>,
+        ) -> Result<Self, CaptureError> {
             let outputs = enumerate_dxgi_outputs_live()?;
-            let chosen = select_capture_output(&outputs, prefer_virtual)
-                .cloned()
-                .ok_or(CaptureError::NoOutputFound)?;
+            let chosen =
+                select_capture_output_with_target(&outputs, prefer_virtual, target_output_name)
+                    .cloned()
+                    .ok_or(CaptureError::NoOutputFound)?;
 
             unsafe {
                 let factory: IDXGIFactory1 = CreateDXGIFactory1()
@@ -326,7 +395,11 @@ mod windows_impl {
             }
         }
 
-        pub fn acquire_frame_once(&mut self, timeout_ms: u32) -> Result<CapturedFrame, CaptureError> {
+        pub fn acquire_frame_once_into(
+            &mut self,
+            timeout_ms: u32,
+            bgra_out: &mut Vec<u8>,
+        ) -> Result<(u32, u32, i64), CaptureError> {
             unsafe {
                 let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
                 let mut resource = None;
@@ -346,7 +419,14 @@ mod windows_impl {
                     }
                 }
 
-                let res = (|| -> Result<CapturedFrame, CaptureError> {
+                // Skip pure cursor/metadata updates with no presented desktop image
+                // (especially right after DuplicateOutput, where the texture can be uninitialized/black).
+                if frame_info.LastPresentTime == 0 && frame_info.AccumulatedFrames == 0 {
+                    let _ = self.duplication.ReleaseFrame();
+                    return Err(CaptureError::Timeout);
+                }
+
+                let res = (|| -> Result<(u32, u32, i64), CaptureError> {
                     let res = resource.ok_or_else(|| {
                         CaptureError::Dxgi("AcquireNextFrame returned no resource".into())
                     })?;
@@ -384,21 +464,24 @@ mod windows_impl {
                     let width = desc.Width as usize;
                     let height = desc.Height as usize;
                     let row_bytes = width * 4;
-                    let mut bgra = vec![0u8; row_bytes * height];
+                    let total_bytes = row_bytes * height;
+                    if bgra_out.len() != total_bytes {
+                        bgra_out.resize(total_bytes, 0);
+                    }
                     let src_ptr = mapped.pData as *const u8;
                     let pitch = mapped.RowPitch as usize;
-                    for y in 0..height {
-                        let src = std::slice::from_raw_parts(src_ptr.add(y * pitch), row_bytes);
-                        bgra[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(src);
+                    if pitch == row_bytes {
+                        let src = std::slice::from_raw_parts(src_ptr, total_bytes);
+                        bgra_out.copy_from_slice(src);
+                    } else {
+                        for y in 0..height {
+                            let src = std::slice::from_raw_parts(src_ptr.add(y * pitch), row_bytes);
+                            bgra_out[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(src);
+                        }
                     }
                     self.context.Unmap(&staging, 0);
 
-                    Ok(CapturedFrame {
-                        width: desc.Width,
-                        height: desc.Height,
-                        timestamp_100ns: frame_info.LastPresentTime,
-                        bgra_data: bgra,
-                    })
+                    Ok((desc.Width, desc.Height, frame_info.LastPresentTime))
                 })();
 
                 let _ = self.duplication.ReleaseFrame();
@@ -452,6 +535,8 @@ mod tests {
                 vendor_id: 0x1002,
                 device_id: 0x73DF,
                 output_name: r"\\.\DISPLAY1".into(),
+                left: 0,
+                top: 0,
                 width: 2560,
                 height: 1440,
                 attached_to_desktop: true,
@@ -464,6 +549,8 @@ mod tests {
                 vendor_id: 0,
                 device_id: 0,
                 output_name: r"\\.\DISPLAY2".into(),
+                left: 2560,
+                top: 0,
                 width: 2560,
                 height: 1440,
                 attached_to_desktop: true,

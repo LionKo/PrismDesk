@@ -1,10 +1,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { KeyRound, Keyboard, Power, Radio, ShieldCheck, X } from "lucide-react";
+import {
+  AlertCircle,
+  FileText,
+  KeyRound,
+  Loader2,
+  Power,
+  RefreshCw,
+  RotateCcw,
+  ShieldCheck,
+  Undo2,
+  X,
+} from "lucide-react";
 import type {
   ActiveSession,
   AppConfig,
   DevicePresetOverride,
-  DiagnosticCategory,
   PairedHost,
   PendingPairRequest,
   PreflightReport,
@@ -30,6 +40,7 @@ import {
   listPairedHosts,
   openTailscaleLogin,
   pingTailscalePeer,
+  remotePowerAction,
   revokePairedHost,
   runPreflightDiagnostics,
   setHostAutoPairSameTailnet,
@@ -38,17 +49,52 @@ import {
   stopHostService,
   updateAppConfig,
 } from "./lib/tauri";
-import { TopBar } from "./components/TopBar";
-import { HealthStrip } from "./components/HealthStrip";
-import { ThisPcBar } from "./components/ThisPcBar";
-import { DiagnosticsDrawer } from "./components/DiagnosticsDrawer";
-import { DeviceGallery } from "./components/DeviceGallery";
+import { Sidebar, type NavTab, type ThemeMode } from "./components/Sidebar";
+import { DevicesView } from "./components/DevicesView";
+import { HostView } from "./components/HostView";
+import { DiagnosticsView } from "./components/DiagnosticsView";
+import {
+  SettingsView,
+  type SettingsSubTab,
+} from "./components/SettingsView";
 import { AdvancedSettingsDrawer } from "./components/AdvancedSettingsDrawer";
 import { PairingModal } from "./components/PairingModal";
 import { IncomingPairModal } from "./components/IncomingPairModal";
-import { HostSettingsDrawer } from "./components/HostSettingsDrawer";
 import { ShortcutModal } from "./components/ShortcutModal";
-import { LogCenterDrawer } from "./components/LogCenterDrawer";
+import {
+  RemotePowerModal,
+  type RemotePowerTarget,
+  type SelectablePowerAction,
+} from "./components/RemotePowerModal";
+
+type ToastKind = "info" | "success" | "error";
+
+interface ToastState {
+  message: string;
+  kind: ToastKind;
+}
+
+interface ConnectionErrorState {
+  hostIp: string;
+  hostName: string;
+  message: string;
+}
+
+interface PendingPowerUndoState {
+  hostIp: string;
+  hostName: string;
+  action: "shutdown" | "reboot";
+  remainingSecs: number;
+  cancelling: boolean;
+}
+
+function getInitialTheme(): ThemeMode {
+  try {
+    return localStorage.getItem("prismdesk-theme") === "dark" ? "dark" : "light";
+  } catch {
+    return "light";
+  }
+}
 
 function buildOptionsFromPreset(
   peer: TailscalePeer,
@@ -93,31 +139,94 @@ function isCustomizedAgainstPreset(
   );
 }
 
+function buildOverrideDiff(
+  options: StreamLaunchOptions,
+  preset: QualityPreset | undefined
+): DevicePresetOverride {
+  if (!preset) {
+    return {
+      preset: options.preset,
+      bitrate_kbps: options.bitrate_kbps,
+      codec: options.codec,
+      hdr: options.hdr,
+      yuv444: options.yuv444,
+      vsync: options.vsync,
+      frame_pacing: options.frame_pacing,
+      window_mode: options.window_mode,
+      absolute_mouse: options.absolute_mouse,
+      capture_sys_keys: options.capture_sys_keys,
+    };
+  }
+  return {
+    preset: options.preset,
+    bitrate_kbps:
+      options.bitrate_kbps !== preset.bitrate_kbps ? options.bitrate_kbps : null,
+    codec: options.codec !== preset.codec ? options.codec : null,
+    hdr: options.hdr !== preset.hdr ? options.hdr : null,
+    yuv444: options.yuv444 !== preset.yuv444 ? options.yuv444 : null,
+    vsync: options.vsync !== preset.vsync ? options.vsync : null,
+    frame_pacing:
+      options.frame_pacing !== preset.frame_pacing ? options.frame_pacing : null,
+    window_mode:
+      options.window_mode !== preset.window_mode ? options.window_mode : null,
+    absolute_mouse:
+      options.absolute_mouse !== preset.absolute_mouse
+        ? options.absolute_mouse
+        : null,
+    capture_sys_keys:
+      options.capture_sys_keys !== preset.capture_sys_keys
+        ? options.capture_sys_keys
+        : null,
+  };
+}
+
 const FALLBACK_PRESET: QualityPreset = {
   id: "office_1440p60",
-  name: "办公极清 1440p60",
-  tagline: "默认推荐 · 低延迟日常办公",
+  name: "办公极清 2K 60fps",
+  tagline: "原生 2560×1440 · 点对点锐利文字 · 默认推荐",
   description:
-    "2560×1440 @ 60fps，内置原生硬解 HEVC 8-bit (SDR)，1:1 绝对鼠标，默认窗口化。",
+    "2560×1440 @ 60fps，内置原生硬解 HEVC 8-bit (BT.709)，1:1 绝对鼠标，默认无边框全屏。",
   width: 2560,
   height: 1440,
   fps: 60,
-  bitrate_kbps: 35000,
+  bitrate_kbps: 40000,
   codec: "hevc",
   hdr: false,
   yuv444: false,
   vsync: false,
   frame_pacing: false,
-  window_mode: "windowed",
+  window_mode: "borderless",
   absolute_mouse: true,
   capture_sys_keys: false,
-  badges: ["内置原生引擎", "HEVC 8-bit (SDR)", "1:1 绝对鼠标", "窗口化"],
+  badges: ["默认推荐", "HEVC 8-bit SDR", "1:1 鼠标"],
   capability_note:
     "SDR 默认使用 HEVC 8-bit；开启 HDR 后启用 HEVC Main10 (10-bit)。",
   is_default: true,
 };
 
 export function App() {
+  // Navigation & Theme
+  const [activeTab, setActiveTab] = useState<NavTab>("devices");
+  const [settingsSubTab, setSettingsSubTab] =
+    useState<SettingsSubTab>("general");
+  const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
+
+  // Sync theme with <html class="dark"> & localStorage
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === "dark") {
+      root.classList.add("dark");
+    } else {
+      root.classList.remove("dark");
+    }
+    try {
+      localStorage.setItem("prismdesk-theme", theme);
+    } catch {
+      // ignore storage errors
+    }
+  }, [theme]);
+
+  // Backend Data State
   const [appConfig, setAppConfig] = useState<AppConfig | null>(null);
   const [tailscaleStatus, setTailscaleStatus] =
     useState<TailscaleStatus | null>(null);
@@ -129,6 +238,7 @@ export function App() {
   const [activeSessions, setActiveSessions] = useState<ActiveSession[]>([]);
   const [hostStatus, setHostStatus] = useState<UnifiedHostStatus | null>(null);
 
+  // Action Loading States
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [diagLoading, setDiagLoading] = useState(false);
   const [togglingService, setTogglingService] = useState(false);
@@ -146,49 +256,142 @@ export function App() {
     Record<string, StreamLaunchOptions>
   >({});
 
-  // Drawers & Modals
-  const [hostDrawerOpen, setHostDrawerOpen] = useState(false);
-  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
-  const [diagnosticsFocus, setDiagnosticsFocus] =
-    useState<DiagnosticCategory | null>(null);
-  const [logCenterOpen, setLogCenterOpen] = useState(false);
+  // Persistent Dismissible Connection Error Banner
+  const [connectionError, setConnectionError] =
+    useState<ConnectionErrorState | null>(null);
+
+  // Modals & Drawers
   const [advancedPeerIp, setAdvancedPeerIp] = useState<string | null>(null);
   const [pairingPeer, setPairingPeer] = useState<TailscalePeer | null>(null);
   const [reviewingPairRequest, setReviewingPairRequest] =
     useState<PendingPairRequest | null>(null);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
 
+  // Remote Power Modal + 5s Undo Countdown Toast
+  const [powerTarget, setPowerTarget] = useState<RemotePowerTarget | null>(null);
+  const [powerSubmitting, setPowerSubmitting] = useState(false);
+  const [powerUndoToast, setPowerUndoToast] =
+    useState<PendingPowerUndoState | null>(null);
+
   // Subtle Toast
-  const [toast, setToast] = useState<string | null>(null);
+  const [toast, setToast] = useState<ToastState | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
-  const notify = useCallback((message: string) => {
-    setToast(message);
+  // Config write serialization & debouncing refs
+  const appConfigRef = useRef<AppConfig | null>(null);
+  appConfigRef.current = appConfig;
+  const pendingPatchRef = useRef<Partial<AppConfig> | null>(null);
+  const pendingSuccessMsgRef = useRef<string | null>(null);
+  const configFlushTimerRef = useRef<number | null>(null);
+  const configWriteChainRef = useRef<Promise<void>>(Promise.resolve());
+  const configDirtyRef = useRef(false);
+
+  // Refresh sequence guard against out-of-order async responses
+  const refreshSeqRef = useRef(0);
+  const fastPollInFlightRef = useRef(false);
+  const slowPollInFlightRef = useRef(false);
+
+  const notify = useCallback((message: string, kind: ToastKind = "info") => {
+    setToast({ message, kind });
     if (toastTimerRef.current !== null) {
       window.clearTimeout(toastTimerRef.current);
     }
-    toastTimerRef.current = window.setTimeout(() => {
-      setToast(null);
-      toastTimerRef.current = null;
-    }, 3400);
+    toastTimerRef.current = window.setTimeout(
+      () => {
+        setToast(null);
+        toastTimerRef.current = null;
+      },
+      kind === "error" ? 5000 : 3200
+    );
   }, []);
 
-  const persistConfigPatch = useCallback(
-    async (patch: Partial<AppConfig>, successMsg?: string) => {
-      if (!appConfig) return;
-      const next: AppConfig = { ...appConfig, ...patch };
-      setAppConfig(next);
-      try {
-        const saved = await updateAppConfig(next);
-        setAppConfig(saved);
-        if (successMsg) notify(successMsg);
-      } catch (err) {
+  const flushPendingConfigPatch = useCallback(() => {
+    const patch = pendingPatchRef.current;
+    const successMsg = pendingSuccessMsgRef.current;
+    pendingPatchRef.current = null;
+    pendingSuccessMsgRef.current = null;
+
+    if (!patch) return;
+
+    configWriteChainRef.current = configWriteChainRef.current
+      .then(async () => {
+        const base = appConfigRef.current;
+        if (!base) return;
+        const merged: AppConfig = {
+          ...base,
+          ...patch,
+          device_presets: patch.device_presets
+            ? { ...base.device_presets, ...patch.device_presets }
+            : base.device_presets,
+        };
+        const saved = await updateAppConfig(merged);
+        if (!pendingPatchRef.current) {
+          configDirtyRef.current = false;
+          appConfigRef.current = saved;
+          setAppConfig(saved);
+        }
+        if (successMsg) {
+          notify(successMsg, "success");
+        }
+      })
+      .catch((err) => {
+        if (!pendingPatchRef.current) {
+          configDirtyRef.current = false;
+        }
         notify(
-          `保存配置失败：${err instanceof Error ? err.message : String(err)}`
+          `保存配置失败：${err instanceof Error ? err.message : String(err)}`,
+          "error"
         );
+      });
+  }, [notify]);
+
+  const persistConfigPatch = useCallback(
+    (patch: Partial<AppConfig>, successMsg?: string, debounceMs = 0) => {
+      const current = appConfigRef.current;
+      if (!current) return;
+
+      const optimistic: AppConfig = {
+        ...current,
+        ...patch,
+        device_presets: patch.device_presets
+          ? { ...current.device_presets, ...patch.device_presets }
+          : current.device_presets,
+      };
+      appConfigRef.current = optimistic;
+      setAppConfig(optimistic);
+      configDirtyRef.current = true;
+
+      const prevQueued = pendingPatchRef.current ?? {};
+      pendingPatchRef.current = {
+        ...prevQueued,
+        ...patch,
+        device_presets:
+          prevQueued.device_presets || patch.device_presets
+            ? {
+                ...(prevQueued.device_presets ?? {}),
+                ...(patch.device_presets ?? {}),
+              }
+            : undefined,
+      };
+      if (successMsg) {
+        pendingSuccessMsgRef.current = successMsg;
+      }
+
+      if (configFlushTimerRef.current !== null) {
+        window.clearTimeout(configFlushTimerRef.current);
+        configFlushTimerRef.current = null;
+      }
+
+      if (debounceMs > 0) {
+        configFlushTimerRef.current = window.setTimeout(() => {
+          configFlushTimerRef.current = null;
+          flushPendingConfigPatch();
+        }, debounceMs);
+      } else {
+        flushPendingConfigPatch();
       }
     },
-    [appConfig, notify]
+    [flushPendingConfigPatch]
   );
 
   const refreshDiagnostics = useCallback(
@@ -199,7 +402,8 @@ export function App() {
         setPreflightReport(report);
       } catch (err) {
         notify(
-          `只读体检失败：${err instanceof Error ? err.message : String(err)}`
+          `网络体检失败：${err instanceof Error ? err.message : String(err)}`,
+          "error"
         );
       } finally {
         setDiagLoading(false);
@@ -209,6 +413,7 @@ export function App() {
   );
 
   const refreshAll = useCallback(async () => {
+    const seq = ++refreshSeqRef.current;
     setIsRefreshing(true);
     setDiagLoading(true);
     try {
@@ -224,44 +429,136 @@ export function App() {
       ] = await Promise.all([
         getAppConfig().catch(() => null),
         getTailscaleStatus(),
-        listPairedHosts().catch(() => [] as PairedHost[]),
+        listPairedHosts().catch(() => null),
         runPreflightDiagnostics().catch(() => null),
         getQualityPresets().catch(() => [FALLBACK_PRESET]),
         getShortcutCheatsheet().catch(() => [] as ShortcutItem[]),
-        getActiveSessions().catch(() => [] as ActiveSession[]),
+        getActiveSessions().catch(() => null),
         getUnifiedHostStatus().catch(() => null),
       ]);
 
-      if (cfg) {
+      if (seq !== refreshSeqRef.current) return;
+
+      if (cfg && !configDirtyRef.current) {
+        appConfigRef.current = cfg;
         setAppConfig(cfg);
       }
       setTailscaleStatus(ts);
-      setPairedHosts(paired);
+      if (paired) setPairedHosts(paired);
       if (diag) setPreflightReport(diag);
       if (loadedPresets.length > 0) setPresets(loadedPresets);
       setShortcuts(loadedShortcuts);
-      setActiveSessions(sessions);
+      if (sessions) setActiveSessions(sessions);
       if (host) setHostStatus(host);
     } catch (err) {
-      notify(
-        `状态刷新失败：${err instanceof Error ? err.message : String(err)}`
-      );
+      if (seq === refreshSeqRef.current) {
+        notify(
+          `状态刷新失败：${err instanceof Error ? err.message : String(err)}`,
+          "error"
+        );
+      }
     } finally {
-      setIsRefreshing(false);
-      setDiagLoading(false);
+      if (seq === refreshSeqRef.current) {
+        setIsRefreshing(false);
+        setDiagLoading(false);
+      }
     }
   }, [notify]);
 
+  // Initial load + cleanup
   useEffect(() => {
     refreshAll();
     return () => {
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
       }
+      if (configFlushTimerRef.current !== null) {
+        window.clearTimeout(configFlushTimerRef.current);
+      }
     };
   }, [refreshAll]);
 
-  // Merge paired hosts from unified prismdesk.json with tailscale peers
+  // Visibility-aware live polling (3s fast / 15s slow)
+  useEffect(() => {
+    let disposed = false;
+
+    const pollFast = async () => {
+      if (disposed || document.hidden || fastPollInFlightRef.current) return;
+      fastPollInFlightRef.current = true;
+      try {
+        const [sessions, host] = await Promise.all([
+          getActiveSessions().catch(() => null),
+          getUnifiedHostStatus().catch(() => null),
+        ]);
+        if (disposed) return;
+        if (sessions) setActiveSessions(sessions);
+        if (host) setHostStatus(host);
+      } finally {
+        fastPollInFlightRef.current = false;
+      }
+    };
+
+    const pollSlow = async () => {
+      if (disposed || document.hidden || slowPollInFlightRef.current) return;
+      slowPollInFlightRef.current = true;
+      try {
+        const [ts, paired, cfg] = await Promise.all([
+          getTailscaleStatus().catch(() => null),
+          listPairedHosts().catch(() => null),
+          configDirtyRef.current
+            ? Promise.resolve(null)
+            : getAppConfig().catch(() => null),
+        ]);
+        if (disposed) return;
+        if (ts) setTailscaleStatus(ts);
+        if (paired) setPairedHosts(paired);
+        if (cfg && !configDirtyRef.current) {
+          appConfigRef.current = cfg;
+          setAppConfig(cfg);
+        }
+      } finally {
+        slowPollInFlightRef.current = false;
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (!document.hidden) {
+        pollFast();
+        pollSlow();
+      }
+    };
+
+    const fastTimer = window.setInterval(pollFast, 3000);
+    const slowTimer = window.setInterval(pollSlow, 15000);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
+    return () => {
+      disposed = true;
+      window.clearInterval(fastTimer);
+      window.clearInterval(slowTimer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, []);
+
+  // Countdown tick for Remote Shutdown / Reboot Undo Toast
+  useEffect(() => {
+    if (!powerUndoToast || powerUndoToast.cancelling) return;
+    if (powerUndoToast.remainingSecs <= 0) {
+      setPowerUndoToast(null);
+      refreshAll();
+      return;
+    }
+
+    const timer = window.setTimeout(() => {
+      setPowerUndoToast((prev) =>
+        prev ? { ...prev, remainingSecs: prev.remainingSecs - 1 } : null
+      );
+    }, 1000);
+
+    return () => window.clearTimeout(timer);
+  }, [powerUndoToast, refreshAll]);
+
+  // Merge paired hosts with Tailscale peers
   const mergedTailscaleStatus = useMemo<TailscaleStatus | null>(() => {
     if (!tailscaleStatus) return null;
     const pairedIpSet = new Set(pairedHosts.map((h) => h.host_ip));
@@ -301,28 +598,24 @@ export function App() {
   );
 
   const persistPeerOverride = useCallback(
-    (hostIp: string, nextOptions: StreamLaunchOptions) => {
-      if (!appConfig) return;
-      const override: DevicePresetOverride = {
-        preset: nextOptions.preset,
-        bitrate_kbps: nextOptions.bitrate_kbps,
-        codec: nextOptions.codec,
-        hdr: nextOptions.hdr,
-        yuv444: nextOptions.yuv444,
-        vsync: nextOptions.vsync,
-        frame_pacing: nextOptions.frame_pacing,
-        window_mode: nextOptions.window_mode,
-        absolute_mouse: nextOptions.absolute_mouse,
-        capture_sys_keys: nextOptions.capture_sys_keys,
-      };
-      persistConfigPatch({
-        device_presets: {
-          ...appConfig.device_presets,
-          [hostIp]: override,
+    (
+      hostIp: string,
+      nextOptions: StreamLaunchOptions,
+      debounceMs = 250
+    ) => {
+      const basePreset = presets.find((p) => p.id === nextOptions.preset);
+      const override = buildOverrideDiff(nextOptions, basePreset);
+      persistConfigPatch(
+        {
+          device_presets: {
+            [hostIp]: override,
+          },
         },
-      });
+        undefined,
+        debounceMs
+      );
     },
-    [appConfig, persistConfigPatch]
+    [presets, persistConfigPatch]
   );
 
   const handleSelectPreset = useCallback(
@@ -333,9 +626,10 @@ export function App() {
         ...prev,
         [peer.tailscale_ip]: built,
       }));
-      persistPeerOverride(peer.tailscale_ip, built);
+      persistPeerOverride(peer.tailscale_ip, built, 0);
+      notify(`已切换「${peer.hostname}」为 ${preset.name.split(" ")[0]}`, "info");
     },
-    [presets, defaultPreset, persistPeerOverride]
+    [presets, defaultPreset, persistPeerOverride, notify]
   );
 
   const handlePingPeer = useCallback(
@@ -363,17 +657,19 @@ export function App() {
           };
         });
         if (res.reachable && res.tailscale_rtt_ms !== null) {
+          const routeLabel =
+            res.connection_type === "direct" ? "直连" : "中转";
           notify(
-            `${peer.hostname} Tailscale RTT: ${res.tailscale_rtt_ms.toFixed(
-              1
-            )} ms (${res.connection_type})`
+            `${peer.hostname} 延迟 ${res.tailscale_rtt_ms.toFixed(1)} ms (${routeLabel})`,
+            "success"
           );
         } else {
-          notify(res.error ?? `无法 Ping 通 ${peer.hostname}`);
+          notify(res.error ?? `无法 Ping 通 ${peer.hostname}`, "error");
         }
       } catch (err) {
         notify(
-          `Ping 失败：${err instanceof Error ? err.message : String(err)}`
+          `测速失败：${err instanceof Error ? err.message : String(err)}`,
+          "error"
         );
       } finally {
         setPingingIps((prev) => ({ ...prev, [ip]: false }));
@@ -387,32 +683,45 @@ export function App() {
       const ip = peer.tailscale_ip;
       const wasPaired = peer.paired;
       const options = getOptionsForPeer(peer);
+      setConnectionError((prev) => (prev?.hostIp === ip ? null : prev));
       setConnectingIps((prev) => ({ ...prev, [ip]: true }));
       try {
         const session = await connectNativeSession(options);
+        setConnectionError(null);
         setActiveSessions((prev) => [
           ...prev.filter((s) => s.host_ip !== ip),
           session,
         ]);
-        if (!wasPaired) {
-          const [refreshedPaired, refreshedTs] = await Promise.all([
-            listPairedHosts().catch(() => null),
-            getTailscaleStatus().catch(() => null),
-          ]);
-          if (refreshedPaired) setPairedHosts(refreshedPaired);
-          if (refreshedTs) setTailscaleStatus(refreshedTs);
-          notify(
-            `已自动完成免 PIN 配对并连接 ${peer.hostname}（${options.width}×${options.height}@${options.fps}fps）`
-          );
-        } else {
-          notify(
-            `已建立 ${peer.hostname} 原生串流连接（${options.width}×${options.height}@${options.fps}fps）`
-          );
+
+        const [refreshedPaired, refreshedCfg, refreshedTs] = await Promise.all([
+          listPairedHosts().catch(() => null),
+          configDirtyRef.current
+            ? Promise.resolve(null)
+            : getAppConfig().catch(() => null),
+          !wasPaired
+            ? getTailscaleStatus().catch(() => null)
+            : Promise.resolve(null),
+        ]);
+        if (refreshedPaired) setPairedHosts(refreshedPaired);
+        if (refreshedCfg && !configDirtyRef.current) {
+          appConfigRef.current = refreshedCfg;
+          setAppConfig(refreshedCfg);
         }
-      } catch (err) {
+        if (refreshedTs) setTailscaleStatus(refreshedTs);
+
         notify(
-          `启动连接失败：${err instanceof Error ? err.message : String(err)}`
+          !wasPaired
+            ? `已自动配对并连接 ${peer.hostname}`
+            : `已连接 ${peer.hostname}（${options.height}p · ${options.fps}fps）`,
+          "success"
         );
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        setConnectionError({
+          hostIp: ip,
+          hostName: peer.hostname,
+          message,
+        });
       } finally {
         setConnectingIps((prev) => ({ ...prev, [ip]: false }));
       }
@@ -426,10 +735,11 @@ export function App() {
       try {
         await disconnectNativeSession(hostIp);
         setActiveSessions((prev) => prev.filter((s) => s.host_ip !== hostIp));
-        notify("已断开本地原生串流会话（远端桌面与应用继续运行）");
+        notify("已断开本地串流会话（远端桌面保持运行）");
       } catch (err) {
         notify(
-          `断开会话失败：${err instanceof Error ? err.message : String(err)}`
+          `断开会话失败：${err instanceof Error ? err.message : String(err)}`,
+          "error"
         );
       } finally {
         setDisconnectingIps((prev) => ({ ...prev, [hostIp]: false }));
@@ -444,7 +754,8 @@ export function App() {
       notify(msg || "已唤起官方 Tailscale 登录界面");
     } catch (err) {
       notify(
-        `唤起 Tailscale 失败：${err instanceof Error ? err.message : String(err)}`
+        `唤起 Tailscale 失败：${err instanceof Error ? err.message : String(err)}`,
+        "error"
       );
     }
   }, [notify]);
@@ -452,10 +763,11 @@ export function App() {
   const handleHideToTray = useCallback(async () => {
     try {
       await hideToTray();
-      notify("PrismDesk 已最小化到系统托盘，单击托盘图标可随时恢复");
+      notify("PrismDesk 已最小化到系统托盘");
     } catch (err) {
       notify(
-        `隐藏到托盘失败：${err instanceof Error ? err.message : String(err)}`
+        `隐藏到托盘失败：${err instanceof Error ? err.message : String(err)}`,
+        "error"
       );
     }
   }, [notify]);
@@ -463,24 +775,10 @@ export function App() {
   const handleSetAllowRemoteControl = useCallback(
     async (enabled: boolean) => {
       setTogglingService(true);
+      const prevAllowed = appConfigRef.current?.allow_remote_control ?? !enabled;
       try {
-        if (appConfig) {
-          const nextConfig: AppConfig = {
-            ...appConfig,
-            allow_remote_control: enabled,
-          };
-          setAppConfig(nextConfig);
-          try {
-            const saved = await updateAppConfig(nextConfig);
-            setAppConfig(saved);
-          } catch (cfgErr) {
-            notify(
-              `保存远控开关配置失败：${
-                cfgErr instanceof Error ? cfgErr.message : String(cfgErr)
-              }`
-            );
-          }
-        }
+        persistConfigPatch({ allow_remote_control: enabled });
+        await configWriteChainRef.current;
 
         const updated = enabled
           ? await startHostService()
@@ -489,32 +787,39 @@ export function App() {
         if (enabled) {
           notify(
             updated.service_running
-              ? "已允许远程控制本机并启动 PrismDeskService"
+              ? "已开启远程控制本机"
               : updated.legacy_conflict
-                ? "已开启开关，但检测到旧版服务占用端口，请在本机被控详情查看"
-                : "已开启远控开关，被控服务正在就绪"
+                ? "已开启开关，但检测到端口冲突，请在「本机被控」查看"
+                : "已开启远控开关，被控服务正在就绪",
+            updated.service_running ? "success" : "info"
           );
         } else {
-          notify("已关闭远程控制本机（仅控制其他设备），并恢复物理显示器");
+          notify("已关闭远程控制本机");
         }
         refreshDiagnostics();
       } catch (err) {
+        const actualStatus = await getUnifiedHostStatus().catch(() => null);
+        if (actualStatus) {
+          setHostStatus(actualStatus);
+          const reconciled = actualStatus.service_running;
+          if (reconciled !== enabled) {
+            persistConfigPatch({ allow_remote_control: reconciled });
+          }
+        } else {
+          persistConfigPatch({ allow_remote_control: prevAllowed });
+        }
         notify(
           `切换远程控制本机状态失败：${
             err instanceof Error ? err.message : String(err)
-          }`
+          }`,
+          "error"
         );
       } finally {
         setTogglingService(false);
       }
     },
-    [appConfig, notify, refreshDiagnostics]
+    [notify, persistConfigPatch, refreshDiagnostics]
   );
-
-  const handleToggleHostService = useCallback(async () => {
-    const running = Boolean(hostStatus?.service_running);
-    await handleSetAllowRemoteControl(!running);
-  }, [hostStatus, handleSetAllowRemoteControl]);
 
   const handleTogglePrivacy = useCallback(
     async (enabled: boolean) => {
@@ -523,13 +828,13 @@ export function App() {
         const updated = await setHostPrivacyMode(enabled);
         setHostStatus(updated);
         notify(
-          enabled
-            ? "已开启物理屏防窥黑屏模式"
-            : "已关闭物理屏防窥黑屏模式"
+          enabled ? "已开启物理屏防窥黑屏" : "已关闭物理屏防窥黑屏",
+          "success"
         );
       } catch (err) {
         notify(
-          `切换防窥模式失败：${err instanceof Error ? err.message : String(err)}`
+          `切换防窥模式失败：${err instanceof Error ? err.message : String(err)}`,
+          "error"
         );
       } finally {
         setTogglingPrivacy(false);
@@ -544,24 +849,26 @@ export function App() {
       try {
         const updated = await setHostAutoPairSameTailnet(enabled);
         setHostStatus(updated);
-        setAppConfig((prev) =>
-          prev
+        setAppConfig((prev) => {
+          const next = prev
             ? {
                 ...prev,
                 auto_pair_same_tailnet: updated.auto_pair_same_tailnet,
               }
-            : prev
-        );
+            : prev;
+          appConfigRef.current = next;
+          return next;
+        });
         notify(
           enabled
-            ? "已开启 Tailscale 同账号免 PIN 自动配对"
-            : "已关闭同账号免 PIN（新控制端需通过 PIN 审批）"
+            ? "已开启同账号免密配对"
+            : "已关闭免密配对（新设备需输入 PIN 审批）",
+          "success"
         );
       } catch (err) {
         notify(
-          `切换同账号免 PIN 失败：${
-            err instanceof Error ? err.message : String(err)
-          }`
+          `切换免密配对失败：${err instanceof Error ? err.message : String(err)}`,
+          "error"
         );
       } finally {
         setTogglingAutoPair(false);
@@ -574,16 +881,88 @@ export function App() {
     async (hostIp: string) => {
       try {
         await revokePairedHost(hostIp);
-        notify(`已撤销 ${hostIp} 的配对授权`);
+        notify(`已撤销 ${hostIp} 的配对授权`, "success");
         await refreshAll();
       } catch (err) {
         notify(
-          `撤销授权失败：${err instanceof Error ? err.message : String(err)}`
+          `撤销授权失败：${err instanceof Error ? err.message : String(err)}`,
+          "error"
         );
       }
     },
     [notify, refreshAll]
   );
+
+  // Requirement 3: Remote Power Control handlers
+  const handleConfirmRemotePower = useCallback(
+    async (
+      hostIp: string,
+      hostName: string,
+      action: SelectablePowerAction
+    ) => {
+      setPowerSubmitting(true);
+      try {
+        const result = await remotePowerAction(hostIp, action);
+        if (!result.accepted) {
+          notify(result.message || "远端设备拒绝了电源指令", "error");
+          return;
+        }
+
+        setPowerTarget(null);
+
+        if (action === "shutdown" || action === "reboot") {
+          const delay = result.delay_secs > 0 ? result.delay_secs : 5;
+          setPowerUndoToast({
+            hostIp,
+            hostName,
+            action,
+            remainingSecs: delay,
+            cancelling: false,
+          });
+        } else {
+          notify(result.message || `已立即锁定 ${hostName} 的屏幕`, "success");
+        }
+      } catch (err) {
+        notify(
+          `远端电源指令失败：${err instanceof Error ? err.message : String(err)}`,
+          "error"
+        );
+      } finally {
+        setPowerSubmitting(false);
+      }
+    },
+    [notify]
+  );
+
+  const handleCancelScheduledPower = useCallback(async () => {
+    if (!powerUndoToast || powerUndoToast.cancelling) return;
+    const { hostIp, hostName, action } = powerUndoToast;
+    setPowerUndoToast((prev) => (prev ? { ...prev, cancelling: true } : null));
+    try {
+      const res = await remotePowerAction(hostIp, "cancel_shutdown");
+      setPowerUndoToast(null);
+      if (res.accepted) {
+        notify(
+          res.message ||
+            `已取消 ${hostName} 的${action === "shutdown" ? "关机" : "重启"}计划`,
+          "success"
+        );
+      } else {
+        notify(res.message || "未能取消计划关机，可能已开始执行", "error");
+      }
+    } catch (err) {
+      setPowerUndoToast(null);
+      notify(
+        `取消关机失败：${err instanceof Error ? err.message : String(err)}`,
+        "error"
+      );
+    }
+  }, [powerUndoToast, notify]);
+
+  const handleJumpToLogs = useCallback(() => {
+    setSettingsSubTab("logs");
+    setActiveTab("settings");
+  }, []);
 
   const advancedPeer = useMemo(
     () =>
@@ -598,219 +977,250 @@ export function App() {
     ? presets.find((p) => p.id === advancedOptions.preset) ?? defaultPreset
     : null;
 
+  const errorPeer = useMemo(
+    () =>
+      connectionError
+        ? mergedTailscaleStatus?.peers.find(
+            (p) => p.tailscale_ip === connectionError.hostIp
+          ) ?? null
+        : null,
+    [connectionError, mergedTailscaleStatus]
+  );
+
   const pendingPairs = hostStatus?.pending_pair_requests ?? [];
   const isDemoMode = !isTauriRuntime();
 
   return (
-    <div className="flex min-h-screen flex-col bg-[#0B0E14] text-slate-100">
-      <TopBar
+    <div className="flex h-screen w-screen overflow-hidden bg-[#F6F8FB] text-slate-900 dark:bg-[#0F1117] dark:text-slate-100">
+      {/* Left Sidebar Rail */}
+      <Sidebar
+        activeTab={activeTab}
+        onSelectTab={(tab) => {
+          setActiveTab(tab);
+          if (tab === "settings") {
+            setSettingsSubTab("general");
+          }
+        }}
         tailscaleStatus={mergedTailscaleStatus}
+        hostStatus={hostStatus}
+        preflightReport={preflightReport}
+        theme={theme}
+        onToggleTheme={() =>
+          setTheme((prev) => (prev === "light" ? "dark" : "light"))
+        }
         isRefreshing={isRefreshing}
         onRefresh={refreshAll}
         onOpenTailscaleLogin={handleOpenTailscaleLogin}
-        onOpenShortcuts={() => setShortcutsOpen(true)}
-        onOpenLogCenter={() => setLogCenterOpen(true)}
-        onHideToTray={handleHideToTray}
         isDemoMode={isDemoMode}
       />
 
-      <main className="mx-auto flex w-full max-w-[1400px] flex-1 flex-col gap-5 px-4 py-5 sm:px-6">
-        {/* Compact Read-Only Health Strip */}
-        <HealthStrip
-          report={preflightReport}
-          loading={diagLoading}
-          onOpenDiagnostics={(category) => {
-            setDiagnosticsFocus(category ?? null);
-            setDiagnosticsOpen(true);
-          }}
-        />
+      {/* Main Content Workspace */}
+      <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+        <div className="flex-1 overflow-y-auto px-6 py-6 lg:px-8">
+          <div className="mx-auto max-w-[1160px] space-y-5">
+            {/* Global Incoming Pair Request Banner (non-intrusive, visible from any tab) */}
+            {pendingPairs.length > 0 && activeTab !== "host" && (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50/90 px-4 py-2.5 dark:border-amber-500/30 dark:bg-amber-500/10">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <KeyRound className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <span className="font-semibold text-amber-900 dark:text-amber-200">
+                    收到来自「{pendingPairs[0].client_name}」的配对请求
+                  </span>
+                  <span className="tabular-metric rounded-md bg-white/80 px-2 py-0.5 font-mono text-[11px] font-medium text-slate-700 dark:bg-black/30 dark:text-slate-200">
+                    {pendingPairs[0].client_ip}
+                  </span>
+                  {pendingPairs.length > 1 && (
+                    <span className="text-[11px] text-amber-700/80 dark:text-amber-300/80">
+                      +{pendingPairs.length - 1} 条待审批
+                    </span>
+                  )}
+                </div>
 
-        {/* In-App Incoming Pair Request Banner */}
-        {pendingPairs.length > 0 && (
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-400/35 bg-gradient-to-r from-amber-500/[0.11] via-[#111622]/90 to-[#111622]/90 px-4 py-3">
-            <div className="flex flex-wrap items-center gap-2.5 text-xs">
-              <KeyRound className="h-4 w-4 shrink-0 text-amber-400" />
-              <span className="font-semibold text-amber-200">
-                收到来自「{pendingPairs[0].client_name}」的应用内配对请求
-              </span>
-              <span className="tabular-metric rounded bg-black/35 px-1.5 py-0.5 text-[11px] text-cyan-200">
-                {pendingPairs[0].client_ip}
-              </span>
-              {pendingPairs.length > 1 && (
-                <span className="text-[11px] text-amber-300/80">
-                  （另有 {pendingPairs.length - 1} 条待审批）
-                </span>
-              )}
-            </div>
-
-            <button
-              type="button"
-              onClick={() => setReviewingPairRequest(pendingPairs[0])}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-3.5 py-1.5 text-xs font-semibold text-slate-950 transition hover:bg-amber-300"
-            >
-              <ShieldCheck className="h-3.5 w-3.5" />
-              <span>立即核对并审批</span>
-            </button>
-          </div>
-        )}
-
-        {/* Active Native Sessions Banner */}
-        {activeSessions.length > 0 && (
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-cyan-400/30 bg-gradient-to-r from-cyan-400/[0.1] via-[#111622]/90 to-[#111622]/90 px-4 py-3 shadow-[0_0_28px_-12px_rgba(34,211,238,0.45)]">
-            <div className="flex flex-wrap items-center gap-3">
-              <div className="flex items-center gap-2 text-xs font-semibold text-cyan-200">
-                <Radio className="h-4 w-4 animate-pulse text-cyan-400" />
-                <span>活跃原生串流会话</span>
-              </div>
-              {activeSessions.map((session) => (
-                <div
-                  key={session.session_id}
-                  className="flex flex-wrap items-center gap-2 rounded-xl border border-white/[0.08] bg-[#0B0E14]/75 px-3 py-1.5 text-xs"
+                <button
+                  type="button"
+                  onClick={() => setReviewingPairRequest(pendingPairs[0])}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-amber-500 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-amber-600 dark:bg-amber-400 dark:text-slate-950 dark:hover:bg-amber-300"
                 >
-                  <span className="font-semibold text-slate-100">
-                    {session.host_name}
-                  </span>
-                  <span className="tabular-metric text-[11px] text-slate-400">
-                    {session.host_ip} · {session.width}×{session.height}@
-                    {session.fps}
-                  </span>
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                  <span>审批请求</span>
+                </button>
+              </div>
+            )}
+
+            {/* Dismissible Inline Connection Error Banner */}
+            {connectionError && (
+              <div
+                role="alert"
+                className="flex flex-wrap items-start justify-between gap-3 rounded-2xl border border-rose-200 bg-rose-50/90 px-4 py-3 dark:border-rose-500/30 dark:bg-rose-500/10"
+              >
+                <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="text-xs font-semibold text-rose-900 dark:text-rose-200">
+                      连接「{connectionError.hostName}」({connectionError.hostIp})
+                      失败
+                    </div>
+                    <p className="break-words text-xs leading-relaxed text-rose-700/90 dark:text-rose-200/85">
+                      {connectionError.message}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                  {errorPeer && errorPeer.online && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={Boolean(connectingIps[errorPeer.tailscale_ip])}
+                        onClick={() => handleConnectPeer(errorPeer)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-rose-300 bg-white px-2.5 py-1 text-xs font-medium text-rose-700 transition hover:bg-rose-50 disabled:opacity-50 dark:border-rose-500/35 dark:bg-rose-500/15 dark:text-rose-200"
+                      >
+                        <RefreshCw className="h-3 w-3" />
+                        <span>重试</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPairingPeer(errorPeer)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-white/[0.1] dark:bg-[#1E222E] dark:text-slate-200"
+                      >
+                        <KeyRound className="h-3 w-3 text-amber-500" />
+                        <span>手动 PIN 配对</span>
+                      </button>
+                    </>
+                  )}
                   <button
                     type="button"
-                    onClick={() => handleDisconnectPeer(session.host_ip)}
-                    disabled={Boolean(disconnectingIps[session.host_ip])}
-                    className="ml-1 inline-flex items-center gap-1 rounded-md border border-rose-500/35 bg-rose-500/15 px-2 py-0.5 text-[11px] font-medium text-rose-200 transition hover:bg-rose-500/25 disabled:opacity-50"
+                    onClick={handleJumpToLogs}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-white/[0.1] dark:bg-[#1E222E] dark:text-slate-200"
                   >
-                    <Power className="h-3 w-3" />
-                    <span>本地断开会话</span>
+                    <FileText className="h-3 w-3 text-blue-500" />
+                    <span>查看日志</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConnectionError(null)}
+                    aria-label="关闭错误提示"
+                    className="rounded-lg p-1 text-rose-500 transition hover:bg-rose-100 dark:text-rose-300 dark:hover:bg-rose-500/20"
+                  >
+                    <X className="h-3.5 w-3.5" />
                   </button>
                 </div>
-              ))}
-            </div>
+              </div>
+            )}
 
-            <div className="flex items-center gap-3">
-              <span className="hidden text-[11px] text-slate-400 xl:inline">
-                本地断开仅关闭原生串流窗口，不终止远端应用
-              </span>
-              <button
-                type="button"
-                onClick={() => setShortcutsOpen(true)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-400/30 bg-cyan-400/10 px-2.5 py-1.5 text-xs font-medium text-cyan-200 transition hover:bg-cyan-400/20"
-              >
-                <Keyboard className="h-3.5 w-3.5" />
-                <span>快捷键速查</span>
-              </button>
-            </div>
+            {/* Active Workspace View */}
+            {activeTab === "devices" && (
+              <DevicesView
+                tailscaleStatus={mergedTailscaleStatus}
+                hostStatus={hostStatus}
+                appConfig={appConfig}
+                presets={presets}
+                activeSessions={activeSessions}
+                getOptionsForPeer={getOptionsForPeer}
+                isPeerCustomized={isPeerCustomized}
+                pingingIps={pingingIps}
+                connectingIps={connectingIps}
+                disconnectingIps={disconnectingIps}
+                togglingAllowRemote={togglingService}
+                onSelectPreset={handleSelectPreset}
+                onPingPeer={handlePingPeer}
+                onConnectPeer={handleConnectPeer}
+                onDisconnectPeer={handleDisconnectPeer}
+                onStartPairing={(peer) => setPairingPeer(peer)}
+                onOpenAdvanced={(peer) => setAdvancedPeerIp(peer.tailscale_ip)}
+                onOpenRemotePower={(hostIp, hostName, action) =>
+                  setPowerTarget({ hostIp, hostName, initialAction: action })
+                }
+                onRevokePairing={handleRevokePairedClient}
+                onToggleAllowRemote={handleSetAllowRemoteControl}
+                onNavigateHost={() => setActiveTab("host")}
+                onOpenShortcuts={() => setShortcutsOpen(true)}
+                onOpenTailscaleLogin={handleOpenTailscaleLogin}
+                onRefresh={refreshAll}
+                onNotify={(msg) => notify(msg, "success")}
+              />
+            )}
+
+            {activeTab === "host" && (
+              <HostView
+                hostStatus={hostStatus}
+                tailscaleStatus={mergedTailscaleStatus}
+                appConfig={appConfig}
+                togglingService={togglingService}
+                togglingPrivacy={togglingPrivacy}
+                togglingAutoPair={togglingAutoPair}
+                onToggleAllowRemote={handleSetAllowRemoteControl}
+                onTogglePrivacy={handleTogglePrivacy}
+                onToggleAutoPair={handleToggleAutoPair}
+                onUpdateVirtualDisplayConfig={(key, value) =>
+                  persistConfigPatch({ [key]: value }, "已更新虚拟显示器配置")
+                }
+                onReviewPendingPair={(req) => setReviewingPairRequest(req)}
+                onPairRejected={(req) => {
+                  notify(`已拒绝「${req.client_name}」的配对请求`, "info");
+                  refreshAll();
+                }}
+                onRevokePairedClient={handleRevokePairedClient}
+                onNotify={(msg) => notify(msg, "success")}
+              />
+            )}
+
+            {activeTab === "diagnostics" && (
+              <DiagnosticsView
+                report={preflightReport}
+                loading={diagLoading}
+                onRefresh={() => refreshDiagnostics()}
+                onNotify={(msg) => notify(msg, "success")}
+              />
+            )}
+
+            {activeTab === "settings" && (
+              <SettingsView
+                initialSubTab={settingsSubTab}
+                appConfig={appConfig}
+                presets={presets}
+                shortcuts={shortcuts}
+                theme={theme}
+                onSetTheme={setTheme}
+                onToggleAutostartMinimized={(next) =>
+                  persistConfigPatch(
+                    { autostart_minimized: next },
+                    next ? "已开启开机自启隐藏到托盘" : "已关闭开机自启隐藏到托盘"
+                  )
+                }
+                onToggleMinimizeToTrayOnClose={(next) =>
+                  persistConfigPatch(
+                    { minimize_to_tray_on_close: next },
+                    next ? "关闭窗口时将最小化到托盘" : "关闭窗口时将直接退出"
+                  )
+                }
+                onHideToTray={handleHideToTray}
+                onNotify={(msg) => notify(msg, "info")}
+              />
+            )}
           </div>
-        )}
-
-        {/* Unified This-PC Remote-Control Status Bar (UU远程 style) */}
-        <ThisPcBar
-          tailscaleStatus={mergedTailscaleStatus}
-          hostStatus={hostStatus}
-          appConfig={appConfig}
-          togglingAllowRemote={togglingService}
-          togglingPrivacy={togglingPrivacy}
-          togglingAutoPair={togglingAutoPair}
-          onToggleAllowRemote={handleSetAllowRemoteControl}
-          onTogglePrivacy={handleTogglePrivacy}
-          onToggleAutoPair={handleToggleAutoPair}
-          onToggleAutostartMinimized={(next) =>
-            persistConfigPatch(
-              { autostart_minimized: next },
-              next
-                ? "已开启开机自启并隐藏到托盘"
-                : "已关闭开机自启并隐藏到托盘"
-            )
-          }
-          onOpenHostDrawer={() => setHostDrawerOpen(true)}
-        />
-
-        {/* Primary Unified Device Gallery ("我的设备") */}
-        <DeviceGallery
-          tailscaleStatus={mergedTailscaleStatus}
-          presets={presets}
-          activeSessions={activeSessions}
-          getOptionsForPeer={getOptionsForPeer}
-          isPeerCustomized={isPeerCustomized}
-          pingingIps={pingingIps}
-          connectingIps={connectingIps}
-          disconnectingIps={disconnectingIps}
-          onSelectPreset={handleSelectPreset}
-          onPingPeer={handlePingPeer}
-          onConnectPeer={handleConnectPeer}
-          onDisconnectPeer={handleDisconnectPeer}
-          onStartPairing={(peer) => setPairingPeer(peer)}
-          onOpenAdvanced={(peer) => setAdvancedPeerIp(peer.tailscale_ip)}
-          onOpenShortcuts={() => setShortcutsOpen(true)}
-          onOpenTailscaleLogin={handleOpenTailscaleLogin}
-          onRefresh={refreshAll}
-        />
+        </div>
       </main>
 
-      {/* Minimal Footer */}
-      <footer className="border-t border-white/[0.06] bg-[#0B0E14]/80">
-        <div className="mx-auto flex max-w-[1400px] flex-wrap items-center justify-between gap-2 px-4 py-3 text-[11px] text-slate-500 sm:px-6">
-          <span>
-            PrismDesk · GPL-3.0 开源一体化远程桌面 · 零广告 · 统一配置
-            prismdesk.json
-          </span>
-          <span className="tabular-metric">
-            内置原生串流引擎 · PrismDeskService (Named Pipe IPC) · 虚拟屏 VDA
-          </span>
-        </div>
-      </footer>
-
-      {/* Drawers & Modals */}
-      <HostSettingsDrawer
-        open={hostDrawerOpen}
-        hostStatus={hostStatus}
-        tailscaleStatus={mergedTailscaleStatus}
-        appConfig={appConfig}
-        togglingService={togglingService}
-        togglingPrivacy={togglingPrivacy}
-        togglingAutoPair={togglingAutoPair}
-        onToggleService={handleToggleHostService}
-        onTogglePrivacy={handleTogglePrivacy}
-        onToggleAutoPair={handleToggleAutoPair}
-        onUpdateVirtualDisplayConfig={(key, value) =>
-          persistConfigPatch(
-            { [key]: value },
-            "已更新虚拟显示器配置并写入 prismdesk.json"
-          )
-        }
-        onReviewPendingPair={(req) => setReviewingPairRequest(req)}
-        onRevokePairedClient={handleRevokePairedClient}
-        onOpenLogCenter={() => setLogCenterOpen(true)}
-        onClose={() => setHostDrawerOpen(false)}
-      />
-      <DiagnosticsDrawer
-        open={diagnosticsOpen}
-        report={preflightReport}
-        focusCategory={diagnosticsFocus}
-        loading={diagLoading}
-        onRefresh={() => refreshDiagnostics()}
-        onClose={() => setDiagnosticsOpen(false)}
-        onNotify={notify}
-      />
-
-      <LogCenterDrawer
-        open={logCenterOpen}
-        onClose={() => setLogCenterOpen(false)}
-        onNotify={notify}
-      />
-
+      {/* Modals & Drawers */}
       <AdvancedSettingsDrawer
         open={Boolean(advancedPeer && advancedOptions)}
         peer={advancedPeer}
+        presets={presets}
         options={advancedOptions}
         preset={advancedPreset}
+        onSelectPreset={(presetId) => {
+          if (advancedPeer) {
+            handleSelectPreset(advancedPeer, presetId);
+          }
+        }}
         onChange={(next) => {
           if (!advancedPeer) return;
           setPeerOptionsMap((prev) => ({
             ...prev,
             [advancedPeer.tailscale_ip]: next,
           }));
-          persistPeerOverride(advancedPeer.tailscale_ip, next);
+          persistPeerOverride(advancedPeer.tailscale_ip, next, 250);
         }}
         onResetToPreset={() => {
           if (!advancedPeer || !advancedPreset) return;
@@ -819,8 +1229,8 @@ export function App() {
             ...prev,
             [advancedPeer.tailscale_ip]: reset,
           }));
-          persistPeerOverride(advancedPeer.tailscale_ip, reset);
-          notify("已恢复该预设默认参数");
+          persistPeerOverride(advancedPeer.tailscale_ip, reset, 0);
+          notify("已恢复该预设默认参数", "success");
         }}
         onClose={() => setAdvancedPeerIp(null)}
         onConnect={() => {
@@ -835,7 +1245,7 @@ export function App() {
         onClose={() => setPairingPeer(null)}
         onPairingConfirmed={() => {
           refreshAll();
-          notify("已刷新已配对设备状态");
+          notify("配对成功，已同步设备状态", "success");
         }}
       />
 
@@ -845,11 +1255,19 @@ export function App() {
         onResolved={(approved, req) => {
           notify(
             approved
-              ? `已批准「${req.client_name}」(${req.client_ip}) 的配对并绑定证书`
-              : `已拒绝「${req.client_name}」的配对请求`
+              ? `已批准「${req.client_name}」(${req.client_ip}) 的配对`
+              : `已拒绝「${req.client_name}」的配对请求`,
+            approved ? "success" : "info"
           );
           refreshAll();
         }}
+      />
+
+      <RemotePowerModal
+        target={powerTarget}
+        submitting={powerSubmitting}
+        onConfirm={handleConfirmRemotePower}
+        onClose={() => setPowerTarget(null)}
       />
 
       <ShortcutModal
@@ -858,19 +1276,78 @@ export function App() {
         onClose={() => setShortcutsOpen(false)}
       />
 
-      {/* Subtle Glass Toast */}
-      {toast && (
+      {/* Interactive 5-Second Remote Shutdown / Reboot Undo Toast */}
+      {powerUndoToast && (
+        <div
+          role="alert"
+          className="fixed right-5 bottom-5 z-50 flex items-center gap-3 rounded-2xl border border-rose-200 bg-white px-4 py-3 shadow-popover dark:border-rose-500/35 dark:bg-[#1A1D26]"
+        >
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-rose-50 text-rose-600 dark:bg-rose-500/15 dark:text-rose-400">
+            {powerUndoToast.action === "shutdown" ? (
+              <Power className="h-4 w-4" />
+            ) : (
+              <RotateCcw className="h-4 w-4" />
+            )}
+          </div>
+
+          <div className="min-w-0">
+            <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+              {powerUndoToast.hostName} 将在{" "}
+              <span className="tabular-metric font-bold text-rose-600 dark:text-rose-400">
+                {powerUndoToast.remainingSecs}s
+              </span>{" "}
+              后{powerUndoToast.action === "shutdown" ? "关机" : "重启"}
+            </div>
+            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+              倒计时结束前可随时撤销此操作
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={powerUndoToast.cancelling}
+            onClick={handleCancelScheduledPower}
+            className="ml-1 inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-rose-700 disabled:opacity-60"
+          >
+            {powerUndoToast.cancelling ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Undo2 className="h-3.5 w-3.5" />
+            )}
+            <span>
+              {powerUndoToast.action === "shutdown" ? "取消关机" : "取消重启"}
+            </span>
+          </button>
+        </div>
+      )}
+
+      {/* Subtle Toast Notification */}
+      {toast && !powerUndoToast && (
         <div
           role="status"
-          className="fixed bottom-5 right-5 z-50 flex max-w-md items-center gap-2.5 rounded-xl border border-cyan-400/30 bg-[#111622]/95 px-4 py-2.5 text-xs text-slate-100 shadow-[0_16px_40px_-10px_rgba(0,0,0,0.85)] backdrop-blur-md"
+          className={`fixed right-5 bottom-5 z-50 flex max-w-md items-center gap-2.5 rounded-xl border bg-white px-4 py-2.5 text-xs text-slate-800 shadow-popover dark:bg-[#1C202B] dark:text-slate-100 ${
+            toast.kind === "error"
+              ? "border-rose-200 dark:border-rose-500/35"
+              : toast.kind === "success"
+                ? "border-emerald-200 dark:border-emerald-500/35"
+                : "border-[#E5E9F0] dark:border-white/[0.1]"
+          }`}
         >
-          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-cyan-400" />
-          <span className="leading-relaxed">{toast}</span>
+          <span
+            className={`h-2 w-2 shrink-0 rounded-full ${
+              toast.kind === "error"
+                ? "bg-rose-500"
+                : toast.kind === "success"
+                  ? "bg-emerald-500"
+                  : "bg-blue-500"
+            }`}
+          />
+          <span className="leading-relaxed">{toast.message}</span>
           <button
             type="button"
             onClick={() => setToast(null)}
             aria-label="关闭提示"
-            className="ml-1 rounded p-0.5 text-slate-400 transition hover:text-slate-100"
+            className="ml-1 rounded p-0.5 text-slate-400 transition hover:text-slate-700 dark:hover:text-slate-200"
           >
             <X className="h-3.5 w-3.5" />
           </button>

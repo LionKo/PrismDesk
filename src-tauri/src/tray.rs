@@ -19,7 +19,7 @@ pub const SINGLE_INSTANCE_MUTEX_NAME: &str = r"Local\PrismDeskSingleInstanceMute
 pub const SINGLE_INSTANCE_WAKE_PIPE: &str = r"\\.\pipe\PrismDeskSingleInstanceWake";
 
 #[cfg(windows)]
-const WAKE_PIPE_ACL_SDDL: &str = "D:P(A;;GA;;;OW)(A;;GA;;;SY)(A;;GA;;;BA)";
+const WAKE_PIPE_ACL_SDDL: &str = "D:P(A;;GA;;;OW)(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)";
 
 #[cfg(windows)]
 const WAKE_PAYLOAD: &[u8] = b"WAKE";

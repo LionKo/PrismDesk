@@ -1,8 +1,8 @@
 use crate::audio::WasapiLoopbackCapturer;
 use crate::capture::{CaptureError, DxgiDesktopCapturer};
-use crate::encoder::{bgra_to_nv12_scaled, EncoderConfig, HostVideoCodec, MftHardwareEncoder};
+use crate::encoder::{EncoderConfig, HostVideoCodec, MftHardwareEncoder, Nv12ScalerScratch};
 use crate::enet_server::{EnetEvent, EnetServer};
-use crate::input::{InputEvent, MouseButton, Win32InputInjector};
+use crate::input::{InputEvent, MonitorBounds, MouseButton, Win32InputInjector};
 use crate::log_ring::HostLogRing;
 use crate::stream_crypto::{
     aes128_gcm_decrypt, aes128_gcm_encrypt, control_legacy_gfe_iv, control_v2_iv,
@@ -63,7 +63,9 @@ pub const MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5: u32 = 0x0000_0008;
 pub const MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5: u32 = 0x0000_0009;
 pub const SCROLL_MAGIC_GEN5: u32 = 0x0000_000A;
 pub const ENABLE_HAPTICS_MAGIC: u32 = 0x0000_000D;
+pub const UTF8_TEXT_EVENT_MAGIC: u32 = 0x0000_0017;
 pub const SS_HSCROLL_MAGIC: u32 = 0x5500_0001;
+const MODIFIER_EXTENDED_BIT: u8 = 0x10;
 
 /// Callback invoked whenever a Moonlight input event is decoded on the control channel.
 pub type InputObserver = Arc<dyn Fn(InputEvent) + Send + Sync>;
@@ -100,6 +102,9 @@ pub struct StreamSessionConfig {
     pub codec: HostVideoCodec,
     pub hdr: bool,
     pub use_virtual_display: bool,
+    /// Optional explicit GDI output name (e.g. `\\.\DISPLAY28`) created by SudoVDA so DXGI
+    /// captures the exact newly-mounted 2K virtual monitor even when rendered on the physical GPU.
+    pub target_output_name: Option<String>,
     pub rikey: [u8; 16],
     pub rikey_id: u32,
     pub video_port: u16,
@@ -130,6 +135,7 @@ impl Default for StreamSessionConfig {
             codec: HostVideoCodec::Hevc,
             hdr: false,
             use_virtual_display: false,
+            target_output_name: None,
             rikey: [0u8; 16],
             rikey_id: 0,
             video_port: 47998,
@@ -338,14 +344,17 @@ pub fn packetize_video_frame(
     frame_buf.extend_from_slice(annex_b);
 
     let all_chunks: Vec<&[u8]> = frame_buf.chunks(max_data_per_pkt).collect();
-    let total_blocks = all_chunks.len().div_ceil(MAX_SHARDS_PER_FEC_BLOCK).min(4);
+    if all_chunks.is_empty() {
+        return Vec::new();
+    }
+    let total_blocks = all_chunks.len().div_ceil(MAX_SHARDS_PER_FEC_BLOCK).clamp(1, 4);
     let last_block_idx = (total_blocks.saturating_sub(1)) as u8;
-    let shards_per_block = all_chunks.len().div_ceil(total_blocks.max(1));
+    let shards_per_block = all_chunks.len().div_ceil(total_blocks).min(1023);
 
     let mut packets = Vec::with_capacity(all_chunks.len());
 
-    for (block_idx, block_chunks) in all_chunks.chunks(shards_per_block).enumerate() {
-        let nr_data_shards = block_chunks.len();
+    for (block_idx, block_chunks) in all_chunks.chunks(shards_per_block).take(4).enumerate() {
+        let nr_data_shards = block_chunks.len().min(1023);
         let cur_block_idx = (block_idx as u8).min(last_block_idx);
         let multi_fec_blocks = ((last_block_idx << 2) | cur_block_idx) << 4;
 
@@ -498,13 +507,15 @@ fn build_obsidian_placeholder_nv12(width: usize, height: usize) -> Vec<u8> {
 
 /// Checks whether a received UDP datagram on the video or audio socket is a valid Moonlight ping.
 ///
-/// Accepts:
-/// 1. 20-byte Sunshine `SS_PING` (`16-byte X-SS-Ping-Payload` + `4-byte BE seq`)
-/// 2. 4-byte legacy `"PING"` (`0x50 0x49 0x4E 0x47`)
-/// 3. 4-byte `0x00000004` ping probe (BE or LE)
+/// Strict session binding:
+/// - When `expected_ss_payload` is non-zero (standard Gen7 Sunshine/PrismDesk RTSP `X-SS-Ping-Payload`),
+///   ONLY an exact 20-byte `SS_PING` matching `expected_ss_payload` is accepted. This prevents stale
+///   sockets from previous sessions or stray legacy `"PING"` probes from hijacking the UDP media peer.
+/// - When `expected_ss_payload` is all zeros (legacy non-SS mode), accepts 4-byte `"PING"` or `0x00000004`.
 pub fn is_valid_udp_ping(datagram: &[u8], expected_ss_payload: &[u8; 16]) -> bool {
-    if datagram.len() == 20 && &datagram[..16] == expected_ss_payload {
-        return true;
+    let has_ss_payload = expected_ss_payload.iter().any(|&b| b != 0);
+    if has_ss_payload {
+        return datagram.len() == 20 && &datagram[..16] == expected_ss_payload;
     }
     if datagram.len() >= 4 && &datagram[..4] == b"PING" {
         return true;
@@ -516,6 +527,36 @@ pub fn is_valid_udp_ping(datagram: &[u8], expected_ss_payload: &[u8; 16]) -> boo
     }
     false
 }
+
+/// Best-effort increase of UDP socket `SO_SNDBUF` to absorb large IDR bursts over Tailscale.
+#[cfg(windows)]
+fn tune_udp_send_buffer(sock: &UdpSocket, buf_bytes: i32) {
+    use std::os::windows::io::AsRawSocket;
+    extern "system" {
+        fn setsockopt(
+            s: usize,
+            level: i32,
+            optname: i32,
+            optval: *const u8,
+            optlen: i32,
+        ) -> i32;
+    }
+    const SOL_SOCKET: i32 = 0xFFFF;
+    const SO_SNDBUF: i32 = 0x1001;
+    let raw = sock.as_raw_socket() as usize;
+    unsafe {
+        let _ = setsockopt(
+            raw,
+            SOL_SOCKET,
+            SO_SNDBUF,
+            &buf_bytes as *const i32 as *const u8,
+            std::mem::size_of::<i32>() as i32,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn tune_udp_send_buffer(_sock: &UdpSocket, _buf_bytes: i32) {}
 
 /// Builds an RTP audio packet (optionally AES-128-CBC encrypted using Moonlight's `rikey` + derived IV).
 pub fn packetize_audio(
@@ -578,22 +619,62 @@ impl OpusAudioFramer {
         })
     }
 
-    /// Pushes interleaved PCM samples (`channels` >= 1) and returns all complete 5ms Opus frames.
+    /// Pushes interleaved PCM samples (`channels` >= 1) at 48kHz and returns all complete 5ms Opus frames.
     pub fn push_pcm_and_encode(&mut self, pcm_i16: &[i16], channels: u16) -> Vec<Vec<u8>> {
+        self.push_pcm_with_rate_and_encode(pcm_i16, channels, OPUS_SAMPLE_RATE_48KHZ)
+    }
+
+    /// Pushes interleaved PCM samples (`channels` >= 1, arbitrary `sample_rate`), linearly resampling
+    /// to 48kHz when `sample_rate != 48_000`, and returns all complete 5ms Opus frames.
+    pub fn push_pcm_with_rate_and_encode(
+        &mut self,
+        pcm_i16: &[i16],
+        channels: u16,
+        sample_rate: u32,
+    ) -> Vec<Vec<u8>> {
         let ch = channels.max(1) as usize;
-        if ch == 2 {
-            self.pending_stereo.extend_from_slice(pcm_i16);
+        let mut stereo_tmp: Vec<i16> = Vec::new();
+        let stereo_slice: &[i16] = if ch == 2 {
+            pcm_i16
         } else if ch == 1 {
-            self.pending_stereo.reserve(pcm_i16.len() * 2);
+            stereo_tmp.reserve(pcm_i16.len() * 2);
             for &s in pcm_i16 {
-                self.pending_stereo.push(s);
-                self.pending_stereo.push(s);
+                stereo_tmp.push(s);
+                stereo_tmp.push(s);
             }
+            &stereo_tmp
         } else {
             // Downmix front-left / front-right channels for >2ch endpoints.
+            stereo_tmp.reserve((pcm_i16.len() / ch) * 2);
             for frame in pcm_i16.chunks_exact(ch) {
-                self.pending_stereo.push(frame[0]);
-                self.pending_stereo.push(frame[1]);
+                stereo_tmp.push(frame[0]);
+                stereo_tmp.push(frame[1]);
+            }
+            &stereo_tmp
+        };
+
+        if sample_rate == 0 || sample_rate == OPUS_SAMPLE_RATE_48KHZ || stereo_slice.len() < 4 {
+            self.pending_stereo.extend_from_slice(stereo_slice);
+        } else {
+            let in_frames = stereo_slice.len() / 2;
+            let out_frames = ((in_frames as u64) * (OPUS_SAMPLE_RATE_48KHZ as u64)
+                / (sample_rate as u64))
+                .max(1) as usize;
+            self.pending_stereo.reserve(out_frames * 2);
+            let ratio = (in_frames as f64) / (out_frames as f64);
+            for i in 0..out_frames {
+                let pos = (i as f64) * ratio;
+                let idx0 = (pos.floor() as usize).min(in_frames - 1);
+                let idx1 = (idx0 + 1).min(in_frames - 1);
+                let frac = pos - (idx0 as f64);
+                let l0 = stereo_slice[idx0 * 2] as f64;
+                let r0 = stereo_slice[idx0 * 2 + 1] as f64;
+                let l1 = stereo_slice[idx1 * 2] as f64;
+                let r1 = stereo_slice[idx1 * 2 + 1] as f64;
+                let l = (l0 + (l1 - l0) * frac).round().clamp(-32768.0, 32767.0) as i16;
+                let r = (r0 + (r1 - r0) * frac).round().clamp(-32768.0, 32767.0) as i16;
+                self.pending_stereo.push(l);
+                self.pending_stereo.push(r);
             }
         }
 
@@ -615,15 +696,41 @@ pub fn parse_moonlight_input_packet(payload: &[u8]) -> Option<InputEvent> {
     if payload.len() < 8 {
         return None;
     }
-    let _pkt_len = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+    let pkt_len = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
     let magic = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
     match magic {
         // NV_KEYBOARD_PACKET: header(8) + flags(1) + keyCode(LE i16) + modifiers(1) + zero2(2) = 14B
         KEY_DOWN_EVENT_MAGIC | KEY_UP_EVENT_MAGIC if payload.len() >= 12 => {
-            let vk_code = u16::from_le_bytes([payload[9], payload[10]]) & 0x00FF;
+            let mut vk_code = u16::from_le_bytes([payload[9], payload[10]]) & 0x00FF;
+            let modifiers = payload[11];
+            if (modifiers & MODIFIER_EXTENDED_BIT) != 0 {
+                vk_code = match vk_code {
+                    0x11 => 0xA3, // VK_CONTROL + extended -> VK_RCONTROL
+                    0x12 => 0xA5, // VK_MENU + extended -> VK_RMENU
+                    other => other,
+                };
+            }
             Some(InputEvent::Key {
                 vk_code,
                 pressed: magic == KEY_DOWN_EVENT_MAGIC,
+            })
+        }
+        // NV_UNICODE_PACKET (UTF8_TEXT_EVENT_MAGIC = 0x00000017): header(8) + utf8[..=32]
+        UTF8_TEXT_EVENT_MAGIC if payload.len() > 8 => {
+            let text_max = pkt_len.saturating_sub(4).min(payload.len() - 8).min(32);
+            let raw_text = &payload[8..8 + text_max];
+            let trimmed_len = raw_text
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(raw_text.len());
+            if trimmed_len == 0 {
+                return None;
+            }
+            let mut buf = [0u8; 32];
+            buf[..trimmed_len].copy_from_slice(&raw_text[..trimmed_len]);
+            Some(InputEvent::UnicodeText {
+                buf,
+                len: trimmed_len as u8,
             })
         }
         // NV_ABS_MOUSE_MOVE_PACKET: header(8) + x(BE i16) + y(BE i16) + unused(2) + width(BE i16) + height(BE i16) = 18B
@@ -703,6 +810,7 @@ pub struct StreamingSessionManager {
 }
 
 struct ActiveStreamState {
+    session_gen: u64,
     active_config: Option<StreamSessionConfig>,
     rtsp_session_id: String,
     client_video_addr: Option<SocketAddr>,
@@ -712,10 +820,15 @@ struct ActiveStreamState {
     shutdown_tx: Option<watch::Sender<bool>>,
     running: Arc<AtomicBool>,
     idr_requested: Arc<AtomicBool>,
+    desktop_switched: Arc<AtomicBool>,
+    active_monitor_bounds: Arc<Mutex<Option<MonitorBounds>>>,
     video_tx: Option<tokio::sync::mpsc::Sender<VideoFrameUnit>>,
     audio_tx: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
+    os_threads: Vec<std::thread::JoinHandle<()>>,
+    async_tasks: Vec<tokio::task::JoinHandle<()>>,
     telemetry: Arc<SessionTelemetry>,
     input_observer: Option<InputObserver>,
+    on_session_cleanup: Option<Arc<dyn Fn() + Send + Sync>>,
     default_inject_os_input: bool,
     default_enable_hardware_capture: bool,
 }
@@ -724,6 +837,7 @@ impl StreamingSessionManager {
     pub fn new(logs: HostLogRing) -> Self {
         Self {
             inner: Arc::new(Mutex::new(ActiveStreamState {
+                session_gen: 0,
                 active_config: None,
                 rtsp_session_id: "PRISMDESK01".to_string(),
                 client_video_addr: None,
@@ -733,15 +847,34 @@ impl StreamingSessionManager {
                 shutdown_tx: None,
                 running: Arc::new(AtomicBool::new(false)),
                 idr_requested: Arc::new(AtomicBool::new(false)),
+                desktop_switched: Arc::new(AtomicBool::new(false)),
+                active_monitor_bounds: Arc::new(Mutex::new(None)),
                 video_tx: None,
                 audio_tx: None,
+                os_threads: Vec::new(),
+                async_tasks: Vec::new(),
                 telemetry: Arc::new(SessionTelemetry::default()),
                 input_observer: None,
+                on_session_cleanup: None,
                 default_inject_os_input: true,
                 default_enable_hardware_capture: true,
             })),
             logs,
         }
+    }
+
+    /// Registers a cleanup callback (e.g. restoring physical displays via `VirtualDisplayManager`)
+    /// invoked automatically when a client disconnects or an abandoned session tears down.
+    pub fn set_cleanup_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        let mut guard = self.inner.lock().expect("stream mutex poisoned");
+        guard.on_session_cleanup = Some(hook);
+    }
+
+    pub fn hardware_capture_enabled(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|g| g.default_enable_hardware_capture)
+            .unwrap_or(true)
     }
 
     /// Configures test-safe mode (disables OS `SendInput` & live DXGI/WASAPI threads, installs an input observer).
@@ -769,21 +902,36 @@ impl StreamingSessionManager {
             .clone()
     }
 
-    pub fn prepare_session(&self, mut config: StreamSessionConfig) {
+    fn take_teardown_handles(
+        &self,
+        clear_config: bool,
+    ) -> (Vec<std::thread::JoinHandle<()>>, Vec<tokio::task::JoinHandle<()>>) {
         let mut guard = self.inner.lock().expect("stream mutex poisoned");
+        guard.session_gen = guard.session_gen.wrapping_add(1);
         if let Some(prev) = guard.shutdown_tx.take() {
             let _ = prev.send(true);
         }
         guard.running.store(false, Ordering::SeqCst);
         guard.idr_requested = Arc::new(AtomicBool::new(false));
+        guard.desktop_switched = Arc::new(AtomicBool::new(false));
+        guard.active_monitor_bounds = Arc::new(Mutex::new(None));
         guard.bound_ports = None;
         guard.media_started = false;
         guard.video_tx = None;
         guard.audio_tx = None;
         guard.client_video_addr = None;
         guard.client_audio_addr = None;
-        guard.telemetry = Arc::new(SessionTelemetry::default());
+        if clear_config {
+            guard.active_config = None;
+        }
+        let os_threads = std::mem::take(&mut guard.os_threads);
+        let async_tasks = std::mem::take(&mut guard.async_tasks);
+        (os_threads, async_tasks)
+    }
 
+    fn install_prepared_config(&self, mut config: StreamSessionConfig) {
+        let mut guard = self.inner.lock().expect("stream mutex poisoned");
+        guard.telemetry = Arc::new(SessionTelemetry::default());
         config.inject_os_input = guard.default_inject_os_input && config.inject_os_input;
         config.enable_hardware_capture =
             guard.default_enable_hardware_capture && config.enable_hardware_capture;
@@ -797,6 +945,18 @@ impl StreamingSessionManager {
             config.control_connect_data = generate_control_connect_data();
         }
         guard.active_config = Some(config);
+    }
+
+    /// Cleanly tears down any previous session (joining OS threads & waiting for UDP/ENet sockets
+    /// to close so fixed ports `47998/47999/48000` never hit `WSAEADDRINUSE`) and installs `config`.
+    pub async fn prepare_session_async(&self, config: StreamSessionConfig) {
+        self.stop_session_async().await;
+        self.install_prepared_config(config);
+    }
+
+    pub fn prepare_session(&self, config: StreamSessionConfig) {
+        self.stop_session();
+        self.install_prepared_config(config);
     }
 
     /// Ensures an active `StreamSessionConfig` exists (initializing defaults if RTSP arrives without `/launch`)
@@ -901,20 +1061,46 @@ impl StreamingSessionManager {
             }
         }
 
+        // Drain any leftover finished/stopping OS threads or UDP tasks before binding ports.
+        let (stale_threads, stale_tasks) = {
+            let mut guard = self.inner.lock().expect("stream mutex poisoned");
+            if let Some(prev) = guard.shutdown_tx.take() {
+                let _ = prev.send(true);
+            }
+            guard.running.store(false, Ordering::SeqCst);
+            (
+                std::mem::take(&mut guard.os_threads),
+                std::mem::take(&mut guard.async_tasks),
+            )
+        };
+        for t in stale_tasks {
+            let _ = tokio::time::timeout(Duration::from_millis(500), t).await;
+        }
+        if !stale_threads.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || {
+                for h in stale_threads {
+                    let _ = h.join();
+                }
+            })
+            .await;
+        }
+
         let (
+            session_gen,
             cfg,
             video_target,
             audio_target,
             stop_rx,
             running_flag,
             idr_requested_flag,
+            desktop_switched_flag,
+            monitor_bounds_arc,
             telemetry,
             observer,
+            cleanup_hook,
         ) = {
             let mut guard = self.inner.lock().expect("stream mutex poisoned");
-            if let Some(prev) = guard.shutdown_tx.take() {
-                let _ = prev.send(true);
-            }
+            guard.session_gen = guard.session_gen.wrapping_add(1);
             let default_inject = guard.default_inject_os_input;
             let default_cap = guard.default_enable_hardware_capture;
             let cfg = guard
@@ -929,19 +1115,26 @@ impl StreamingSessionManager {
             guard.shutdown_tx = Some(tx);
             guard.running = Arc::new(AtomicBool::new(true));
             guard.idr_requested = Arc::new(AtomicBool::new(false));
+            guard.desktop_switched = Arc::new(AtomicBool::new(false));
+            guard.active_monitor_bounds = Arc::new(Mutex::new(None));
             (
+                guard.session_gen,
                 cfg,
                 guard.client_video_addr,
                 guard.client_audio_addr,
                 rx,
                 guard.running.clone(),
                 guard.idr_requested.clone(),
+                guard.desktop_switched.clone(),
+                guard.active_monitor_bounds.clone(),
                 guard.telemetry.clone(),
                 guard.input_observer.clone(),
+                guard.on_session_cleanup.clone(),
             )
         };
 
         let video_sock = UdpSocket::bind(("0.0.0.0", cfg.video_port)).await?;
+        tune_udp_send_buffer(&video_sock, 2 * 1024 * 1024);
         let audio_sock = UdpSocket::bind(("0.0.0.0", cfg.audio_port)).await?;
         let mut enet_control = EnetServer::bind(cfg.control_port, 4, CTRL_CHANNEL_COUNT)?;
 
@@ -970,16 +1163,63 @@ impl StreamingSessionManager {
         // 1. Spawn dedicated OS thread for real ENet Control/Input server
         let ctrl_running = running_flag.clone();
         let ctrl_idr_requested = idr_requested_flag.clone();
+        let ctrl_desktop_switched = desktop_switched_flag;
+        let ctrl_monitor_bounds = monitor_bounds_arc;
         let ctrl_logs = self.logs.clone();
         let ctrl_telemetry = telemetry.clone();
         let ctrl_state_arc = self.inner.clone();
-        std::thread::Builder::new()
+        let ctrl_cleanup_hook = cleanup_hook;
+        let ctrl_handle = std::thread::Builder::new()
             .name("prismdesk-enet-control".to_string())
             .spawn(move || {
-                let injector = Win32InputInjector::new();
+                let mut injector = Win32InputInjector::new();
+                // Proactively attach control thread to the active input desktop on startup.
+                injector.sync_input_desktop(true);
+
+                let session_started_at = Instant::now();
+                let mut ever_connected = false;
+                let mut first_input_logged = false;
                 let mut last_input_err_log: Option<Instant> = None;
                 let mut suppressed_input_errs: u64 = 0;
+                let mut last_decrypt_err_log: Option<Instant> = None;
+                let mut last_parse_err_log: Option<Instant> = None;
+
+                let trigger_auto_teardown = |reason: &str| {
+                    ctrl_logs.info("control", reason);
+                    let mut should_run_hook = false;
+                    if let Ok(mut guard) = ctrl_state_arc.lock() {
+                        if guard.session_gen == session_gen {
+                            if let Some(tx) = guard.shutdown_tx.take() {
+                                let _ = tx.send(true);
+                            }
+                            guard.running.store(false, Ordering::SeqCst);
+                            guard.bound_ports = None;
+                            guard.media_started = false;
+                            guard.video_tx = None;
+                            guard.audio_tx = None;
+                            guard.active_config = None;
+                            guard.client_video_addr = None;
+                            guard.client_audio_addr = None;
+                            should_run_hook = true;
+                        }
+                    }
+                    if should_run_hook {
+                        if let Some(ref hook) = ctrl_cleanup_hook {
+                            hook();
+                        }
+                    }
+                };
+
                 while ctrl_running.load(Ordering::Relaxed) {
+                    if !ever_connected
+                        && session_started_at.elapsed() >= Duration::from_secs(25)
+                    {
+                        trigger_auto_teardown(
+                            "No ENet control peer connected within 25s; tearing down abandoned session",
+                        );
+                        break;
+                    }
+
                     let ev = match enet_control.service(10) {
                         Ok(Some(ev)) => ev,
                         Ok(None) => continue,
@@ -995,6 +1235,7 @@ impl StreamingSessionManager {
                             peer_addr,
                             connect_data,
                         } => {
+                            ever_connected = true;
                             let expected = ctrl_state_arc
                                 .lock()
                                 .ok()
@@ -1024,10 +1265,10 @@ impl StreamingSessionManager {
                             ctrl_telemetry
                                 .enet_peer_connected
                                 .store(false, Ordering::Release);
-                            ctrl_logs.info(
-                                "control",
-                                format!("ENet control peer {peer_id} disconnected ({peer_addr})"),
-                            );
+                            trigger_auto_teardown(&format!(
+                                "ENet control peer {peer_id} disconnected ({peer_addr}); stopping active stream session"
+                            ));
+                            break;
                         }
                         EnetEvent::Receive {
                             peer_id: _,
@@ -1046,13 +1287,19 @@ impl StreamingSessionManager {
                             };
 
                             let Some(msg) = decode_control_packet(&payload, &rikey, prefer_v2) else {
-                                ctrl_logs.debug(
-                                    "control",
-                                    format!(
-                                        "Failed to decode/decrypt ENet control packet ({} bytes)",
-                                        payload.len()
-                                    ),
-                                );
+                                let should_log = last_decrypt_err_log
+                                    .map(|t| t.elapsed() >= Duration::from_secs(3))
+                                    .unwrap_or(true);
+                                if should_log {
+                                    ctrl_logs.warn(
+                                        "control",
+                                        format!(
+                                            "Failed to decode/decrypt ENet control packet ({} bytes, enc_v2={prefer_v2})",
+                                            payload.len()
+                                        ),
+                                    );
+                                    last_decrypt_err_log = Some(Instant::now());
+                                }
                                 continue;
                             };
 
@@ -1088,11 +1335,34 @@ impl StreamingSessionManager {
                                         ctrl_telemetry
                                             .input_event_count
                                             .fetch_add(1, Ordering::Relaxed);
+                                        if !first_input_logged {
+                                            first_input_logged = true;
+                                            let bounds = ctrl_monitor_bounds
+                                                .lock()
+                                                .ok()
+                                                .and_then(|g| *g);
+                                            ctrl_logs.info(
+                                                "input",
+                                                format!(
+                                                    "First client input event received: {input_ev:?} (inject_os={inject_os}, monitor_bounds={bounds:?})"
+                                                ),
+                                            );
+                                        }
                                         if let Some(ref obs) = observer {
                                             obs(input_ev);
                                         }
                                         if inject_os {
-                                            if let Err(e) = injector.inject(input_ev) {
+                                            let bounds = ctrl_monitor_bounds
+                                                .lock()
+                                                .ok()
+                                                .and_then(|g| *g);
+                                            let switched = ctrl_desktop_switched
+                                                .swap(false, Ordering::AcqRel);
+                                            if let Err(e) = injector.inject_with_bounds(
+                                                input_ev,
+                                                bounds,
+                                                switched,
+                                            ) {
                                                 let should_log = last_input_err_log
                                                     .map(|t| t.elapsed() >= Duration::from_secs(3))
                                                     .unwrap_or(true);
@@ -1113,6 +1383,28 @@ impl StreamingSessionManager {
                                                 }
                                             }
                                         }
+                                    } else if msg.payload.len() >= 8 {
+                                        let magic = u32::from_le_bytes([
+                                            msg.payload[4],
+                                            msg.payload[5],
+                                            msg.payload[6],
+                                            msg.payload[7],
+                                        ]);
+                                        if magic != ENABLE_HAPTICS_MAGIC {
+                                            let should_log = last_parse_err_log
+                                                .map(|t| t.elapsed() >= Duration::from_secs(5))
+                                                .unwrap_or(true);
+                                            if should_log {
+                                                ctrl_logs.warn(
+                                                    "input",
+                                                    format!(
+                                                        "Ignored unrecognized/short Moonlight input packet (magic={magic:#010x}, len={})",
+                                                        msg.payload.len()
+                                                    ),
+                                                );
+                                                last_parse_err_log = Some(Instant::now());
+                                            }
+                                        }
                                     }
                                 }
                                 CTL_PTYPE_FRAME_FEC_STATUS | CTL_PTYPE_LTR_FRAME_ACK => {}
@@ -1129,18 +1421,19 @@ impl StreamingSessionManager {
             })
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
 
-        // 2. Spawn async UDP video sender + ping peer discovery task
+        // 2. Spawn async UDP video sender + strict ping peer discovery task
         let mut vid_stop = stop_rx.clone();
         let vid_state_arc = self.inner.clone();
         let vid_telemetry = telemetry.clone();
         let vid_peer_idr = idr_requested_flag;
         let vid_peer_logs = self.logs.clone();
-        tokio::spawn(async move {
+        let vid_task = tokio::spawn(async move {
             let mut peer = video_target;
             let mut ping_buf = [0u8; 64];
             let mut seq: u16 = 1;
             let mut spi: u32 = 0;
             let mut frame_idx: u32 = 0;
+            let mut last_bad_ping_log: Option<Instant> = None;
 
             loop {
                 tokio::select! {
@@ -1164,6 +1457,12 @@ impl StreamingSessionManager {
                                     format!("Video UDP peer discovered: {from} (requested fresh IDR)"),
                                 );
                             }
+                        } else if last_bad_ping_log.map(|t| t.elapsed() >= Duration::from_secs(5)).unwrap_or(true) {
+                            vid_peer_logs.warn(
+                                "stream",
+                                format!("Rejected mismatched/stale video UDP ping from {from} ({n} bytes)"),
+                            );
+                            last_bad_ping_log = Some(Instant::now());
                         }
                     }
                     Some(frame) = vid_rx.recv() => {
@@ -1187,8 +1486,13 @@ impl StreamingSessionManager {
                             packet_size,
                             &frame.annex_b,
                         );
-                        for p in pkts {
-                            let _ = video_sock.send_to(&p, dst).await;
+                        let pace_burst = pkts.len() > 16;
+                        for (idx, p) in pkts.iter().enumerate() {
+                            let _ = video_sock.send_to(p, dst).await;
+                            // Smooth out large IDR/frame bursts so Tailscale WAN WireGuard queues don't drop packets.
+                            if pace_burst && (idx + 1) % 8 == 0 && idx + 1 < pkts.len() {
+                                tokio::time::sleep(Duration::from_micros(200)).await;
+                            }
                         }
                         vid_telemetry.video_frames_sent.fetch_add(1, Ordering::Relaxed);
                     }
@@ -1196,16 +1500,17 @@ impl StreamingSessionManager {
             }
         });
 
-        // 3. Spawn async UDP audio sender + ping peer discovery task
+        // 3. Spawn async UDP audio sender + strict ping peer discovery task
         let mut aud_stop = stop_rx;
         let aud_state_arc = self.inner.clone();
         let aud_telemetry = telemetry;
         let aud_peer_logs = self.logs.clone();
-        tokio::spawn(async move {
+        let aud_task = tokio::spawn(async move {
             let mut peer = audio_target;
             let mut ping_buf = [0u8; 64];
             let mut seq: u16 = 1;
             let mut ts: u32 = 0;
+            let mut last_bad_ping_log: Option<Instant> = None;
 
             loop {
                 tokio::select! {
@@ -1228,6 +1533,12 @@ impl StreamingSessionManager {
                                     format!("Audio UDP peer discovered: {from}"),
                                 );
                             }
+                        } else if last_bad_ping_log.map(|t| t.elapsed() >= Duration::from_secs(5)).unwrap_or(true) {
+                            aud_peer_logs.warn(
+                                "audio",
+                                format!("Rejected mismatched/stale audio UDP ping from {from} ({n} bytes)"),
+                            );
+                            last_bad_ping_log = Some(Instant::now());
                         }
                     }
                     Some(audio_bytes) = aud_rx.recv() => {
@@ -1250,6 +1561,13 @@ impl StreamingSessionManager {
             }
         });
 
+        {
+            let mut guard = self.inner.lock().expect("stream mutex poisoned");
+            guard.os_threads.push(ctrl_handle);
+            guard.async_tasks.push(vid_task);
+            guard.async_tasks.push(aud_task);
+        }
+
         Ok((vport, cport, aport))
     }
 
@@ -1258,7 +1576,16 @@ impl StreamingSessionManager {
     pub async fn start_transport(&self) -> Result<(u16, u16, u16), std::io::Error> {
         let ports = self.ensure_transport_bound().await?;
 
-        let (should_spawn_media, cfg, running_flag, idr_requested_flag, vid_tx, aud_tx) = {
+        let (
+            should_spawn_media,
+            cfg,
+            running_flag,
+            idr_requested_flag,
+            desktop_switched_flag,
+            monitor_bounds_arc,
+            vid_tx,
+            aud_tx,
+        ) = {
             let mut guard = self.inner.lock().expect("stream mutex poisoned");
             if guard.media_started {
                 return Ok(ports);
@@ -1270,6 +1597,8 @@ impl StreamingSessionManager {
                 cfg,
                 guard.running.clone(),
                 guard.idr_requested.clone(),
+                guard.desktop_switched.clone(),
+                guard.active_monitor_bounds.clone(),
                 guard.video_tx.clone(),
                 guard.audio_tx.clone(),
             )
@@ -1279,39 +1608,39 @@ impl StreamingSessionManager {
             return Ok(ports);
         }
 
+        let mut spawned_handles = Vec::new();
+
         // Dedicated OS thread for DXGI capture + MFT hardware encode
         if let Some(vid_tx) = vid_tx {
             let vid_thread_stop = running_flag.clone();
             let vid_idr_requested = idr_requested_flag;
+            let vid_desktop_switched = desktop_switched_flag;
+            let vid_monitor_bounds = monitor_bounds_arc;
             let vid_thread_logs = self.logs.clone();
             let vid_thread_cfg = cfg.clone();
             let vid_telemetry = self.telemetry();
             let spawn_res = std::thread::Builder::new()
                 .name("prismdesk-video-cap-enc".to_string())
                 .spawn(move || {
-                    let enc_cfg = EncoderConfig {
-                        codec: vid_thread_cfg.codec,
-                        width: vid_thread_cfg.width,
-                        height: vid_thread_cfg.height,
-                        fps: vid_thread_cfg.fps,
-                        bitrate_kbps: vid_thread_cfg.bitrate_kbps,
-                        hdr_10bit: vid_thread_cfg.hdr,
-                    };
-                    let dst_w = (enc_cfg.width as usize).max(2);
-                    let dst_h = (enc_cfg.height as usize).max(2);
-                    let placeholder_nv12 = build_obsidian_placeholder_nv12(dst_w, dst_h);
-
-                    let mut capturer: Option<DxgiDesktopCapturer> =
-                        match DxgiDesktopCapturer::open(vid_thread_cfg.use_virtual_display) {
+                    let mut capturer: Option<DxgiDesktopCapturer> = match DxgiDesktopCapturer::open_with_target(
+                        vid_thread_cfg.use_virtual_display,
+                        vid_thread_cfg.target_output_name.as_deref(),
+                    ) {
                             Ok(cap) => {
                                 let info = cap.active_output();
+                                if let Ok(mut b) = vid_monitor_bounds.lock() {
+                                    *b = Some(info.monitor_bounds());
+                                }
+                                vid_desktop_switched.store(true, Ordering::Release);
                                 vid_thread_logs.info(
                                     "capture",
                                     format!(
-                                        "DXGI Desktop Duplication opened: {} ({}x{} on {})",
+                                        "DXGI Desktop Duplication opened: {} ({}x{} at ({},{}) on {})",
                                         info.output_name,
                                         info.width,
                                         info.height,
+                                        info.left,
+                                        info.top,
                                         info.adapter_name
                                     ),
                                 );
@@ -1327,6 +1656,51 @@ impl StreamingSessionManager {
                                 None
                             }
                         };
+
+                    // Pixel-exact capture rule: never upscale a smaller host desktop (e.g. 1920x1080)
+                    // up to a larger preset (e.g. 2560x1440) on CPU, which destroys ClearType text and
+                    // wastes WAN bandwidth. Encode at native capture pixels instead so the client gets
+                    // a razor-sharp 1:1 source stream.
+                    let (encode_w, encode_h) = if let Some(ref cap) = capturer {
+                        let info = cap.active_output();
+                        let cw = info.width & !1;
+                        let ch = info.height & !1;
+                        if cw >= 640
+                            && ch >= 360
+                            && cw <= vid_thread_cfg.width
+                            && ch <= vid_thread_cfg.height
+                            && (cw != vid_thread_cfg.width || ch != vid_thread_cfg.height)
+                        {
+                            vid_thread_logs.info(
+                                "encoder",
+                                format!(
+                                    "Matching native capture {}x{} (requested {}x{}): skipping upscaling for pixel-exact text clarity",
+                                    cw, ch, vid_thread_cfg.width, vid_thread_cfg.height
+                                ),
+                            );
+                            (cw, ch)
+                        } else {
+                            (vid_thread_cfg.width & !1, vid_thread_cfg.height & !1)
+                        }
+                    } else {
+                        (vid_thread_cfg.width & !1, vid_thread_cfg.height & !1)
+                    };
+
+                    let enc_cfg = EncoderConfig {
+                        codec: vid_thread_cfg.codec,
+                        width: encode_w.max(2),
+                        height: encode_h.max(2),
+                        fps: vid_thread_cfg.fps,
+                        bitrate_kbps: vid_thread_cfg.bitrate_kbps,
+                        hdr_10bit: vid_thread_cfg.hdr,
+                    };
+                    let dst_w = (enc_cfg.width as usize).max(2);
+                    let dst_h = (enc_cfg.height as usize).max(2);
+                    let placeholder_nv12 = build_obsidian_placeholder_nv12(dst_w, dst_h);
+                    let mut bgra_scratch = Vec::new();
+                    let mut nv12_scratch = Vec::new();
+                    let mut scaler_scratch = Nv12ScalerScratch::new();
+                    let mut has_real_frame = false;
 
                     let mut encoder: Option<MftHardwareEncoder> =
                         match MftHardwareEncoder::open(enc_cfg.clone()) {
@@ -1359,7 +1733,6 @@ impl StreamingSessionManager {
                         };
 
                     let stream_start = Instant::now();
-                    let mut last_nv12: Option<Vec<u8>> = None;
                     let mut last_encoded_at: Option<Instant> = None;
                     let mut last_cap_retry = Instant::now();
                     let mut last_enc_retry = Instant::now();
@@ -1373,16 +1746,26 @@ impl StreamingSessionManager {
                             && last_cap_retry.elapsed() >= Duration::from_millis(500)
                         {
                             last_cap_retry = Instant::now();
-                            match DxgiDesktopCapturer::open(vid_thread_cfg.use_virtual_display) {
+                            match DxgiDesktopCapturer::open_with_target(
+                                vid_thread_cfg.use_virtual_display,
+                                vid_thread_cfg.target_output_name.as_deref(),
+                            ) {
                                 Ok(cap) => {
                                     let info = cap.active_output();
+                                    if let Ok(mut b) = vid_monitor_bounds.lock() {
+                                        *b = Some(info.monitor_bounds());
+                                    }
+                                    vid_desktop_switched.store(true, Ordering::Release);
+                                    vid_idr_requested.store(true, Ordering::Release);
                                     vid_thread_logs.info(
                                         "capture",
                                         format!(
-                                            "DXGI Desktop Duplication recovered: {} ({}x{} on {})",
+                                            "DXGI Desktop Duplication recovered: {} ({}x{} at ({},{}) on {}; requested fresh IDR)",
                                             info.output_name,
                                             info.width,
                                             info.height,
+                                            info.left,
+                                            info.top,
                                             info.adapter_name
                                         ),
                                     );
@@ -1404,6 +1787,7 @@ impl StreamingSessionManager {
                             last_enc_retry = Instant::now();
                             match MftHardwareEncoder::open(enc_cfg.clone()) {
                                 Ok(enc) => {
+                                    vid_idr_requested.store(true, Ordering::Release);
                                     vid_thread_logs.info(
                                         "encoder",
                                         format!(
@@ -1429,21 +1813,25 @@ impl StreamingSessionManager {
                             || vid_telemetry.idr_requested.load(Ordering::Acquire);
                         let keepalive_due = last_encoded_at
                             .map(|t| t.elapsed() >= Duration::from_millis(150))
-                            .unwrap_or(true);
+                            .unwrap_or_else(|| stream_start.elapsed() >= Duration::from_millis(120));
 
                         let mut should_encode = false;
 
                         if let Some(ref mut cap) = capturer {
-                            match cap.acquire_frame(16) {
-                                Ok(frame) => {
-                                    let nv12 = bgra_to_nv12_scaled(
-                                        &frame.bgra_data,
-                                        frame.width as usize,
-                                        frame.height as usize,
+                            match cap.acquire_frame_into(16, &mut bgra_scratch) {
+                                Ok((fw, fh, _ts)) => {
+                                    scaler_scratch.convert_into(
+                                        &bgra_scratch,
+                                        fw as usize,
+                                        fh as usize,
                                         dst_w,
                                         dst_h,
+                                        &mut nv12_scratch,
                                     );
-                                    last_nv12 = Some(nv12);
+                                    if !has_real_frame {
+                                        has_real_frame = true;
+                                        vid_idr_requested.store(true, Ordering::Release);
+                                    }
                                     should_encode = true;
                                 }
                                 Err(CaptureError::Timeout) => {
@@ -1459,6 +1847,7 @@ impl StreamingSessionManager {
                                             "DXGI capture error (will reopen in 500ms): {e}"
                                         ),
                                     );
+                                    vid_desktop_switched.store(true, Ordering::Release);
                                     capturer = None;
                                     last_cap_retry = Instant::now();
                                     if peer_ready && (idr_pending || keepalive_due) {
@@ -1492,21 +1881,25 @@ impl StreamingSessionManager {
                                 let _ = enc.request_keyframe();
                             }
 
-                            let nv12_ref: &[u8] =
-                                last_nv12.as_deref().unwrap_or(&placeholder_nv12);
+                            let nv12_ref: &[u8] = if has_real_frame {
+                                nv12_scratch.as_slice()
+                            } else {
+                                &placeholder_nv12
+                            };
                             let pts_100ns = (stream_start.elapsed().as_nanos() / 100) as i64;
 
-                            match enc.encode_nv12(nv12_ref, pts_100ns) {
-                                Ok(Some(nal)) => {
-                                    last_encoded_at = Some(Instant::now());
-                                    let is_idr =
-                                        annex_b_is_idr_for_codec(&nal, vid_thread_cfg.codec);
-                                    let _ = vid_tx.try_send(VideoFrameUnit {
-                                        annex_b: nal,
-                                        is_idr,
-                                    });
+                            match enc.encode_nv12_all(nv12_ref, pts_100ns) {
+                                Ok(frames) => {
+                                    for nal in frames {
+                                        last_encoded_at = Some(Instant::now());
+                                        let is_idr =
+                                            annex_b_is_idr_for_codec(&nal, vid_thread_cfg.codec);
+                                        let _ = vid_tx.try_send(VideoFrameUnit {
+                                            annex_b: nal,
+                                            is_idr,
+                                        });
+                                    }
                                 }
-                                Ok(None) => {}
                                 Err(e) => {
                                     let should_log = last_enc_err_log
                                         .map(|t| t.elapsed() >= Duration::from_secs(2))
@@ -1525,11 +1918,14 @@ impl StreamingSessionManager {
                         }
                     }
                 });
-            if let Err(e) = spawn_res {
-                self.logs.error(
-                    "stream",
-                    format!("Failed to spawn video capture/encode thread: {e}"),
-                );
+            match spawn_res {
+                Ok(h) => spawned_handles.push(h),
+                Err(e) => {
+                    self.logs.error(
+                        "stream",
+                        format!("Failed to spawn video capture/encode thread: {e}"),
+                    );
+                }
             }
         }
 
@@ -1617,9 +2013,11 @@ impl StreamingSessionManager {
                             loop {
                                 match cap.read_pcm_i16() {
                                     Ok(Some(pkt)) => {
-                                        for opus_frame in
-                                            framer.push_pcm_and_encode(&pkt.pcm_i16, pkt.channels)
-                                        {
+                                        for opus_frame in framer.push_pcm_with_rate_and_encode(
+                                            &pkt.pcm_i16,
+                                            pkt.channels,
+                                            pkt.sample_rate,
+                                        ) {
                                             let _ = aud_tx.try_send(opus_frame);
                                         }
                                     }
@@ -1644,31 +2042,50 @@ impl StreamingSessionManager {
                         std::thread::sleep(Duration::from_millis(4));
                     }
                 });
-            if let Err(e) = spawn_res {
-                self.logs.error(
-                    "audio",
-                    format!("Failed to spawn WASAPI audio thread: {e}"),
-                );
+            match spawn_res {
+                Ok(h) => spawned_handles.push(h),
+                Err(e) => {
+                    self.logs.error(
+                        "audio",
+                        format!("Failed to spawn WASAPI audio thread: {e}"),
+                    );
+                }
             }
+        }
+
+        if !spawned_handles.is_empty() {
+            let mut guard = self.inner.lock().expect("stream mutex poisoned");
+            guard.os_threads.extend(spawned_handles);
         }
 
         Ok(ports)
     }
 
-    pub fn stop_session(&self) {
-        let mut guard = self.inner.lock().expect("stream mutex poisoned");
-        if let Some(tx) = guard.shutdown_tx.take() {
-            let _ = tx.send(true);
+    /// Asynchronously stops the active session and joins all OS threads & async UDP tasks
+    /// so sockets (`47998/47999/48000`) and DXGI/MFT handles are 100% released before returning.
+    pub async fn stop_session_async(&self) {
+        let (os_threads, async_tasks) = self.take_teardown_handles(true);
+        for t in async_tasks {
+            let _ = tokio::time::timeout(Duration::from_millis(500), t).await;
         }
-        guard.running.store(false, Ordering::SeqCst);
-        guard.idr_requested = Arc::new(AtomicBool::new(false));
-        guard.bound_ports = None;
-        guard.media_started = false;
-        guard.video_tx = None;
-        guard.audio_tx = None;
-        guard.active_config = None;
-        guard.client_video_addr = None;
-        guard.client_audio_addr = None;
+        if !os_threads.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || {
+                for h in os_threads {
+                    let _ = h.join();
+                }
+            })
+            .await;
+        }
+    }
+
+    pub fn stop_session(&self) {
+        let (os_threads, async_tasks) = self.take_teardown_handles(true);
+        for t in async_tasks {
+            t.abort();
+        }
+        for h in os_threads {
+            let _ = h.join();
+        }
     }
 }
 
@@ -1804,6 +2221,33 @@ mod tests {
             parse_moonlight_input_packet(&hscr),
             Some(InputEvent::MouseScrollHorizontal { delta: -60 })
         );
+
+        // Extended Right Ctrl via generic VK_CONTROL + MODIFIER_EXTENDED
+        let mut rctrl = Vec::new();
+        rctrl.extend_from_slice(&10u32.to_be_bytes());
+        rctrl.extend_from_slice(&KEY_DOWN_EVENT_MAGIC.to_le_bytes());
+        rctrl.push(0x00);
+        rctrl.extend_from_slice(&0x8011u16.to_le_bytes()); // VK_CONTROL
+        rctrl.push(MODIFIER_EXTENDED_BIT);
+        rctrl.extend_from_slice(&0u16.to_le_bytes());
+        assert_eq!(
+            parse_moonlight_input_packet(&rctrl),
+            Some(InputEvent::Key {
+                vk_code: 0xA3, // VK_RCONTROL
+                pressed: true,
+            })
+        );
+
+        // UTF8_TEXT_EVENT_MAGIC (0x00000017) with Chinese UTF-8 text
+        let text = "你好";
+        let mut uni = Vec::new();
+        uni.extend_from_slice(&((4 + text.len()) as u32).to_be_bytes());
+        uni.extend_from_slice(&UTF8_TEXT_EVENT_MAGIC.to_le_bytes());
+        uni.extend_from_slice(text.as_bytes());
+        assert_eq!(
+            parse_moonlight_input_packet(&uni),
+            Some(InputEvent::unicode_text(text))
+        );
     }
 
     #[test]
@@ -1851,9 +2295,56 @@ mod tests {
         ss_ping.extend_from_slice(&expected);
         ss_ping.extend_from_slice(&1u32.to_be_bytes());
         assert!(is_valid_udp_ping(&ss_ping, &expected));
-        assert!(is_valid_udp_ping(b"PING", &expected));
-        assert!(is_valid_udp_ping(&[0, 0, 0, 4], &expected));
+        // When an active session has X-SS-Ping-Payload, stale/legacy pings MUST be rejected
+        assert!(!is_valid_udp_ping(b"PING", &expected));
+        assert!(!is_valid_udp_ping(&[0, 0, 0, 4], &expected));
         assert!(!is_valid_udp_ping(b"WRONG_PAYLOAD_001234", &expected));
+
+        // Legacy fallback only applies when expected_ss_payload is all zeros
+        let zero_expected = [0u8; 16];
+        assert!(is_valid_udp_ping(b"PING", &zero_expected));
+        assert!(is_valid_udp_ping(&[0, 0, 0, 4], &zero_expected));
+        assert!(!is_valid_udp_ping(b"NOPE", &zero_expected));
+    }
+
+    #[tokio::test]
+    async fn session_teardown_and_immediate_rebind_on_same_ports_never_hits_addr_in_use() {
+        let logs = HostLogRing::new(64, None);
+        let mgr = StreamingSessionManager::new(logs);
+        mgr.configure_test_hooks(false, false, None);
+
+        // Bind once on ephemeral ports to discover 3 free ports, then rebind those EXACT ports twice!
+        let cfg1 = StreamSessionConfig {
+            video_port: 0,
+            control_port: 0,
+            audio_port: 0,
+            ..Default::default()
+        };
+        mgr.prepare_session_async(cfg1).await;
+        let (vp, cp, ap) = mgr.ensure_transport_bound().await.expect("initial bind");
+        assert_ne!(vp, 0);
+        assert_ne!(cp, 0);
+        assert_ne!(ap, 0);
+
+        // Immediately prepare_session_async + rebind on the EXACT same ports (simulating rapid /resume reconnect)
+        for _ in 0..3 {
+            let cfg_next = StreamSessionConfig {
+                video_port: vp,
+                control_port: cp,
+                audio_port: ap,
+                ..Default::default()
+            };
+            mgr.prepare_session_async(cfg_next).await;
+            let (vp2, cp2, ap2) = mgr
+                .ensure_transport_bound()
+                .await
+                .expect("rebind on identical ports after teardown must succeed without AddrInUse");
+            assert_eq!((vp2, cp2, ap2), (vp, cp, ap));
+        }
+
+        mgr.stop_session_async().await;
+        assert_eq!(mgr.current_app_id(), 0);
+        assert_eq!(mgr.active_client_count(), 0);
     }
 
     #[test]

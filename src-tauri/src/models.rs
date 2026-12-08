@@ -371,3 +371,12 @@ pub struct ShortcutItem {
     pub action: String,
     pub description: String,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemotePowerResult {
+    pub host_ip: String,
+    pub action: String,
+    pub accepted: bool,
+    pub delay_secs: u32,
+    pub message: String,
+}

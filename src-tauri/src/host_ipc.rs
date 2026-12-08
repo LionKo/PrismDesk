@@ -234,8 +234,7 @@ fn query_status_over_pipe() -> Result<UnifiedHostStatus, String> {
     }
 }
 
-#[tauri::command]
-pub fn get_unified_host_status() -> Result<UnifiedHostStatus, String> {
+pub fn get_unified_host_status_sync() -> Result<UnifiedHostStatus, String> {
     match query_status_over_pipe() {
         Ok(status) => Ok(status),
         Err(err) => Ok(build_offline_status(Some(err))),
@@ -243,7 +242,13 @@ pub fn get_unified_host_status() -> Result<UnifiedHostStatus, String> {
 }
 
 #[tauri::command]
-pub fn start_host_service() -> Result<UnifiedHostStatus, String> {
+pub async fn get_unified_host_status() -> Result<UnifiedHostStatus, String> {
+    tokio::task::spawn_blocking(get_unified_host_status_sync)
+        .await
+        .map_err(|e| format!("查询宿主服务状态任务异常: {e}"))?
+}
+
+pub fn start_host_service_sync() -> Result<UnifiedHostStatus, String> {
     let pipe = pipe_name();
     // 1. If PrismDeskService is already reachable over Named Pipe, start streaming listeners directly.
     if let Ok(resp) = send_ipc_request_sync(&pipe, IpcRequest::StartStreamingHost) {
@@ -269,16 +274,45 @@ pub fn start_host_service() -> Result<UnifiedHostStatus, String> {
 
     // 2. Otherwise start Windows Service if registered, else launch user-mode background process.
     let installed = is_windows_service_installed("PrismDeskService");
+    let mut sc_start_err: Option<String> = None;
     if installed {
         let mut cmd = Command::new("sc.exe");
         cmd.args(["start", "PrismDeskService"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         #[cfg(windows)]
         {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        let _ = cmd.status();
+        match cmd.output() {
+            Ok(out) if !out.status.success() => {
+                let stdout_s = String::from_utf8_lossy(&out.stdout);
+                let stderr_s = String::from_utf8_lossy(&out.stderr);
+                let detail = format!("{} {}", stdout_s.trim(), stderr_s.trim()).trim().to_string();
+                let lower = detail.to_ascii_lowercase();
+                // 1056 = ERROR_SERVICE_ALREADY_RUNNING (not an error)
+                if !lower.contains("1056") && !lower.contains("already running") {
+                    let msg = if lower.contains("5") || lower.contains("access is denied") || detail.contains("拒绝访问") {
+                        "启动系统服务 PrismDeskService 需要管理员权限（拒绝访问），请以管理员身份运行或通过服务管理器启动".to_string()
+                    } else if detail.is_empty() {
+                        format!("sc.exe start PrismDeskService 失败（退出码 {:?}）", out.status.code())
+                    } else {
+                        format!("sc.exe start PrismDeskService 失败：{detail}")
+                    };
+                    logger::log_entry(LogLevel::Warn, LogComponent::Host, "prismdesk::host_ipc", &msg);
+                    sc_start_err = Some(msg);
+                }
+            }
+            Err(e) => {
+                let msg = format!("执行 sc.exe start PrismDeskService 失败：{e}");
+                logger::log_entry(LogLevel::Warn, LogComponent::Host, "prismdesk::host_ipc", &msg);
+                sc_start_err = Some(msg);
+            }
+            _ => {}
+        }
+        if let Some(err_msg) = sc_start_err {
+            return Err(err_msg);
+        }
     } else if let Some(exe) = find_service_executable() {
         let cfg = config::get_config_snapshot();
         let http_port = cfg.host_listen_port;
@@ -318,10 +352,23 @@ pub fn start_host_service() -> Result<UnifiedHostStatus, String> {
         return Err("未找到 prismdesk-service.exe，请先完成构建或部署".to_string());
     }
 
-    // Wait briefly for the Named Pipe to come online.
-    for _ in 0..20 {
-        std::thread::sleep(std::time::Duration::from_millis(100));
+    // Wait briefly for the Named Pipe to come online, and activate streaming listeners if idle.
+    for _ in 0..25 {
+        std::thread::sleep(std::time::Duration::from_millis(120));
         if let Ok(status) = query_status_over_pipe() {
+            if !status.service_running {
+                if let Ok(resp) = send_ipc_request_sync(&pipe, IpcRequest::StartStreamingHost) {
+                    if resp.ok {
+                        if let Some(IpcResponseData::HostStatus(snap)) = resp.data {
+                            return Ok(map_snapshot_to_unified_status(
+                                snap,
+                                is_windows_service_installed("PrismDeskService"),
+                                detect_legacy_service_conflict(),
+                            ));
+                        }
+                    }
+                }
+            }
             return Ok(status);
         }
     }
@@ -332,7 +379,13 @@ pub fn start_host_service() -> Result<UnifiedHostStatus, String> {
 }
 
 #[tauri::command]
-pub fn stop_host_service() -> Result<UnifiedHostStatus, String> {
+pub async fn start_host_service() -> Result<UnifiedHostStatus, String> {
+    tokio::task::spawn_blocking(start_host_service_sync)
+        .await
+        .map_err(|e| format!("启动宿主服务任务异常: {e}"))?
+}
+
+pub fn stop_host_service_sync() -> Result<UnifiedHostStatus, String> {
     let pipe = pipe_name();
     let stop_resp = send_ipc_request_sync(&pipe, IpcRequest::StopStreamingHost);
     logger::log_entry(
@@ -365,7 +418,13 @@ pub fn stop_host_service() -> Result<UnifiedHostStatus, String> {
 }
 
 #[tauri::command]
-pub fn approve_incoming_pair(request_id: String, pin: String) -> Result<bool, String> {
+pub async fn stop_host_service() -> Result<UnifiedHostStatus, String> {
+    tokio::task::spawn_blocking(stop_host_service_sync)
+        .await
+        .map_err(|e| format!("停止宿主服务任务异常: {e}"))?
+}
+
+pub fn approve_incoming_pair_sync(request_id: String, pin: String) -> Result<bool, String> {
     if pin.len() != 4 || !pin.bytes().all(|b| b.is_ascii_digit()) {
         return Err("PIN 必须是 4 位数字".to_string());
     }
@@ -391,110 +450,133 @@ pub fn approve_incoming_pair(request_id: String, pin: String) -> Result<bool, St
 }
 
 #[tauri::command]
-pub fn reject_incoming_pair(request_id: String) -> Result<bool, String> {
-    let resp = send_ipc_request_sync(
-        &pipe_name(),
-        IpcRequest::RejectPendingPair {
-            request_id: request_id.clone(),
-        },
-    )?;
-    if !resp.ok {
-        return Err(resp
-            .error
-            .unwrap_or_else(|| "拒绝配对请求失败".to_string()));
-    }
-    logger::log_entry(
-        LogLevel::Warn,
-        LogComponent::Host,
-        "prismdesk::host_ipc",
-        format!("已拒绝远端配对请求 {}", request_id),
-    );
-    Ok(matches!(resp.data, Some(IpcResponseData::Bool(true))))
+pub async fn approve_incoming_pair(request_id: String, pin: String) -> Result<bool, String> {
+    tokio::task::spawn_blocking(move || approve_incoming_pair_sync(request_id, pin))
+        .await
+        .map_err(|e| format!("批准配对任务异常: {e}"))?
 }
 
 #[tauri::command]
-pub fn get_pending_pair_requests() -> Result<Vec<PendingPairRequest>, String> {
-    let Ok(resp) = send_ipc_request_sync(&pipe_name(), IpcRequest::GetPendingPairRequests) else {
-        return Ok(Vec::new());
-    };
-    if !resp.ok {
-        return Ok(Vec::new());
-    }
-    match resp.data {
-        Some(IpcResponseData::PendingPairs(list)) => {
-            Ok(list.into_iter().map(map_pending_pair).collect())
+pub async fn reject_incoming_pair(request_id: String) -> Result<bool, String> {
+    tokio::task::spawn_blocking(move || {
+        let resp = send_ipc_request_sync(
+            &pipe_name(),
+            IpcRequest::RejectPendingPair {
+                request_id: request_id.clone(),
+            },
+        )?;
+        if !resp.ok {
+            return Err(resp
+                .error
+                .unwrap_or_else(|| "拒绝配对请求失败".to_string()));
         }
-        _ => Ok(Vec::new()),
-    }
+        logger::log_entry(
+            LogLevel::Warn,
+            LogComponent::Host,
+            "prismdesk::host_ipc",
+            format!("已拒绝远端配对请求 {}", request_id),
+        );
+        Ok(matches!(resp.data, Some(IpcResponseData::Bool(true))))
+    })
+    .await
+    .map_err(|e| format!("拒绝配对任务异常: {e}"))?
 }
 
 #[tauri::command]
-pub fn set_host_privacy_mode(enabled: bool) -> Result<UnifiedHostStatus, String> {
-    let _ = config::mutate_config(|cfg| {
-        cfg.host_privacy_blackout = enabled;
-    });
-
-    let cfg = config::get_config_snapshot();
-    match send_ipc_request_sync(
-        &pipe_name(),
-        IpcRequest::SetPrivacyBlackout {
-            enabled,
-            ensure_only_display: Some(cfg.host_ensure_only_display),
-            headless_mode: Some(cfg.host_headless_mode),
-        },
-    ) {
-        Ok(resp) if resp.ok => {
-            if let Some(IpcResponseData::HostStatus(snap)) = resp.data {
-                logger::log_entry(
-                    LogLevel::Info,
-                    LogComponent::Vda,
-                    "prismdesk::host_ipc",
-                    format!("已更新宿主隐私黑屏策略：enabled={enabled}"),
-                );
-                return Ok(map_snapshot_to_unified_status(
-                    snap,
-                    is_windows_service_installed("PrismDeskService"),
-                    detect_legacy_service_conflict(),
-                ));
+pub async fn get_pending_pair_requests() -> Result<Vec<PendingPairRequest>, String> {
+    tokio::task::spawn_blocking(|| {
+        let Ok(resp) = send_ipc_request_sync(&pipe_name(), IpcRequest::GetPendingPairRequests) else {
+            return Ok(Vec::new());
+        };
+        if !resp.ok {
+            return Ok(Vec::new());
+        }
+        match resp.data {
+            Some(IpcResponseData::PendingPairs(list)) => {
+                Ok(list.into_iter().map(map_pending_pair).collect())
             }
-            Ok(build_offline_status(None))
+            _ => Ok(Vec::new()),
         }
-        Ok(resp) => Err(resp.error.unwrap_or_else(|| "更新隐私黑屏策略失败".to_string())),
-        Err(_) => Ok(build_offline_status(None)),
-    }
+    })
+    .await
+    .map_err(|e| format!("查询待审批配对任务异常: {e}"))?
 }
 
 #[tauri::command]
-pub fn set_host_auto_pair_same_tailnet(enabled: bool) -> Result<UnifiedHostStatus, String> {
-    let _ = config::mutate_config(|cfg| {
-        cfg.auto_pair_same_tailnet = enabled;
-    });
+pub async fn set_host_privacy_mode(enabled: bool) -> Result<UnifiedHostStatus, String> {
+    tokio::task::spawn_blocking(move || {
+        let _ = config::mutate_config(|cfg| {
+            cfg.host_privacy_blackout = enabled;
+        });
 
-    match send_ipc_request_sync(
-        &pipe_name(),
-        IpcRequest::SetAutoPairSameTailnet { enabled },
-    ) {
-        Ok(resp) if resp.ok => {
-            if let Some(IpcResponseData::HostStatus(snap)) = resp.data {
-                logger::log_entry(
-                    LogLevel::Info,
-                    LogComponent::Host,
-                    "prismdesk::host_ipc",
-                    format!("已更新同账号 Tailscale 免 PIN 自动配对策略：enabled={enabled}"),
-                );
-                return Ok(map_snapshot_to_unified_status(
-                    snap,
-                    is_windows_service_installed("PrismDeskService"),
-                    detect_legacy_service_conflict(),
-                ));
+        let cfg = config::get_config_snapshot();
+        match send_ipc_request_sync(
+            &pipe_name(),
+            IpcRequest::SetPrivacyBlackout {
+                enabled,
+                ensure_only_display: Some(cfg.host_ensure_only_display),
+                headless_mode: Some(cfg.host_headless_mode),
+            },
+        ) {
+            Ok(resp) if resp.ok => {
+                if let Some(IpcResponseData::HostStatus(snap)) = resp.data {
+                    logger::log_entry(
+                        LogLevel::Info,
+                        LogComponent::Vda,
+                        "prismdesk::host_ipc",
+                        format!("已更新宿主隐私黑屏策略：enabled={enabled}"),
+                    );
+                    return Ok(map_snapshot_to_unified_status(
+                        snap,
+                        is_windows_service_installed("PrismDeskService"),
+                        detect_legacy_service_conflict(),
+                    ));
+                }
+                Ok(build_offline_status(None))
             }
-            Ok(build_offline_status(None))
+            Ok(resp) => Err(resp.error.unwrap_or_else(|| "更新隐私黑屏策略失败".to_string())),
+            Err(_) => Ok(build_offline_status(None)),
         }
-        Ok(resp) => Err(resp
-            .error
-            .unwrap_or_else(|| "更新同账号 Tailscale 免 PIN 自动配对策略失败".to_string())),
-        Err(_) => Ok(build_offline_status(None)),
-    }
+    })
+    .await
+    .map_err(|e| format!("更新隐私黑屏策略任务异常: {e}"))?
+}
+
+#[tauri::command]
+pub async fn set_host_auto_pair_same_tailnet(enabled: bool) -> Result<UnifiedHostStatus, String> {
+    tokio::task::spawn_blocking(move || {
+        let _ = config::mutate_config(|cfg| {
+            cfg.auto_pair_same_tailnet = enabled;
+        });
+
+        match send_ipc_request_sync(
+            &pipe_name(),
+            IpcRequest::SetAutoPairSameTailnet { enabled },
+        ) {
+            Ok(resp) if resp.ok => {
+                if let Some(IpcResponseData::HostStatus(snap)) = resp.data {
+                    logger::log_entry(
+                        LogLevel::Info,
+                        LogComponent::Host,
+                        "prismdesk::host_ipc",
+                        format!("已更新同账号 Tailscale 免 PIN 自动配对策略：enabled={enabled}"),
+                    );
+                    return Ok(map_snapshot_to_unified_status(
+                        snap,
+                        is_windows_service_installed("PrismDeskService"),
+                        detect_legacy_service_conflict(),
+                    ));
+                }
+                Ok(build_offline_status(None))
+            }
+            Ok(resp) => Err(resp
+                .error
+                .unwrap_or_else(|| "更新同账号 Tailscale 免 PIN 自动配对策略失败".to_string())),
+            Err(_) => Ok(build_offline_status(None)),
+        }
+    })
+    .await
+    .map_err(|e| format!("更新自动配对策略任务异常: {e}"))?
 }
 
 /// Internal helper called by `native_client::revoke_paired_host` to also revoke a paired
@@ -544,11 +626,11 @@ pub fn fetch_host_recent_logs_silent(limit: usize) -> Result<Vec<UnifiedLogEntry
 /// Internal helper called by `tray.rs` when user clicks "切换本机被控宿主服务" in the tray menu.
 pub fn toggle_host_service_from_tray() -> String {
     match query_status_over_pipe() {
-        Ok(st) if st.service_running => match stop_host_service() {
+        Ok(st) if st.service_running => match stop_host_service_sync() {
             Ok(_) => "已停止本机被控宿主服务".to_string(),
             Err(e) => format!("停止失败：{e}"),
         },
-        _ => match start_host_service() {
+        _ => match start_host_service_sync() {
             Ok(st) if st.service_running => {
                 format!("已启动本机被控宿主服务（端口 {}）", st.listen_port)
             }
@@ -586,8 +668,8 @@ mod tests {
 
     #[test]
     fn rejects_invalid_pin_before_ipc() {
-        assert!(approve_incoming_pair("req-1".into(), "12ab".into()).is_err());
-        assert!(approve_incoming_pair("req-1".into(), "123".into()).is_err());
+        assert!(approve_incoming_pair_sync("req-1".into(), "12ab".into()).is_err());
+        assert!(approve_incoming_pair_sync("req-1".into(), "123".into()).is_err());
     }
 
     #[test]

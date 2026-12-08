@@ -110,7 +110,9 @@ pub fn evaluate_gpu_encoder_truth(
     let hevc_8bit = mft_has_hevc || is_rtx_30_series || is_rx_6000_series || is_av1_hw_gen;
     let hevc_10bit_hdr = hevc_8bit;
     let hevc_444 = vendor == "NVIDIA" && !is_rx_6000_series;
-    let av1_encode = is_av1_hw_gen && !is_rtx_30_series && !is_rx_6000_series;
+    // AV1 encoding is not yet implemented in core-host MftHardwareEncoder; never advertise
+    // CODEC_MODE_AV1_MAIN8 / AV1/90000 until a real AV1 MFT encoder pipeline exists.
+    let av1_encode = false;
 
     let mut mask = 0u32;
     if h264_hw {
@@ -132,8 +134,8 @@ pub fn evaluate_gpu_encoder_truth(
     } else if is_rtx_30_series {
         "NVIDIA NVENC (Ampere): SDR HEVC 8-bit & HDR HEVC Main10 supported; AV1 HW encode unsupported"
             .to_string()
-    } else if av1_encode {
-        "Hardware H.264 / HEVC / AV1 encoding supported via Windows Media Foundation MFT"
+    } else if is_av1_hw_gen {
+        "Hardware H.264 / HEVC via Windows Media Foundation MFT (AV1 stream host encode disabled)"
             .to_string()
     } else {
         "Hardware H.264 / HEVC via Windows Media Foundation MFT".to_string()
@@ -156,6 +158,7 @@ pub fn evaluate_gpu_encoder_truth(
 /// Probes the local Windows host's primary hardware GPU and Media Foundation hardware MFTs.
 pub fn probe_host_encoder_capabilities() -> HostEncoderCapabilities {
     let mft_encoders = enumerate_hardware_encoders().unwrap_or_default();
+    let mft_has_hevc = mft_encoders.iter().any(|m| m.codec == HostVideoCodec::Hevc);
     let adapters = enumerate_dxgi_adapters().unwrap_or_default();
     // Pick the first real hardware GPU (NVIDIA / AMD / Intel), skipping virtual display & Basic Render Driver.
     let primary_adapter = adapters
@@ -170,45 +173,327 @@ pub fn probe_host_encoder_capabilities() -> HostEncoderCapabilities {
         .or_else(|| adapters.first().map(|(n, _, _)| n.clone()))
         .unwrap_or_else(|| "Generic DXGI Adapter".to_string());
 
-    evaluate_gpu_encoder_truth(&primary_adapter, mft_encoders)
+    let mut caps = evaluate_gpu_encoder_truth(&primary_adapter, mft_encoders);
+    // Truthful live MFT gate: never advertise HEVC to clients unless a real HEVC MFT is actually present.
+    if !mft_has_hevc {
+        caps.hevc_8bit = false;
+        caps.hevc_10bit_hdr = false;
+        caps.server_codec_mode_support &= !(CODEC_MODE_HEVC | CODEC_MODE_HEVC_MAIN10);
+    }
+    caps
+}
+
+/// Reusable scratch state for zero-allocation BGRA -> NV12 conversion & high-quality bilinear scaling.
+#[derive(Debug, Default)]
+pub struct Nv12ScalerScratch {
+    cached_src_w: usize,
+    cached_dst_w: usize,
+    x0_map: Vec<usize>,
+    x1_map: Vec<usize>,
+    wx_map: Vec<u32>,
+}
+
+impl Nv12ScalerScratch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    fn sample_bilinear_rgb(
+        row0: &[u8],
+        row1: &[u8],
+        x0: usize,
+        x1: usize,
+        wx: u32,
+        wy: u32,
+    ) -> (i32, i32, i32) {
+        let iwx = 256 - wx;
+        let iwy = 256 - wy;
+        let w00 = iwx * iwy;
+        let w10 = wx * iwy;
+        let w01 = iwx * wy;
+        let w11 = wx * wy;
+        let b = (row0[x0] as u32 * w00
+            + row0[x1] as u32 * w10
+            + row1[x0] as u32 * w01
+            + row1[x1] as u32 * w11
+            + 32768)
+            >> 16;
+        let g = (row0[x0 + 1] as u32 * w00
+            + row0[x1 + 1] as u32 * w10
+            + row1[x0 + 1] as u32 * w01
+            + row1[x1 + 1] as u32 * w11
+            + 32768)
+            >> 16;
+        let r = (row0[x0 + 2] as u32 * w00
+            + row0[x1 + 2] as u32 * w10
+            + row1[x0 + 2] as u32 * w01
+            + row1[x1 + 2] as u32 * w11
+            + 32768)
+            >> 16;
+        (r as i32, g as i32, b as i32)
+    }
+
+    /// Converts BGRA8 `(src_w, src_h)` directly into reusable `out_nv12` buffer of `(dst_w, dst_h)`
+    /// (BT.709 limited-range with 2x2 area-averaged chroma to keep ClearType text sharp)
+    /// with zero per-frame heap allocations once warmed up.
+    pub fn convert_into(
+        &mut self,
+        bgra: &[u8],
+        src_w: usize,
+        src_h: usize,
+        dst_w: usize,
+        dst_h: usize,
+        out_nv12: &mut Vec<u8>,
+    ) {
+        if dst_w == 0 || dst_h == 0 {
+            out_nv12.clear();
+            return;
+        }
+
+        let y_plane_len = dst_w * dst_h;
+        let uv_stride = (dst_w / 2) * 2;
+        let uv_plane_len = uv_stride * (dst_h / 2);
+        let total_len = y_plane_len + uv_plane_len;
+        if out_nv12.len() != total_len {
+            out_nv12.resize(total_len, 0);
+        }
+
+        if src_w == 0 || src_h == 0 || bgra.len() < src_w.saturating_mul(src_h).saturating_mul(4) {
+            out_nv12[..y_plane_len].fill(16);
+            out_nv12[y_plane_len..].fill(128);
+            return;
+        }
+
+        let (y_plane, uv_plane) = out_nv12.split_at_mut(y_plane_len);
+        let src_stride = src_w * 4;
+
+        // Fast pixel-exact 1:1 path with proper 2x2 chroma averaging (prevents ClearType color fringes)
+        if src_w == dst_w && src_h == dst_h {
+            let pair_rows = dst_h / 2;
+            let pair_cols = dst_w / 2;
+            for py in 0..pair_rows {
+                let y0 = py * 2;
+                let y1 = y0 + 1;
+                let src0 = &bgra[y0 * src_stride..(y0 + 1) * src_stride];
+                let src1 = &bgra[y1 * src_stride..(y1 + 1) * src_stride];
+                let (y_top, y_rest) = y_plane[y0 * dst_w..(y1 + 1) * dst_w].split_at_mut(dst_w);
+                let y_bot = &mut y_rest[..dst_w];
+                let uv_row = &mut uv_plane[py * uv_stride..py * uv_stride + uv_stride];
+
+                for px in 0..pair_cols {
+                    let x0 = px * 2;
+                    let o0 = x0 * 4;
+                    let o1 = o0 + 4;
+
+                    let b00 = src0[o0] as i32;
+                    let g00 = src0[o0 + 1] as i32;
+                    let r00 = src0[o0 + 2] as i32;
+                    let b10 = src0[o1] as i32;
+                    let g10 = src0[o1 + 1] as i32;
+                    let r10 = src0[o1 + 2] as i32;
+
+                    let b01 = src1[o0] as i32;
+                    let g01 = src1[o0 + 1] as i32;
+                    let r01 = src1[o0 + 2] as i32;
+                    let b11 = src1[o1] as i32;
+                    let g11 = src1[o1 + 1] as i32;
+                    let r11 = src1[o1 + 2] as i32;
+
+                    y_top[x0] =
+                        (((47 * r00 + 157 * g00 + 16 * b00 + 128) >> 8) + 16).clamp(16, 235) as u8;
+                    y_top[x0 + 1] =
+                        (((47 * r10 + 157 * g10 + 16 * b10 + 128) >> 8) + 16).clamp(16, 235) as u8;
+                    y_bot[x0] =
+                        (((47 * r01 + 157 * g01 + 16 * b01 + 128) >> 8) + 16).clamp(16, 235) as u8;
+                    y_bot[x0 + 1] =
+                        (((47 * r11 + 157 * g11 + 16 * b11 + 128) >> 8) + 16).clamp(16, 235) as u8;
+
+                    let r_avg = (r00 + r10 + r01 + r11 + 2) >> 2;
+                    let g_avg = (g00 + g10 + g01 + g11 + 2) >> 2;
+                    let b_avg = (b00 + b10 + b01 + b11 + 2) >> 2;
+                    uv_row[x0] = (((-26 * r_avg - 87 * g_avg + 112 * b_avg + 128) >> 8) + 128)
+                        .clamp(16, 240) as u8;
+                    uv_row[x0 + 1] = (((112 * r_avg - 102 * g_avg - 10 * b_avg + 128) >> 8) + 128)
+                        .clamp(16, 240) as u8;
+                }
+                if (dst_w & 1) != 0 {
+                    let x = dst_w - 1;
+                    let o = x * 4;
+                    let (b0, g0, r0) = (src0[o] as i32, src0[o + 1] as i32, src0[o + 2] as i32);
+                    let (b1, g1, r1) = (src1[o] as i32, src1[o + 1] as i32, src1[o + 2] as i32);
+                    y_top[x] =
+                        (((47 * r0 + 157 * g0 + 16 * b0 + 128) >> 8) + 16).clamp(16, 235) as u8;
+                    y_bot[x] =
+                        (((47 * r1 + 157 * g1 + 16 * b1 + 128) >> 8) + 16).clamp(16, 235) as u8;
+                }
+            }
+            if (dst_h & 1) != 0 {
+                let y = dst_h - 1;
+                let src_row = &bgra[y * src_stride..(y + 1) * src_stride];
+                let y_row = &mut y_plane[y * dst_w..(y + 1) * dst_w];
+                for x in 0..dst_w {
+                    let px = x * 4;
+                    let (b, g, r) = (
+                        src_row[px] as i32,
+                        src_row[px + 1] as i32,
+                        src_row[px + 2] as i32,
+                    );
+                    y_row[x] = (((47 * r + 157 * g + 16 * b + 128) >> 8) + 16).clamp(16, 235) as u8;
+                }
+            }
+            return;
+        }
+
+        // High-quality bilinear scaling path (fixed-point 8-bit weights + 2x2 chroma averaging)
+        if self.cached_src_w != src_w || self.cached_dst_w != dst_w {
+            self.x0_map.clear();
+            self.x1_map.clear();
+            self.wx_map.clear();
+            self.x0_map.reserve(dst_w);
+            self.x1_map.reserve(dst_w);
+            self.wx_map.reserve(dst_w);
+            for dx in 0..dst_w {
+                // Center-aligned pixel mapping: (dx + 0.5) * src_w / dst_w - 0.5
+                let num = (dx as i64 * 2 + 1) * (src_w as i64) * 128 - (dst_w as i64) * 128;
+                let pos_fp = (num / (dst_w as i64)).clamp(0, ((src_w - 1) as i64) * 256) as usize;
+                let x0 = (pos_fp >> 8).min(src_w - 1);
+                let x1 = (x0 + 1).min(src_w - 1);
+                let wx = (pos_fp & 0xFF) as u32;
+                self.x0_map.push(x0 * 4);
+                self.x1_map.push(x1 * 4);
+                self.wx_map.push(wx);
+            }
+            self.cached_src_w = src_w;
+            self.cached_dst_w = dst_w;
+        }
+
+        let compute_y_coord = |dy: usize| -> (usize, usize, u32) {
+            let num = (dy as i64 * 2 + 1) * (src_h as i64) * 128 - (dst_h as i64) * 128;
+            let pos_fp = (num / (dst_h as i64)).clamp(0, ((src_h - 1) as i64) * 256) as usize;
+            let y0 = (pos_fp >> 8).min(src_h - 1);
+            let y1 = (y0 + 1).min(src_h - 1);
+            (y0, y1, (pos_fp & 0xFF) as u32)
+        };
+
+        let pair_rows = dst_h / 2;
+        let pair_cols = dst_w / 2;
+        for py in 0..pair_rows {
+            let dy0 = py * 2;
+            let dy1 = dy0 + 1;
+            let (sy0a, sy0b, wy0) = compute_y_coord(dy0);
+            let (sy1a, sy1b, wy1) = compute_y_coord(dy1);
+            let row0a = &bgra[sy0a * src_stride..(sy0a + 1) * src_stride];
+            let row0b = &bgra[sy0b * src_stride..(sy0b + 1) * src_stride];
+            let row1a = &bgra[sy1a * src_stride..(sy1a + 1) * src_stride];
+            let row1b = &bgra[sy1b * src_stride..(sy1b + 1) * src_stride];
+
+            let (y_top, y_rest) = y_plane[dy0 * dst_w..(dy1 + 1) * dst_w].split_at_mut(dst_w);
+            let y_bot = &mut y_rest[..dst_w];
+            let uv_row = &mut uv_plane[py * uv_stride..py * uv_stride + uv_stride];
+
+            for px in 0..pair_cols {
+                let dx0 = px * 2;
+                let dx1 = dx0 + 1;
+                let (r00, g00, b00) = Self::sample_bilinear_rgb(
+                    row0a,
+                    row0b,
+                    self.x0_map[dx0],
+                    self.x1_map[dx0],
+                    self.wx_map[dx0],
+                    wy0,
+                );
+                let (r10, g10, b10) = Self::sample_bilinear_rgb(
+                    row0a,
+                    row0b,
+                    self.x0_map[dx1],
+                    self.x1_map[dx1],
+                    self.wx_map[dx1],
+                    wy0,
+                );
+                let (r01, g01, b01) = Self::sample_bilinear_rgb(
+                    row1a,
+                    row1b,
+                    self.x0_map[dx0],
+                    self.x1_map[dx0],
+                    self.wx_map[dx0],
+                    wy1,
+                );
+                let (r11, g11, b11) = Self::sample_bilinear_rgb(
+                    row1a,
+                    row1b,
+                    self.x0_map[dx1],
+                    self.x1_map[dx1],
+                    self.wx_map[dx1],
+                    wy1,
+                );
+
+                y_top[dx0] =
+                    (((47 * r00 + 157 * g00 + 16 * b00 + 128) >> 8) + 16).clamp(16, 235) as u8;
+                y_top[dx1] =
+                    (((47 * r10 + 157 * g10 + 16 * b10 + 128) >> 8) + 16).clamp(16, 235) as u8;
+                y_bot[dx0] =
+                    (((47 * r01 + 157 * g01 + 16 * b01 + 128) >> 8) + 16).clamp(16, 235) as u8;
+                y_bot[dx1] =
+                    (((47 * r11 + 157 * g11 + 16 * b11 + 128) >> 8) + 16).clamp(16, 235) as u8;
+
+                let r_avg = (r00 + r10 + r01 + r11 + 2) >> 2;
+                let g_avg = (g00 + g10 + g01 + g11 + 2) >> 2;
+                let b_avg = (b00 + b10 + b01 + b11 + 2) >> 2;
+                uv_row[dx0] = (((-26 * r_avg - 87 * g_avg + 112 * b_avg + 128) >> 8) + 128)
+                    .clamp(16, 240) as u8;
+                uv_row[dx1] = (((112 * r_avg - 102 * g_avg - 10 * b_avg + 128) >> 8) + 128)
+                    .clamp(16, 240) as u8;
+            }
+            if (dst_w & 1) != 0 {
+                let dx = dst_w - 1;
+                let (r0, g0, b0) = Self::sample_bilinear_rgb(
+                    row0a,
+                    row0b,
+                    self.x0_map[dx],
+                    self.x1_map[dx],
+                    self.wx_map[dx],
+                    wy0,
+                );
+                let (r1, g1, b1) = Self::sample_bilinear_rgb(
+                    row1a,
+                    row1b,
+                    self.x0_map[dx],
+                    self.x1_map[dx],
+                    self.wx_map[dx],
+                    wy1,
+                );
+                y_top[dx] = (((47 * r0 + 157 * g0 + 16 * b0 + 128) >> 8) + 16).clamp(16, 235) as u8;
+                y_bot[dx] = (((47 * r1 + 157 * g1 + 16 * b1 + 128) >> 8) + 16).clamp(16, 235) as u8;
+            }
+        }
+        if (dst_h & 1) != 0 {
+            let dy = dst_h - 1;
+            let (sya, syb, wy) = compute_y_coord(dy);
+            let rowa = &bgra[sya * src_stride..(sya + 1) * src_stride];
+            let rowb = &bgra[syb * src_stride..(syb + 1) * src_stride];
+            let y_row = &mut y_plane[dy * dst_w..(dy + 1) * dst_w];
+            for dx in 0..dst_w {
+                let (r, g, b) = Self::sample_bilinear_rgb(
+                    rowa,
+                    rowb,
+                    self.x0_map[dx],
+                    self.x1_map[dx],
+                    self.wx_map[dx],
+                    wy,
+                );
+                y_row[dx] = (((47 * r + 157 * g + 16 * b + 128) >> 8) + 16).clamp(16, 235) as u8;
+            }
+        }
+    }
 }
 
 /// Converts BGRA8 captured desktop frame to NV12 (BT.709 limited-range fast path) for MFT input.
 pub fn bgra_to_nv12(bgra: &[u8], width: usize, height: usize) -> Vec<u8> {
-    let y_plane_len = width * height;
-    let uv_plane_len = (width / 2) * (height / 2) * 2;
-    let mut nv12 = vec![0u8; y_plane_len + uv_plane_len];
-    let uv_stride = (width / 2) * 2;
-
-    for y in 0..height {
-        let src_row_off = y * width * 4;
-        let dst_y_off = y * width;
-        let write_uv_row = (y & 1) == 0 && (y + 1) < height;
-        let dst_uv_off = y_plane_len + (y / 2) * uv_stride;
-
-        for x in 0..width {
-            let idx = src_row_off + x * 4;
-            if idx + 2 >= bgra.len() {
-                continue;
-            }
-            let b = bgra[idx] as i32;
-            let g = bgra[idx + 1] as i32;
-            let r = bgra[idx + 2] as i32;
-            let luma = ((47 * r + 157 * g + 16 * b + 128) >> 8) + 16;
-            nv12[dst_y_off + x] = luma.clamp(16, 235) as u8;
-
-            if write_uv_row && (x & 1) == 0 && (x + 1) < width {
-                let u = ((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128;
-                let v = ((112 * r - 102 * g - 10 * b + 128) >> 8) + 128;
-                let uv_idx = dst_uv_off + x;
-                if uv_idx + 1 < nv12.len() {
-                    nv12[uv_idx] = u.clamp(16, 240) as u8;
-                    nv12[uv_idx + 1] = v.clamp(16, 240) as u8;
-                }
-            }
-        }
-    }
-    nv12
+    let mut out = Vec::new();
+    let mut scratch = Nv12ScalerScratch::new();
+    scratch.convert_into(bgra, width, height, width, height, &mut out);
+    out
 }
 
 /// Converts BGRA8 captured desktop frame of `(src_w, src_h)` to NV12 of `(dst_w, dst_h)`.
@@ -221,59 +506,245 @@ pub fn bgra_to_nv12_scaled(
     dst_w: usize,
     dst_h: usize,
 ) -> Vec<u8> {
-    if dst_w == 0 || dst_h == 0 {
-        return Vec::new();
-    }
-    if src_w == dst_w && src_h == dst_h {
-        return bgra_to_nv12(bgra, dst_w, dst_h);
-    }
+    let mut out = Vec::new();
+    let mut scratch = Nv12ScalerScratch::new();
+    scratch.convert_into(bgra, src_w, src_h, dst_w, dst_h, &mut out);
+    out
+}
 
-    let y_plane_len = dst_w * dst_h;
-    let uv_stride = (dst_w / 2) * 2;
-    let uv_plane_len = uv_stride * (dst_h / 2);
-    let mut nv12 = vec![0u8; y_plane_len + uv_plane_len];
-
-    if src_w == 0 || src_h == 0 || bgra.len() < 4 {
-        nv12[..y_plane_len].fill(16);
-        nv12[y_plane_len..].fill(128);
-        return nv12;
-    }
-
-    let x_map: Vec<usize> = (0..dst_w)
-        .map(|dx| ((dx * src_w) / dst_w).min(src_w - 1) * 4)
-        .collect();
-
-    for dy in 0..dst_h {
-        let sy = ((dy * src_h) / dst_h).min(src_h - 1);
-        let src_row_off = sy * src_w * 4;
-        let dst_y_off = dy * dst_w;
-        let write_uv_row = (dy & 1) == 0 && (dy + 1) < dst_h;
-        let dst_uv_off = y_plane_len + (dy / 2) * uv_stride;
-
-        for (dx, &sx_off) in x_map.iter().enumerate() {
-            let idx = src_row_off + sx_off;
-            if idx + 2 >= bgra.len() {
+/// Splits an Annex-B bitstream into individual NAL unit slices (each starting with its
+/// `0x00 0x00 0x01` or `0x00 0x00 0x00 0x01` start code).
+pub fn split_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
+    let mut positions = Vec::new();
+    let len = data.len();
+    let mut i = 0usize;
+    while i + 2 < len {
+        if data[i] == 0 && data[i + 1] == 0 {
+            if data[i + 2] == 1 {
+                positions.push(i);
+                i += 3;
+                continue;
+            } else if i + 3 < len && data[i + 2] == 0 && data[i + 3] == 1 {
+                positions.push(i);
+                i += 4;
                 continue;
             }
-            let b = bgra[idx] as i32;
-            let g = bgra[idx + 1] as i32;
-            let r = bgra[idx + 2] as i32;
-            let luma = ((47 * r + 157 * g + 16 * b + 128) >> 8) + 16;
-            nv12[dst_y_off + dx] = luma.clamp(16, 235) as u8;
+        }
+        i += 1;
+    }
 
-            if write_uv_row && (dx & 1) == 0 && (dx + 1) < dst_w {
-                let u = ((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128;
-                let v = ((112 * r - 102 * g - 10 * b + 128) >> 8) + 128;
-                let uv_idx = dst_uv_off + dx;
-                if uv_idx + 1 < nv12.len() {
-                    nv12[uv_idx] = u.clamp(16, 240) as u8;
-                    nv12[uv_idx + 1] = v.clamp(16, 240) as u8;
+    let mut out = Vec::with_capacity(positions.len());
+    for idx in 0..positions.len() {
+        let start = positions[idx];
+        let end = positions.get(idx + 1).copied().unwrap_or(len);
+        if end > start {
+            out.push(&data[start..end]);
+        }
+    }
+    out
+}
+
+fn annex_b_nal_type(nal: &[u8], codec: HostVideoCodec) -> Option<u8> {
+    let hdr_pos = if nal.starts_with(&[0, 0, 0, 1]) {
+        4
+    } else if nal.starts_with(&[0, 0, 1]) {
+        3
+    } else {
+        return None;
+    };
+    let &hdr = nal.get(hdr_pos)?;
+    Some(match codec {
+        HostVideoCodec::Hevc => (hdr & 0x7E) >> 1,
+        HostVideoCodec::H264 => hdr & 0x1F,
+    })
+}
+
+/// Extracts canonical codec parameter sets (`VPS+SPS+PPS` for HEVC, `SPS+PPS` for H.264)
+/// from an Annex-B bitstream, returning `Some(bytes)` if all required headers are present.
+pub fn extract_parameter_sets(codec: HostVideoCodec, annex_b: &[u8]) -> Option<Vec<u8>> {
+    let nals = split_annex_b_nals(annex_b);
+    match codec {
+        HostVideoCodec::Hevc => {
+            let mut vps = None;
+            let mut sps = None;
+            let mut pps = None;
+            for nal in nals {
+                match annex_b_nal_type(nal, codec) {
+                    Some(32) => vps = Some(nal),
+                    Some(33) => sps = Some(nal),
+                    Some(34) => pps = Some(nal),
+                    _ => {}
                 }
+            }
+            let (Some(v), Some(s), Some(p)) = (vps, sps, pps) else {
+                return None;
+            };
+            let mut out = Vec::with_capacity(v.len() + s.len() + p.len());
+            out.extend_from_slice(v);
+            out.extend_from_slice(s);
+            out.extend_from_slice(p);
+            Some(out)
+        }
+        HostVideoCodec::H264 => {
+            let mut sps = None;
+            let mut pps = None;
+            for nal in nals {
+                match annex_b_nal_type(nal, codec) {
+                    Some(7) => sps = Some(nal),
+                    Some(8) => pps = Some(nal),
+                    _ => {}
+                }
+            }
+            let (Some(s), Some(p)) = (sps, pps) else {
+                return None;
+            };
+            let mut out = Vec::with_capacity(s.len() + p.len());
+            out.extend_from_slice(s);
+            out.extend_from_slice(p);
+            Some(out)
+        }
+    }
+}
+
+/// Ensures every emitted IDR/CRA keyframe begins with canonical parameter sets (`VPS+SPS+PPS`
+/// for HEVC, `SPS+PPS` for H.264) immediately before picture data, matching `moonlight-common-c`
+/// `VideoDepacketizer.c::isIdrFrameStart()` & `validateDecodeUnitForPlayback()`.
+///
+/// - Caches parameter sets whenever they appear in the stream.
+/// - Buffers standalone header-only samples into `pending_prefix` to merge with the next IDR.
+/// - Prepends cached parameter sets when a hardware MFT emits a forced IDR without VPS/SPS/PPS.
+pub fn normalize_encoded_frame_with_headers(
+    codec: HostVideoCodec,
+    cached_headers: &mut Option<Vec<u8>>,
+    pending_prefix: &mut Vec<u8>,
+    raw_frame: Vec<u8>,
+) -> Option<Vec<u8>> {
+    if raw_frame.is_empty() {
+        return None;
+    }
+
+    if let Some(ps) = extract_parameter_sets(codec, &raw_frame) {
+        *cached_headers = Some(ps);
+    }
+
+    let nals = split_annex_b_nals(&raw_frame);
+    if nals.is_empty() {
+        return Some(raw_frame);
+    }
+
+    let mut has_vcl = false;
+    let mut is_idr_slice = false;
+    let mut has_vps = false;
+    let mut has_sps = false;
+    let mut has_pps = false;
+
+    for &nal in &nals {
+        if let Some(t) = annex_b_nal_type(nal, codec) {
+            match codec {
+                HostVideoCodec::Hevc => match t {
+                    32 => has_vps = true,
+                    33 => has_sps = true,
+                    34 => has_pps = true,
+                    35 | 38 | 39 | 40 => {} // AUD / Filler / SEI
+                    16..=21 => {
+                        has_vcl = true;
+                        is_idr_slice = true;
+                    }
+                    0..=31 => {
+                        has_vcl = true;
+                    }
+                    _ => {}
+                },
+                HostVideoCodec::H264 => match t {
+                    7 => has_sps = true,
+                    8 => has_pps = true,
+                    6 | 9 | 12 => {} // SEI / AUD / Filler
+                    5 => {
+                        has_vcl = true;
+                        is_idr_slice = true;
+                    }
+                    1..=4 => {
+                        has_vcl = true;
+                    }
+                    _ => {}
+                },
             }
         }
     }
 
-    nv12
+    // Header-only output sample (e.g. standalone VPS/SPS/PPS): stash and wait for slice sample.
+    if !has_vcl {
+        if let Some(ps) = extract_parameter_sets(codec, &raw_frame) {
+            *cached_headers = Some(ps.clone());
+            *pending_prefix = ps;
+        } else {
+            pending_prefix.extend_from_slice(&raw_frame);
+        }
+        return None;
+    }
+
+    let has_complete_headers = match codec {
+        HostVideoCodec::Hevc => has_vps && has_sps && has_pps,
+        HostVideoCodec::H264 => has_sps && has_pps,
+    };
+
+    if is_idr_slice {
+        let header_bytes: Option<&[u8]> = if !has_complete_headers {
+            cached_headers
+                .as_deref()
+                .or_else(|| (!pending_prefix.is_empty()).then_some(pending_prefix.as_slice()))
+        } else {
+            None
+        };
+
+        if let Some(hdrs) = header_bytes {
+            // Reassemble cleanly as [VPS/SPS/PPS] + [VCL IDR slices], dropping duplicate partial headers/AUD/SEI.
+            let mut out = Vec::with_capacity(hdrs.len() + raw_frame.len());
+            out.extend_from_slice(hdrs);
+            for &nal in &nals {
+                let keep = match (codec, annex_b_nal_type(nal, codec)) {
+                    (HostVideoCodec::Hevc, Some(32 | 33 | 34 | 35 | 39 | 40)) => false,
+                    (HostVideoCodec::H264, Some(6 | 7 | 8 | 9)) => false,
+                    _ => true,
+                };
+                if keep {
+                    out.extend_from_slice(nal);
+                }
+            }
+            pending_prefix.clear();
+            return Some(out);
+        }
+
+        // Frame already carries complete headers; ensure no oversized SEI/AUD precedes VPS/SPS
+        // so packet 0 always triggers VideoDepacketizer.c::isIdrFrameStart().
+        let first_type = annex_b_nal_type(nals[0], codec);
+        let starts_clean = match codec {
+            HostVideoCodec::Hevc => first_type == Some(32),
+            HostVideoCodec::H264 => first_type == Some(7),
+        };
+        pending_prefix.clear();
+        if !starts_clean {
+            if let Some(hdrs) = extract_parameter_sets(codec, &raw_frame) {
+                let mut out = Vec::with_capacity(raw_frame.len());
+                out.extend_from_slice(&hdrs);
+                for &nal in &nals {
+                    let keep = match (codec, annex_b_nal_type(nal, codec)) {
+                        (HostVideoCodec::Hevc, Some(32 | 33 | 34 | 35 | 39 | 40)) => false,
+                        (HostVideoCodec::H264, Some(6 | 7 | 8 | 9)) => false,
+                        _ => true,
+                    };
+                    if keep {
+                        out.extend_from_slice(nal);
+                    }
+                }
+                return Some(out);
+            }
+        }
+        return Some(raw_frame);
+    }
+
+    pending_prefix.clear();
+    Some(raw_frame)
 }
 
 /// Live Windows Media Foundation Video Encoder session (`IMFTransform`, supporting both Async
@@ -352,6 +823,29 @@ impl MftHardwareEncoder {
             Err(EncoderError::NoHardwareEncoder)
         }
     }
+
+    /// Feeds one NV12 frame into the `IMFTransform` and drains ALL ready Annex-B frames
+    /// (with VPS/SPS/PPS guaranteed on every IDR) so async MFT output queues never lag behind.
+    pub fn encode_nv12_all(
+        &mut self,
+        nv12: &[u8],
+        sample_time_100ns: i64,
+    ) -> Result<Vec<Vec<u8>>, EncoderError> {
+        #[cfg(windows)]
+        {
+            windows_impl::encode_nv12_all_samples(
+                &mut self.inner,
+                &self.config,
+                nv12,
+                sample_time_100ns,
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (nv12, sample_time_100ns);
+            Err(EncoderError::NoHardwareEncoder)
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -364,23 +858,26 @@ mod windows_impl {
     use std::time::{Duration, Instant};
     use windows::core::Interface;
     use windows::Win32::Media::MediaFoundation::{
-        CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
-        CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
-        CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate,
-        IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform, METransformHaveOutput,
-        METransformNeedInput, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-        MFMediaType_Video, MFStartup, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC,
-        MFVideoFormat_NV12, MF_EVENT_FLAG_NO_WAIT, MF_E_NOTACCEPTING, MF_E_NO_EVENTS_AVAILABLE,
-        MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
-        MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
-        MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
-        MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MFT_CATEGORY_VIDEO_ENCODER,
-        MFT_ENUM_FLAG, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
-        MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute,
-        MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
-        MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-        MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
-        MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFSTARTUP_LITE, MF_VERSION,
+        CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate,
+        CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQualityVsSpeed,
+        CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
+        CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
+        ICodecAPI, IMFActivate, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform,
+        METransformHaveOutput, METransformNeedInput, MFCreateMediaType, MFCreateMemoryBuffer,
+        MFCreateSample, MFMediaType_Video, MFStartup, MFTEnumEx, MFVideoFormat_H264,
+        MFVideoFormat_HEVC, MFVideoFormat_NV12, MF_EVENT_FLAG_NO_WAIT, MF_E_NOTACCEPTING,
+        MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
+        MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+        MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER,
+        MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
+        MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC,
+        MF_TRANSFORM_ASYNC_UNLOCK, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG,
+        MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+        MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+        MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
+        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
+        MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+        MFT_REGISTER_TYPE_INFO, MFSTARTUP_LITE, MF_VERSION,
     };
     use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
     use windows::Win32::System::Variant::VARIANT;
@@ -398,6 +895,8 @@ mod windows_impl {
         pub event_gen: Option<IMFMediaEventGenerator>,
         pub need_input_count: usize,
         pub pending_outputs: VecDeque<Vec<u8>>,
+        pub cached_param_sets: Option<Vec<u8>>,
+        pub pending_header_prefix: Vec<u8>,
     }
 
     impl Drop for MftEncoderInner {
@@ -597,16 +1096,17 @@ mod windows_impl {
             .SetUINT32(&MF_MT_INTERLACE_MODE, 2) // MFVideoInterlace_Progressive
             .map_err(|e| EncoderError::MediaFoundation(e.to_string()))?;
         let _ = out_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1));
+        // Tag explicit BT.709 limited-range colorimetry so VUI headers match our NV12 conversion
+        let _ = out_type.SetUINT32(&MF_MT_YUV_MATRIX, 1); // MFVideoTransferMatrix_BT709
+        let _ = out_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, 2); // MFNominalRange_16_235
+        let _ = out_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, 2); // MFVideoPrimaries_BT709
+        let _ = out_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, 5); // MFVideoTransFunc_709
         if with_profile {
+            // Our input surface is 8-bit NV12; use Main (8-bit) profile even if hdr_10bit was
+            // requested so 8-bit NV12 SetInputType never fails on Main10-only hardware MFTs.
             let profile = match config.codec {
                 HostVideoCodec::H264 => 77u32, // eAVEncH264VProfile_Main
-                HostVideoCodec::Hevc => {
-                    if config.hdr_10bit {
-                        2u32 // eAVEncH265VProfile_Main_420_10
-                    } else {
-                        1u32 // eAVEncH265VProfile_Main_420_8
-                    }
-                }
+                HostVideoCodec::Hevc => 1u32,  // eAVEncH265VProfile_Main_420_8
             };
             let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, profile);
         }
@@ -628,6 +1128,10 @@ mod windows_impl {
                 let _ = avail.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(config.fps.max(1), 1));
                 let _ = avail.SetUINT32(&MF_MT_INTERLACE_MODE, 2);
                 let _ = avail.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1));
+                let _ = avail.SetUINT32(&MF_MT_YUV_MATRIX, 1); // BT.709
+                let _ = avail.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, 2); // 16-235
+                let _ = avail.SetUINT32(&MF_MT_VIDEO_PRIMARIES, 2); // BT.709
+                let _ = avail.SetUINT32(&MF_MT_TRANSFER_FUNCTION, 5); // 709
                 if transform.SetInputType(0, &avail, 0).is_ok() {
                     return Ok(());
                 }
@@ -653,11 +1157,55 @@ mod windows_impl {
             .SetUINT32(&MF_MT_INTERLACE_MODE, 2)
             .map_err(|e| EncoderError::MediaFoundation(e.to_string()))?;
         let _ = in_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1));
+        let _ = in_type.SetUINT32(&MF_MT_YUV_MATRIX, 1); // BT.709
+        let _ = in_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, 2); // 16-235
+        let _ = in_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, 2); // BT.709
+        let _ = in_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, 5); // 709
 
         transform
             .SetInputType(0, &in_type, 0)
             .map_err(|e| EncoderError::MediaFoundation(format!("SetInputType(NV12): {e}")))?;
         Ok(())
+    }
+
+    unsafe fn apply_codec_api_tuning(transform: &IMFTransform, config: &EncoderConfig) {
+        if let Ok(codec_api) = transform.cast::<ICodecAPI>() {
+            let low_lat = VARIANT::from(true);
+            let _ = codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &low_lat);
+            let rc_cbr = VARIANT::from(0u32); // eAVEncCommonRateControlMode_CBR
+            let _ = codec_api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &rc_cbr);
+            let mean_bps = config.bitrate_kbps.saturating_mul(1000).max(500_000);
+            let bitrate = VARIANT::from(mean_bps);
+            let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &bitrate);
+            // Allow modest peak headroom & 0.5s VBV buffer so IDR frames stay sharp without crushing text QP
+            let max_bps = VARIANT::from(mean_bps.saturating_add(mean_bps / 4));
+            let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &max_bps);
+            let vbv_bytes = VARIANT::from((mean_bps / 16).max(256 * 1024));
+            let _ = codec_api.SetValue(&CODECAPI_AVEncCommonBufferSize, &vbv_bytes);
+            // Favor crisp text fidelity (75/100) rather than fastest coarse quantization
+            let qvs = VARIANT::from(75u32);
+            let _ = codec_api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &qvs);
+            let gop = VARIANT::from(config.fps.max(1).saturating_mul(2));
+            let _ = codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &gop);
+            let b_frames = VARIANT::from(0u32);
+            let _ = codec_api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &b_frames);
+        }
+    }
+
+    unsafe fn extract_output_type_seq_header(
+        transform: &IMFTransform,
+        codec: HostVideoCodec,
+    ) -> Option<Vec<u8>> {
+        let out_type = transform.GetOutputCurrentType(0).ok()?;
+        let blob_len = out_type.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER).ok()? as usize;
+        if blob_len == 0 || blob_len > 64 * 1024 {
+            return None;
+        }
+        let mut buf = vec![0u8; blob_len];
+        out_type
+            .GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut buf, None)
+            .ok()?;
+        extract_parameter_sets(codec, &buf)
     }
 
     unsafe fn try_activate_and_configure(
@@ -691,19 +1239,8 @@ mod windows_impl {
             None
         };
 
-        // Best-effort low-latency codec tuning via ICodecAPI (never fail if unsupported).
-        if let Ok(codec_api) = transform.cast::<ICodecAPI>() {
-            let low_lat = VARIANT::from(true);
-            let _ = codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &low_lat);
-            let rc_cbr = VARIANT::from(0u32); // eAVEncCommonRateControlMode_CBR
-            let _ = codec_api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &rc_cbr);
-            let bitrate = VARIANT::from(config.bitrate_kbps.saturating_mul(1000).max(500_000));
-            let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &bitrate);
-            let gop = VARIANT::from(config.fps.max(1).saturating_mul(2));
-            let _ = codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &gop);
-            let b_frames = VARIANT::from(0u32);
-            let _ = codec_api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &b_frames);
-        }
+        // Best-effort low-latency codec tuning BEFORE media type negotiation (required by some MFTs).
+        apply_codec_api_tuning(&transform, config);
 
         // Output type MUST be set BEFORE input type on video encoder MFTs.
         let out_type_with_profile = build_output_media_type(config, true)?;
@@ -716,14 +1253,22 @@ mod windows_impl {
 
         configure_input_nv12_type(&transform, config)?;
 
+        // Re-apply ICodecAPI tuning AFTER media type negotiation (AMD AMF & Intel QSV reset
+        // properties set before SetInputType/SetOutputType).
+        apply_codec_api_tuning(&transform, config);
+
         let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
         let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+
+        let cached_param_sets = extract_output_type_seq_header(&transform, config.codec);
 
         Ok(MftEncoderInner {
             transform,
             event_gen,
             need_input_count: 0,
             pending_outputs: VecDeque::new(),
+            cached_param_sets,
+            pending_header_prefix: Vec::new(),
         })
     }
 
@@ -924,12 +1469,25 @@ mod windows_impl {
         Ok(())
     }
 
-    pub fn encode_nv12_sample(
+    fn normalize_queued_output(
+        inner: &mut MftEncoderInner,
+        codec: HostVideoCodec,
+        raw: Vec<u8>,
+    ) -> Option<Vec<u8>> {
+        normalize_encoded_frame_with_headers(
+            codec,
+            &mut inner.cached_param_sets,
+            &mut inner.pending_header_prefix,
+            raw,
+        )
+    }
+
+    pub fn encode_nv12_all_samples(
         inner: &mut MftEncoderInner,
         config: &EncoderConfig,
         nv12: &[u8],
         sample_time_100ns: i64,
-    ) -> Result<Option<Vec<u8>>, EncoderError> {
+    ) -> Result<Vec<Vec<u8>>, EncoderError> {
         unsafe {
             let sample = build_input_sample(config, nv12, sample_time_100ns)?;
 
@@ -951,14 +1509,12 @@ mod windows_impl {
                         .map_err(|e| EncoderError::MediaFoundation(format!("ProcessInput: {e}")))?;
                 }
 
-                // 3. Drain ready output events (briefly waiting if no output queued yet).
+                // 3. Drain ALL ready output events (briefly waiting if no output queued yet).
                 if inner.pending_outputs.is_empty() {
                     drain_async_events(inner, Duration::from_millis(25), false, true)?;
                 } else {
                     drain_async_events(inner, Duration::ZERO, false, false)?;
                 }
-
-                Ok(inner.pending_outputs.pop_front())
             } else {
                 // Sync MFT path:
                 if let Err(e) = inner.transform.ProcessInput(0, &sample, 0) {
@@ -973,11 +1529,37 @@ mod windows_impl {
                         return Err(EncoderError::MediaFoundation(format!("ProcessInput: {e}")));
                     }
                 }
-                if let Some(bytes) = pull_output_sample(&inner.transform)? {
+                while let Some(bytes) = pull_output_sample(&inner.transform)? {
                     inner.pending_outputs.push_back(bytes);
                 }
-                Ok(inner.pending_outputs.pop_front())
             }
+
+            let mut results = Vec::new();
+            while let Some(raw) = inner.pending_outputs.pop_front() {
+                if let Some(norm) = normalize_queued_output(inner, config.codec, raw) {
+                    results.push(norm);
+                }
+            }
+            Ok(results)
+        }
+    }
+
+    pub fn encode_nv12_sample(
+        inner: &mut MftEncoderInner,
+        config: &EncoderConfig,
+        nv12: &[u8],
+        sample_time_100ns: i64,
+    ) -> Result<Option<Vec<u8>>, EncoderError> {
+        let mut all = encode_nv12_all_samples(inner, config, nv12, sample_time_100ns)?;
+        if all.is_empty() {
+            Ok(None)
+        } else {
+            // Return the first normalized frame; stash any extras back at the front.
+            let first = all.remove(0);
+            for extra in all.into_iter().rev() {
+                inner.pending_outputs.push_front(extra);
+            }
+            Ok(Some(first))
         }
     }
 }
@@ -1034,6 +1616,84 @@ mod tests {
         assert!(rtx.hevc_10bit_hdr);
         assert!(!rtx.av1_encode);
         assert_eq!(rtx.server_codec_mode_support & CODEC_MODE_AV1_MAIN8, 0);
+
+        // Even on RTX 4090, AV1 encode must remain disabled until an AV1 MFT encoder exists.
+        let rtx40 = evaluate_gpu_encoder_truth("NVIDIA GeForce RTX 4090", vec![]);
+        assert!(!rtx40.av1_encode);
+        assert_eq!(rtx40.server_codec_mode_support & CODEC_MODE_AV1_MAIN8, 0);
+    }
+
+    #[test]
+    fn prepends_cached_vps_sps_pps_to_bare_forced_idr_frames() {
+        let vps = [0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01];
+        let sps = [0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x60];
+        let pps = [0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xC1, 0x72];
+        let idr = [0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xAA, 0xBB];
+        let p_frame = [0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0xCC, 0xDD];
+
+        let mut cached = None;
+        let mut pending = Vec::new();
+
+        // 1. First IDR with AUD + VPS + SPS + PPS + IDR -> caches headers and starts with VPS
+        let mut frame0 = vec![0x00, 0x00, 0x00, 0x01, 0x46, 0x01, 0x10]; // AUD
+        frame0.extend_from_slice(&vps);
+        frame0.extend_from_slice(&sps);
+        frame0.extend_from_slice(&pps);
+        frame0.extend_from_slice(&idr);
+        let norm0 = normalize_encoded_frame_with_headers(
+            HostVideoCodec::Hevc,
+            &mut cached,
+            &mut pending,
+            frame0,
+        )
+        .unwrap();
+        assert!(cached.is_some());
+        assert_eq!(list_annex_b_nal_types(&norm0, HostVideoCodec::Hevc), vec![32, 33, 34, 19]);
+
+        // 2. Normal P-frame passes through untouched
+        let norm_p = normalize_encoded_frame_with_headers(
+            HostVideoCodec::Hevc,
+            &mut cached,
+            &mut pending,
+            p_frame.to_vec(),
+        )
+        .unwrap();
+        assert_eq!(list_annex_b_nal_types(&norm_p, HostVideoCodec::Hevc), vec![1]);
+
+        // 3. Forced IDR emitted WITHOUT VPS/SPS/PPS (common on AMF/NVENC) -> gets VPS+SPS+PPS prepended!
+        let norm_idr = normalize_encoded_frame_with_headers(
+            HostVideoCodec::Hevc,
+            &mut cached,
+            &mut pending,
+            idr.to_vec(),
+        )
+        .unwrap();
+        assert_eq!(
+            list_annex_b_nal_types(&norm_idr, HostVideoCodec::Hevc),
+            vec![32, 33, 34, 19]
+        );
+
+        // 4. H.264 header-only sample followed by bare IDR slice merges cleanly into SPS+PPS+IDR
+        let mut h264_cached = None;
+        let mut h264_pending = Vec::new();
+        let mut sps_pps = vec![0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E];
+        sps_pps.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x38, 0x80]);
+        assert!(normalize_encoded_frame_with_headers(
+            HostVideoCodec::H264,
+            &mut h264_cached,
+            &mut h264_pending,
+            sps_pps,
+        )
+        .is_none());
+        let h264_idr = vec![0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84];
+        let merged = normalize_encoded_frame_with_headers(
+            HostVideoCodec::H264,
+            &mut h264_cached,
+            &mut h264_pending,
+            h264_idr,
+        )
+        .unwrap();
+        assert_eq!(list_annex_b_nal_types(&merged, HostVideoCodec::H264), vec![7, 8, 5]);
     }
 
     #[test]

@@ -17,6 +17,22 @@ pub enum MouseButton {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitorBounds {
+    pub left: i32,
+    pub top: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirtualScreenBounds {
+    pub left: i32,
+    pub top: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InputEvent {
     MouseMoveRelative {
         dx: i32,
@@ -42,6 +58,24 @@ pub enum InputEvent {
         vk_code: u16,
         pressed: bool,
     },
+    /// Moonlight `UTF8_TEXT_EVENT_MAGIC` (`0x00000017`) carrying up to 32 bytes of UTF-8 text.
+    UnicodeText {
+        buf: [u8; 32],
+        len: u8,
+    },
+}
+
+impl InputEvent {
+    pub fn unicode_text(text: &str) -> Self {
+        let mut buf = [0u8; 32];
+        let bytes = text.as_bytes();
+        let copy_len = bytes.len().min(32);
+        buf[..copy_len].copy_from_slice(&bytes[..copy_len]);
+        Self::UnicodeText {
+            buf,
+            len: copy_len as u8,
+        }
+    }
 }
 
 /// Converts client pixel coordinates `(x, y)` in `[0..ref_width, 0..ref_height]` into
@@ -56,39 +90,122 @@ pub fn normalize_absolute_mouse(x: i32, y: i32, ref_width: u32, ref_height: u32)
     (nx.clamp(0, 65535), ny.clamp(0, 65535))
 }
 
+/// Maps client pixel coordinates `(x, y)` in `[0..ref_width, 0..ref_height]` strictly onto the
+/// captured monitor's `MonitorBounds` rectangle inside the Windows `VirtualScreenBounds`,
+/// returning Win32 `SendInput` normalized `MOUSEEVENTF_VIRTUALDESK` coordinates `[0..65535]`.
+///
+/// This prevents multi-monitor drift where `MOUSEEVENTF_VIRTUALDESK` would otherwise spread
+/// `[0..65535]` across all attached monitors (including inactive/extended virtual displays).
+pub fn normalize_absolute_mouse_for_monitor(
+    x: i32,
+    y: i32,
+    ref_width: u32,
+    ref_height: u32,
+    monitor: MonitorBounds,
+    virtual_screen: VirtualScreenBounds,
+) -> (i32, i32) {
+    if monitor.width == 0
+        || monitor.height == 0
+        || virtual_screen.width == 0
+        || virtual_screen.height == 0
+    {
+        return normalize_absolute_mouse(x, y, ref_width, ref_height);
+    }
+
+    let ref_max_x = ref_width.saturating_sub(1).max(1) as f64;
+    let ref_max_y = ref_height.saturating_sub(1).max(1) as f64;
+    let rx = (x.max(0) as f64).min(ref_max_x) / ref_max_x;
+    let ry = (y.max(0) as f64).min(ref_max_y) / ref_max_y;
+
+    let mon_span_x = monitor.width.saturating_sub(1) as f64;
+    let mon_span_y = monitor.height.saturating_sub(1) as f64;
+    let desktop_x = (monitor.left as f64) + rx * mon_span_x;
+    let desktop_y = (monitor.top as f64) + ry * mon_span_y;
+
+    let virt_span_x = virtual_screen.width.saturating_sub(1).max(1) as f64;
+    let virt_span_y = virtual_screen.height.saturating_sub(1).max(1) as f64;
+    let nx = (((desktop_x - (virtual_screen.left as f64)) * 65535.0) / virt_span_x).round() as i32;
+    let ny = (((desktop_y - (virtual_screen.top as f64)) * 65535.0) / virt_span_y).round() as i32;
+    (nx.clamp(0, 65535), ny.clamp(0, 65535))
+}
+
 /// Returns true if a Windows virtual-key code requires `KEYEVENTF_EXTENDEDKEY`.
 pub fn is_extended_vk(vk: u16) -> bool {
     matches!(
         vk,
-        0x21..=0x28 // PageUp..Down, End, Home, Arrows
+        0x03 // VK_CANCEL (Ctrl+Break)
+        | 0x21..=0x28 // PageUp..Down, End, Home, Arrows
+        | 0x2C // PrintScreen (VK_SNAPSHOT)
         | 0x2D // Insert
         | 0x2E // Delete
         | 0x5B // LWin
         | 0x5C // RWin
         | 0x5D // Apps
+        | 0x6F // Numpad Divide
+        | 0x90 // NumLock
         | 0xA3 // RCtrl
         | 0xA5 // RAlt
-        | 0x6F // Numpad Divide
     )
 }
 
-/// Real Win32 `SendInput` keyboard & 1:1 absolute/relative mouse injector.
+/// Real Win32 `SendInput` keyboard & 1:1 absolute/relative mouse injector with active desktop tracking.
 #[derive(Debug, Default, Clone)]
-pub struct Win32InputInjector;
+pub struct Win32InputInjector {
+    #[cfg(windows)]
+    last_desktop_name: Option<String>,
+    #[cfg(windows)]
+    last_desktop_check: Option<std::time::Instant>,
+}
 
 impl Win32InputInjector {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Proactively attaches the current thread to the active Win32 input desktop
+    /// (`Default` / `Winlogon` / UAC Secure Desktop) if it has changed.
+    pub fn sync_input_desktop(&mut self, force: bool) -> bool {
+        #[cfg(windows)]
+        {
+            windows_impl::sync_thread_input_desktop(
+                &mut self.last_desktop_name,
+                &mut self.last_desktop_check,
+                force,
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = force;
+            false
+        }
     }
 
     pub fn inject(&self, event: InputEvent) -> Result<(), InputError> {
         #[cfg(windows)]
         {
-            windows_impl::inject_win32(event)
+            windows_impl::inject_win32(event, None)
         }
         #[cfg(not(windows))]
         {
             let _ = event;
+            Ok(())
+        }
+    }
+
+    pub fn inject_with_bounds(
+        &mut self,
+        event: InputEvent,
+        monitor_bounds: Option<MonitorBounds>,
+        desktop_switched: bool,
+    ) -> Result<(), InputError> {
+        #[cfg(windows)]
+        {
+            self.sync_input_desktop(desktop_switched);
+            windows_impl::inject_win32(event, monitor_bounds)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (event, monitor_bounds, desktop_switched);
             Ok(())
         }
     }
@@ -97,21 +214,53 @@ impl Win32InputInjector {
 #[cfg(windows)]
 mod windows_impl {
     use super::*;
+    use std::ffi::c_void;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::time::{Duration, Instant};
     use windows::Win32::System::StationsAndDesktops::{
-        CloseDesktop, OpenInputDesktop, SetThreadDesktop, DESKTOP_ACCESS_FLAGS,
+        CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, SetThreadDesktop,
+        DESKTOP_ACCESS_FLAGS, HDESK, UOI_NAME,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
         KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE,
-        MAPVK_VK_TO_VSC, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
-        MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
-        MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
-        MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
+        KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC_EX, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+        MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+        MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, MOUSE_EVENT_FLAGS,
+        VIRTUAL_KEY,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
     };
 
-    pub fn build_win32_input(event: InputEvent) -> INPUT {
+    fn query_virtual_screen_bounds() -> Option<VirtualScreenBounds> {
+        unsafe {
+            let left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            let height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            if width > 0 && height > 0 {
+                Some(VirtualScreenBounds {
+                    left,
+                    top,
+                    width: width as u32,
+                    height: height as u32,
+                })
+            } else {
+                None
+            }
+        }
+    }
+
+    pub fn build_win32_inputs(
+        event: InputEvent,
+        monitor_bounds: Option<MonitorBounds>,
+    ) -> Vec<INPUT> {
         match event {
-            InputEvent::MouseMoveRelative { dx, dy } => INPUT {
+            InputEvent::MouseMoveRelative { dx, dy } => vec![INPUT {
                 r#type: INPUT_MOUSE,
                 Anonymous: INPUT_0 {
                     mi: MOUSEINPUT {
@@ -123,15 +272,20 @@ mod windows_impl {
                         dwExtraInfo: 0,
                     },
                 },
-            },
+            }],
             InputEvent::MouseMoveAbsolute {
                 x,
                 y,
                 ref_width,
                 ref_height,
             } => {
-                let (nx, ny) = normalize_absolute_mouse(x, y, ref_width, ref_height);
-                INPUT {
+                let (nx, ny) = match (monitor_bounds, query_virtual_screen_bounds()) {
+                    (Some(mon), Some(virt)) => {
+                        normalize_absolute_mouse_for_monitor(x, y, ref_width, ref_height, mon, virt)
+                    }
+                    _ => normalize_absolute_mouse(x, y, ref_width, ref_height),
+                };
+                vec![INPUT {
                     r#type: INPUT_MOUSE,
                     Anonymous: INPUT_0 {
                         mi: MOUSEINPUT {
@@ -145,7 +299,7 @@ mod windows_impl {
                             dwExtraInfo: 0,
                         },
                     },
-                }
+                }]
             }
             InputEvent::MouseButton { button, pressed } => {
                 let (flags, data): (MOUSE_EVENT_FLAGS, u32) = match (button, pressed) {
@@ -160,7 +314,7 @@ mod windows_impl {
                     (MouseButton::X2, true) => (MOUSEEVENTF_XDOWN, 0x0002),
                     (MouseButton::X2, false) => (MOUSEEVENTF_XUP, 0x0002),
                 };
-                INPUT {
+                vec![INPUT {
                     r#type: INPUT_MOUSE,
                     Anonymous: INPUT_0 {
                         mi: MOUSEINPUT {
@@ -172,9 +326,9 @@ mod windows_impl {
                             dwExtraInfo: 0,
                         },
                     },
-                }
+                }]
             }
-            InputEvent::MouseScrollVertical { delta } => INPUT {
+            InputEvent::MouseScrollVertical { delta } => vec![INPUT {
                 r#type: INPUT_MOUSE,
                 Anonymous: INPUT_0 {
                     mi: MOUSEINPUT {
@@ -186,8 +340,8 @@ mod windows_impl {
                         dwExtraInfo: 0,
                     },
                 },
-            },
-            InputEvent::MouseScrollHorizontal { delta } => INPUT {
+            }],
+            InputEvent::MouseScrollHorizontal { delta } => vec![INPUT {
                 r#type: INPUT_MOUSE,
                 Anonymous: INPUT_0 {
                     mi: MOUSEINPUT {
@@ -199,20 +353,24 @@ mod windows_impl {
                         dwExtraInfo: 0,
                     },
                 },
-            },
+            }],
             InputEvent::Key { vk_code, pressed } => {
-                let scancode = unsafe { MapVirtualKeyW(vk_code as u32, MAPVK_VK_TO_VSC) as u16 };
+                let raw_vsc = unsafe { MapVirtualKeyW(vk_code as u32, MAPVK_VK_TO_VSC_EX) };
+                let scancode = (raw_vsc & 0xFF) as u16;
+                let vsc_prefix = (raw_vsc >> 8) & 0xFF;
+                let extended =
+                    is_extended_vk(vk_code) || vsc_prefix == 0xE0 || vsc_prefix == 0xE1;
                 let mut flags = KEYBD_EVENT_FLAGS(0);
                 if scancode != 0 {
                     flags |= KEYEVENTF_SCANCODE;
                 }
-                if is_extended_vk(vk_code) {
+                if extended {
                     flags |= KEYEVENTF_EXTENDEDKEY;
                 }
                 if !pressed {
                     flags |= KEYEVENTF_KEYUP;
                 }
-                INPUT {
+                vec![INPUT {
                     r#type: INPUT_KEYBOARD,
                     Anonymous: INPUT_0 {
                         ki: KEYBDINPUT {
@@ -227,7 +385,42 @@ mod windows_impl {
                             dwExtraInfo: 0,
                         },
                     },
+                }]
+            }
+            InputEvent::UnicodeText { buf, len } => {
+                let n = (len as usize).min(buf.len());
+                let text = String::from_utf8_lossy(&buf[..n]);
+                let mut inputs = Vec::new();
+                for unit in text.encode_utf16() {
+                    if unit == 0 {
+                        continue;
+                    }
+                    inputs.push(INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: VIRTUAL_KEY(0),
+                                wScan: unit,
+                                dwFlags: KEYEVENTF_UNICODE,
+                                time: 0,
+                                dwExtraInfo: 0,
+                            },
+                        },
+                    });
+                    inputs.push(INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: VIRTUAL_KEY(0),
+                                wScan: unit,
+                                dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                                time: 0,
+                                dwExtraInfo: 0,
+                            },
+                        },
+                    });
                 }
+                inputs
             }
         }
     }
@@ -235,7 +428,25 @@ mod windows_impl {
     const DESKTOP_FULL_ACCESS: u32 = 0x01FF;
     const DESKTOP_INPUT_FALLBACK_ACCESS: u32 = 0x0001 | 0x0040 | 0x0080 | 0x0100;
 
-    fn attach_thread_to_input_desktop() {
+    unsafe fn desktop_name(desk: HDESK) -> Option<String> {
+        let mut buf = [0u16; 128];
+        let mut needed = 0u32;
+        if GetUserObjectInformationW(
+            windows::Win32::Foundation::HANDLE(desk.0),
+            UOI_NAME,
+            Some(buf.as_mut_ptr() as *mut c_void),
+            (buf.len() * std::mem::size_of::<u16>()) as u32,
+            Some(&mut needed),
+        )
+        .is_ok()
+        {
+            let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            return Some(OsString::from_wide(&buf[..nul]).to_string_lossy().into_owned());
+        }
+        None
+    }
+
+    pub fn attach_thread_to_input_desktop() -> Option<String> {
         unsafe {
             let desk = OpenInputDesktop(
                 Default::default(),
@@ -250,26 +461,79 @@ mod windows_impl {
                 )
             });
             if let Ok(desk) = desk {
+                let name = desktop_name(desk);
                 let _ = SetThreadDesktop(desk);
                 let _ = CloseDesktop(desk);
+                return name;
             }
+            None
         }
     }
 
-    pub fn inject_win32(event: InputEvent) -> Result<(), InputError> {
-        let input = build_win32_input(event);
-        let sent = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
-        if sent == 1 {
+    /// Re-attaches the thread to the active Win32 input desktop whenever `force` is true,
+    /// on first call, or at most every 250ms when the active desktop name changed (e.g. Lock Screen/UAC).
+    pub fn sync_thread_input_desktop(
+        last_name: &mut Option<String>,
+        last_check: &mut Option<Instant>,
+        force: bool,
+    ) -> bool {
+        if !force {
+            if let Some(t) = last_check {
+                if t.elapsed() < Duration::from_millis(250) {
+                    return false;
+                }
+            }
+        }
+        *last_check = Some(Instant::now());
+
+        unsafe {
+            let desk = OpenInputDesktop(
+                Default::default(),
+                false,
+                DESKTOP_ACCESS_FLAGS(DESKTOP_FULL_ACCESS),
+            )
+            .or_else(|_| {
+                OpenInputDesktop(
+                    Default::default(),
+                    false,
+                    DESKTOP_ACCESS_FLAGS(DESKTOP_INPUT_FALLBACK_ACCESS),
+                )
+            });
+            let Ok(desk) = desk else {
+                return false;
+            };
+            let cur_name = desktop_name(desk);
+            let changed = force || last_name.is_none() || *last_name != cur_name;
+            if changed {
+                let _ = SetThreadDesktop(desk);
+                *last_name = cur_name;
+            }
+            let _ = CloseDesktop(desk);
+            changed
+        }
+    }
+
+    pub fn inject_win32(
+        event: InputEvent,
+        monitor_bounds: Option<MonitorBounds>,
+    ) -> Result<(), InputError> {
+        let inputs = build_win32_inputs(event, monitor_bounds);
+        if inputs.is_empty() {
+            return Ok(());
+        }
+        let expected = inputs.len() as u32;
+        let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+        if sent == expected {
             return Ok(());
         }
         // Active input desktop may have switched to Winlogon (Lock Screen) or Secure Desktop (UAC).
         // Re-attach the control thread to the active input desktop and retry SendInput once.
-        attach_thread_to_input_desktop();
-        let retry_sent = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
-        if retry_sent != 1 {
+        let _ = attach_thread_to_input_desktop();
+        let retry_sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+        if retry_sent != expected {
             return Err(InputError::SendInputFailed {
                 sent: retry_sent,
-                expected: 1,
+                expected,
             });
         }
         Ok(())
@@ -292,10 +556,66 @@ mod tests {
     }
 
     #[test]
+    fn maps_absolute_mouse_strictly_to_captured_monitor_in_multimonitor_virtual_desktop() {
+        // Host KNIGHT scenario: DISPLAY1 (1920x1080 at 0,0) + extended virtual display (2560x1440 at 1920,0)
+        // Total virtual desktop: 4480x1440 starting at (0, 0).
+        let mon = MonitorBounds {
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let virt = VirtualScreenBounds {
+            left: 0,
+            top: 0,
+            width: 4480,
+            height: 1440,
+        };
+
+        // Top-left of streamed monitor -> (0, 0)
+        assert_eq!(
+            normalize_absolute_mouse_for_monitor(0, 0, 2560, 1440, mon, virt),
+            (0, 0)
+        );
+        // Bottom-right of streamed monitor (1919, 1079) -> NOT (65535, 65535)!
+        let (br_x, br_y) = normalize_absolute_mouse_for_monitor(2559, 1439, 2560, 1440, mon, virt);
+        let expected_x = ((1919.0_f64 * 65535.0_f64) / 4479.0_f64).round() as i32;
+        let expected_y = ((1079.0_f64 * 65535.0_f64) / 1439.0_f64).round() as i32;
+        assert_eq!(br_x, expected_x);
+        assert_eq!(br_y, expected_y);
+
+        // Monitor positioned at negative coordinates (secondary monitor left of primary)
+        let left_mon = MonitorBounds {
+            left: -1920,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let neg_virt = VirtualScreenBounds {
+            left: -1920,
+            top: 0,
+            width: 3840,
+            height: 1080,
+        };
+        assert_eq!(
+            normalize_absolute_mouse_for_monitor(0, 0, 1920, 1080, left_mon, neg_virt),
+            (0, 0)
+        );
+        let (mid_x, mid_y) =
+            normalize_absolute_mouse_for_monitor(1919, 1079, 1920, 1080, left_mon, neg_virt);
+        let exp_mid_x = ((1919.0_f64 * 65535.0_f64) / 3839.0_f64).round() as i32;
+        assert_eq!(mid_x, exp_mid_x);
+        assert_eq!(mid_y, 65535);
+    }
+
+    #[test]
     fn identifies_extended_virtual_keys() {
         assert!(is_extended_vk(0x25)); // Left Arrow
         assert!(is_extended_vk(0x2E)); // Delete
         assert!(is_extended_vk(0x5B)); // LWin
+        assert!(is_extended_vk(0x90)); // NumLock
+        assert!(is_extended_vk(0x2C)); // PrintScreen
+        assert!(is_extended_vk(0x03)); // Cancel
         assert!(!is_extended_vk(0x41)); // 'A'
     }
 }

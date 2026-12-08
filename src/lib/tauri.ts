@@ -9,6 +9,8 @@ import type {
   PingResult,
   PreflightReport,
   QualityPreset,
+  RemotePowerActionType,
+  RemotePowerResult,
   ShortcutItem,
   StreamLaunchOptions,
   TailscaleStatus,
@@ -51,25 +53,25 @@ rules:
 const DEMO_PRESETS: QualityPreset[] = [
   {
     id: "office_1440p60",
-    name: "办公极清 1440p60",
-    tagline: "默认推荐 · 低延迟日常办公",
+    name: "办公极清 2K 60fps",
+    tagline: "默认 2K · 点对点锐利文字",
     description:
-      "2560×1440 @ 60fps，内置 D3D11 + Media Foundation 硬解 HEVC 8-bit（SDR 诚实标注），1:1 绝对鼠标，默认窗口化且不劫持本机 Alt+Tab / Win。",
+      "2560×1440 @ 60fps，内置 D3D11 + Media Foundation 硬解 HEVC 8-bit（BT.709），1:1 绝对鼠标，默认无边框全屏实现 2K 点对点清晰显示。",
     width: 2560,
     height: 1440,
     fps: 60,
-    bitrate_kbps: 35000,
+    bitrate_kbps: 40000,
     codec: "hevc",
     hdr: false,
     yuv444: false,
     vsync: false,
     frame_pacing: false,
-    window_mode: "windowed",
+    window_mode: "borderless",
     absolute_mouse: true,
     capture_sys_keys: false,
-    badges: ["内置原生引擎", "HEVC 8-bit (SDR)", "1:1 绝对鼠标", "窗口化"],
+    badges: ["默认 2K", "HEVC 8-bit (SDR)", "1:1 绝对鼠标", "无边框全屏"],
     capability_note:
-      "SDR 模式诚实使用 HEVC 8-bit；开启 HDR 后协商 HEVC Main10 (10-bit)。内置原生窗口含顶部悬浮 HUD 药丸。",
+      "SDR 模式诚实使用 HEVC 8-bit；被控端自动启用原生/虚拟 2K 输出，开启 HDR 后协商 HEVC Main10 (10-bit)。",
     is_default: true,
   },
   {
@@ -81,7 +83,7 @@ const DEMO_PRESETS: QualityPreset[] = [
     width: 2560,
     height: 1440,
     fps: 120,
-    bitrate_kbps: 60000,
+    bitrate_kbps: 65000,
     codec: "hevc",
     hdr: false,
     yuv444: false,
@@ -104,7 +106,7 @@ const DEMO_PRESETS: QualityPreset[] = [
     width: 1920,
     height: 1080,
     fps: 60,
-    bitrate_kbps: 12000,
+    bitrate_kbps: 15000,
     codec: "hevc",
     hdr: false,
     yuv444: false,
@@ -113,7 +115,7 @@ const DEMO_PRESETS: QualityPreset[] = [
     window_mode: "windowed",
     absolute_mouse: true,
     capture_sys_keys: false,
-    badges: ["低码率 12 Mbps", "DERP 友好", "HEVC / H.264"],
+    badges: ["低码率 15 Mbps", "DERP 友好", "HEVC / H.264"],
     capability_note:
       "弱网环境下可在高级参数中进一步下调码率至 6–8 Mbps，或切换 H.264 兼容性模式。",
     is_default: false,
@@ -122,30 +124,33 @@ const DEMO_PRESETS: QualityPreset[] = [
 
 const DEMO_SHORTCUTS: ShortcutItem[] = [
   {
-    keys: "Left Ctrl + Alt + Shift + Q",
-    action: "断开本次连接（保留远端桌面）",
+    keys: "Ctrl + Alt + Shift + Q",
+    action: "安全断开本地会话（保留远端桌面）",
     description:
       "调用内置引擎本地断连并关闭串流窗口，不会结束被控端正在运行的任何应用。",
   },
   {
-    keys: "Left Ctrl + Alt + Shift + Z",
-    action: "切换绝对 / 相对鼠标模式",
-    description: "在 1:1 绝对鼠标与相对捕获之间即时切换。",
+    keys: "Ctrl + Alt + Shift + X",
+    action: "切换窗口 / 无边框全屏",
+    description: "在独立窗口与无边框全屏之间瞬时切换，原生串流窗口即时生效。",
   },
   {
-    keys: "Left Ctrl + Alt + Shift + X",
-    action: "切换窗口化 / 无边框 / 全屏",
-    description: "原生串流窗口即时切换显示模式。",
+    keys: "Ctrl + Alt + Shift + M",
+    action: "切换 1:1 绝对鼠标 / 相对鼠标",
+    description:
+      "办公默认 1:1 绝对坐标无漂移；需要 3D 视角旋转时一键切换相对模式。",
   },
   {
-    keys: "Left Ctrl + Alt + Shift + S",
-    action: "显隐内置 HUD 遥测药丸",
-    description: "在串流窗口顶部居中显示实时编码格式、帧率、Tailscale RTT 与快捷操作。",
+    keys: "Ctrl + Alt + Shift + S",
+    action: "完全隐藏 / 唤出顶部极简悬浮条",
+    description:
+      "顶部极简悬浮条默认自动折叠为细拉条（仅展示延迟、帧率与含二次确认关机的快捷操作）；按此快捷键可随时完全隐藏或重新显示（支持左/右修饰键）。",
   },
   {
-    keys: "Left Ctrl + Alt + Shift + M",
-    action: "静音 / 取消静音",
-    description: "一键切换 WASAPI 远端音频输出静音状态。",
+    keys: "Ctrl + Alt + Shift + K",
+    action: "切换系统键捕获 (Alt+Tab / Win)",
+    description:
+      "默认关闭，确保本地切窗顺手；开启后可将 Alt+Tab 与 Win 键发送至远端主机。",
   },
 ];
 
@@ -222,6 +227,7 @@ const DEMO_TAILSCALE_STATUS: TailscaleStatus = {
 };
 
 let demoActiveSessions: ActiveSession[] = [];
+let demoActivePairing: PairingSession | null = null;
 let demoPairedHosts: PairedHost[] = [
   {
     host_ip: "100.64.0.20",
@@ -588,7 +594,7 @@ export async function startNativePairing(
       "prismdesk-client::gamestream",
       `已向 ${hostName} (${hostIp}) 发起原生配对请求（PIN=${pin}），等待被控端 PrismDesk 应用内确认`
     );
-    return {
+    const session: PairingSession = {
       host_ip: hostIp,
       host_name: hostName,
       pin,
@@ -602,14 +608,26 @@ export async function startNativePairing(
         "配对凭证统一持久化于 prismdesk.json 与内置证书目录",
       ],
     };
+    demoActivePairing = session;
+    return { ...session };
   }
   return invoke<PairingSession>("start_native_pairing", { hostIp, hostName });
+}
+
+export async function getPairingStatus(): Promise<PairingSession | null> {
+  if (!isTauriRuntime()) {
+    await demoDelay(60);
+    return demoActivePairing ? { ...demoActivePairing } : null;
+  }
+  return invoke<PairingSession | null>("get_pairing_status");
 }
 
 export async function cancelNativePairing(): Promise<boolean> {
   if (!isTauriRuntime()) {
     await demoDelay(100);
-    return true;
+    const had = demoActivePairing !== null;
+    demoActivePairing = null;
+    return had;
   }
   return invoke<boolean>("cancel_native_pairing");
 }
@@ -845,7 +863,13 @@ export async function getAppConfig(): Promise<AppConfig> {
 export async function updateAppConfig(config: AppConfig): Promise<AppConfig> {
   if (!isTauriRuntime()) {
     await demoDelay(100);
-    demoAppConfig = { ...config };
+    demoAppConfig = {
+      ...config,
+      paired_hosts: [...demoAppConfig.paired_hosts],
+      recent_hosts: [...demoAppConfig.recent_hosts],
+      client_cert_path: demoAppConfig.client_cert_path,
+      client_key_path: demoAppConfig.client_key_path,
+    };
     pushDemoLog(
       "info",
       "app",
@@ -905,4 +929,66 @@ export async function hideToTray(): Promise<boolean> {
     return true;
   }
   return invoke<boolean>("hide_to_tray");
+}
+
+// ============================================================================
+// Remote Power Control (Shutdown / Reboot / Lock / Cancel)
+// ============================================================================
+
+export async function remotePowerAction(
+  hostIp: string,
+  action: RemotePowerActionType
+): Promise<RemotePowerResult> {
+  if (!isTauriRuntime()) {
+    await demoDelay(220);
+    const matched = DEMO_TAILSCALE_STATUS.peers.find(
+      (p) => p.tailscale_ip === hostIp
+    );
+    const name = matched?.hostname ?? hostIp;
+    const actionLabel: Record<RemotePowerActionType, string> = {
+      shutdown: "远程关机",
+      reboot: "远程重启",
+      lock: "锁定远端屏幕",
+      cancel_shutdown: "取消计划关机/重启",
+    };
+
+    if (matched && !matched.online && action !== "cancel_shutdown") {
+      return {
+        host_ip: hostIp,
+        action,
+        accepted: false,
+        delay_secs: 0,
+        message: `${name} 当前处于离线状态，无法执行${actionLabel[action]}`,
+      };
+    }
+
+    const delaySecs =
+      action === "shutdown" || action === "reboot" ? 5 : 0;
+
+    pushDemoLog(
+      action === "cancel_shutdown" ? "info" : "warn",
+      "client",
+      "prismdesk::remote_power",
+      `已向 ${name} (${hostIp}) 下发电源指令：${actionLabel[action]}${
+        delaySecs > 0 ? `（${delaySecs} 秒后生效）` : ""
+      }`
+    );
+
+    const messageMap: Record<RemotePowerActionType, string> = {
+      shutdown: `已安排 ${name} 在 ${delaySecs} 秒后安全关机`,
+      reboot: `已安排 ${name} 在 ${delaySecs} 秒后重新启动`,
+      lock: `已立即锁定 ${name} 的桌面屏幕`,
+      cancel_shutdown: `已取消 ${name} 的待执行关机/重启计划`,
+    };
+
+    return {
+      host_ip: hostIp,
+      action,
+      accepted: true,
+      delay_secs: delaySecs,
+      message: messageMap[action],
+    };
+  }
+
+  return invoke<RemotePowerResult>("remote_power_action", { hostIp, action });
 }

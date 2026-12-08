@@ -13,6 +13,7 @@ const MAX_RING_ENTRIES: usize = 1000;
 
 static LOG_SEQ: AtomicU64 = AtomicU64::new(1);
 static LOG_RING: OnceLock<Mutex<VecDeque<UnifiedLogEntry>>> = OnceLock::new();
+static LOG_FILE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static REDACT_PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
 
 pub fn log_file_path() -> PathBuf {
@@ -81,6 +82,17 @@ fn format_line(entry: &UnifiedLogEntry) -> String {
 }
 
 fn append_line_to_file(path: &Path, line: &str) {
+    // Avoid polluting the user's real %LOCALAPPDATA%\PrismDesk\logs\prismdesk.log during unit tests
+    #[cfg(test)]
+    if std::env::var_os("PRISMDESK_DATA_DIR").is_none() {
+        let _ = (path, line);
+        return;
+    }
+
+    let _guard = LOG_FILE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }

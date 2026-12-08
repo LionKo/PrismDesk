@@ -99,6 +99,20 @@ pub struct AutoPairResult {
     pub server_cert_fingerprint: String,
 }
 
+pub const SUPPORTED_REMOTE_POWER_ACTIONS: &[&str] =
+    &["shutdown", "reboot", "lock", "cancel_shutdown"];
+
+pub const DEFAULT_REMOTE_POWER_DELAY_SECS: u32 = 5;
+pub const MAX_REMOTE_POWER_DELAY_SECS: u32 = 3600;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemotePowerResponse {
+    pub action: String,
+    pub accepted: bool,
+    pub delay_secs: u32,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchParameters {
     pub app_id: u32,
@@ -560,30 +574,83 @@ impl GameStreamClient {
         check_xml_status_ok(&xml)
     }
 
+    /// Sends an authenticated mTLS HTTPS `/power` request to the paired PrismDesk host.
+    ///
+    /// Supported actions: `"shutdown"`, `"reboot"`, `"lock"`, `"cancel_shutdown"`.
+    pub fn remote_power_action(
+        &self,
+        action: &str,
+        delay_secs: u32,
+    ) -> Result<RemotePowerResponse, GameStreamError> {
+        let canonical = validate_remote_power_action(action)?;
+        let effective_delay = normalize_remote_power_delay(canonical, delay_secs);
+        let uuid = random_uuid_v4();
+        let path = format!(
+            "/power?action={}&delay={}&uniqueid={}&uuid={}",
+            canonical, effective_delay, self.identity.unique_id, uuid
+        );
+        let xml = match self.https_get(&path, self.io_timeout) {
+            Ok(body) => body,
+            Err(GameStreamError::Http { status, message }) => {
+                let status_msg = extract_xml_attr(&message, "status_message")
+                    .map(|s| decode_xml_entities(s.trim()))
+                    .filter(|s| !s.is_empty());
+                let detail = status_msg.unwrap_or_else(|| {
+                    let trimmed = message.trim();
+                    if trimmed.is_empty() {
+                        format!("host rejected remote power request with HTTP {status}")
+                    } else {
+                        trimmed.to_string()
+                    }
+                });
+                return Err(GameStreamError::Http {
+                    status,
+                    message: detail,
+                });
+            }
+            Err(err) => return Err(err),
+        };
+        parse_remote_power_xml(&xml, canonical, effective_delay)
+    }
+
     fn connect_tcp(&self, port: u16, io_timeout: Duration) -> Result<TcpStream, GameStreamError> {
-        let addr_str = format!("{}:{}", self.host, port);
-        let addrs: Vec<SocketAddr> = addr_str
+        let addr_str = format_host_port(&self.host, port);
+        let mut addrs: Vec<SocketAddr> = addr_str
             .to_socket_addrs()
             .map_err(|e| GameStreamError::Network(format!("resolve {addr_str}: {e}")))?
             .collect();
-        let addr = addrs
-            .first()
-            .copied()
-            .ok_or_else(|| GameStreamError::Network(format!("no addresses resolved for {addr_str}")))?;
+        if addrs.is_empty() {
+            return Err(GameStreamError::Network(format!(
+                "no addresses resolved for {addr_str}"
+            )));
+        }
+        // Prefer IPv4 addresses first (matches host IPv4 listeners) while still falling back to IPv6.
+        addrs.sort_by_key(|a| if a.is_ipv4() { 0u8 } else { 1u8 });
 
-        let stream = TcpStream::connect_timeout(&addr, self.connect_timeout)
-            .map_err(|e| GameStreamError::Network(format!("connect {addr}: {e}")))?;
-        let _ = stream.set_read_timeout(Some(io_timeout));
-        let _ = stream.set_write_timeout(Some(io_timeout));
-        let _ = stream.set_nodelay(true);
-        Ok(stream)
+        let mut last_err = None;
+        for addr in addrs {
+            match TcpStream::connect_timeout(&addr, self.connect_timeout) {
+                Ok(stream) => {
+                    let _ = stream.set_read_timeout(Some(io_timeout));
+                    let _ = stream.set_write_timeout(Some(io_timeout));
+                    let _ = stream.set_nodelay(true);
+                    return Ok(stream);
+                }
+                Err(e) => {
+                    last_err = Some(format!("connect {addr}: {e}"));
+                }
+            }
+        }
+        Err(GameStreamError::Network(
+            last_err.unwrap_or_else(|| format!("connect {addr_str}: failed")),
+        ))
     }
 
     fn http_get(&self, path: &str, timeout: Duration) -> Result<String, GameStreamError> {
         let mut stream = self.connect_tcp(self.http_port, timeout)?;
+        let host_hdr = format_host_port(&self.host, self.http_port);
         let req = format!(
-            "GET {path} HTTP/1.1\r\nHost: {}:{}\r\nUser-Agent: PrismDesk/0.1\r\nConnection: close\r\n\r\n",
-            self.host, self.http_port
+            "GET {path} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: PrismDesk/0.1\r\nConnection: close\r\n\r\n"
         );
         stream
             .write_all(req.as_bytes())
@@ -624,9 +691,9 @@ impl GameStreamClient {
             .map_err(|e| GameStreamError::Tls(format!("TLS connection init: {e}")))?;
         let mut tls_stream = StreamOwned::new(conn, tcp);
 
+        let host_hdr = format_host_port(&self.host, self.https_port);
         let req = format!(
-            "GET {path} HTTP/1.1\r\nHost: {}:{}\r\nUser-Agent: PrismDesk/0.1\r\nConnection: close\r\n\r\n",
-            self.host, self.https_port
+            "GET {path} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: PrismDesk/0.1\r\nConnection: close\r\n\r\n"
         );
         tls_stream
             .write_all(req.as_bytes())
@@ -639,18 +706,28 @@ impl GameStreamClient {
     }
 }
 
-/// Validates host IP or DNS hostname to prevent injection / malformed requests.
+fn format_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// Validates host IP (IPv4 or IPv6) or DNS hostname to prevent injection / malformed requests.
 pub fn validate_host(raw: &str) -> Result<String, GameStreamError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 253
-        || trimmed.starts_with('-')
-        || trimmed.chars().any(|c| {
-            c.is_whitespace()
-                || c.is_control()
-                || matches!(c, '/' | '\\' | '?' | '#' | '@' | ':' | ';' | '&' | '|')
-        })
-    {
+    let trimmed = raw.trim().trim_start_matches('[').trim_end_matches(']');
+    if trimmed.is_empty() || trimmed.len() > 253 || trimmed.starts_with('-') {
+        return Err(GameStreamError::InvalidHost(raw.to_string()));
+    }
+    if trimmed.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(trimmed.to_string());
+    }
+    if trimmed.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(c, '/' | '\\' | '?' | '#' | '@' | ':' | ';' | '&' | '|')
+    }) {
         return Err(GameStreamError::InvalidHost(raw.to_string()));
     }
     Ok(trimmed.to_string())
@@ -659,7 +736,25 @@ pub fn validate_host(raw: &str) -> Result<String, GameStreamError> {
 fn read_http_response_body<R: Read>(reader: &mut R) -> Result<String, GameStreamError> {
     let mut raw = Vec::new();
     let mut buf = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+
     loop {
+        if let (Some(split), Some(cl)) = (header_end, content_length) {
+            if raw.len() >= split + 4 + cl {
+                break;
+            }
+        }
+        if is_chunked {
+            if let Some(split) = header_end {
+                let body_so_far = &raw[split + 4..];
+                if body_so_far.ends_with(b"0\r\n\r\n") {
+                    break;
+                }
+            }
+        }
+
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
@@ -669,6 +764,24 @@ fn read_http_response_body<R: Read>(reader: &mut R) -> Result<String, GameStream
                         status: 500,
                         message: "HTTP response exceeded 4 MiB safety limit".to_string(),
                     });
+                }
+                if header_end.is_none() {
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos);
+                        let hdrs = String::from_utf8_lossy(&raw[..pos]);
+                        for line in hdrs.lines() {
+                            let lower = line.to_ascii_lowercase();
+                            if let Some(val) = lower.strip_prefix("content-length:") {
+                                if let Ok(cl) = val.trim().parse::<usize>() {
+                                    content_length = Some(cl);
+                                }
+                            } else if lower.starts_with("transfer-encoding:")
+                                && lower.contains("chunked")
+                            {
+                                is_chunked = true;
+                            }
+                        }
+                    }
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
@@ -682,13 +795,10 @@ fn read_http_response_body<R: Read>(reader: &mut R) -> Result<String, GameStream
         }
     }
 
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| GameStreamError::Http {
-            status: 0,
-            message: "malformed HTTP response (missing header separator)".to_string(),
-        })?;
+    let split = header_end.ok_or_else(|| GameStreamError::Http {
+        status: 0,
+        message: "malformed HTTP response (missing header separator)".to_string(),
+    })?;
 
     let headers_str = String::from_utf8_lossy(&raw[..split]);
     let status = headers_str
@@ -698,12 +808,14 @@ fn read_http_response_body<R: Read>(reader: &mut R) -> Result<String, GameStream
         .and_then(|code| code.parse::<u16>().ok())
         .unwrap_or(0);
 
-    let is_chunked = headers_str.lines().any(|line| {
-        let lower = line.to_ascii_lowercase();
-        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
-    });
-
-    let body_bytes = &raw[split + 4..];
+    let body_bytes = match content_length {
+        Some(cl) if !is_chunked => {
+            let start = split + 4;
+            let end = (start + cl).min(raw.len());
+            &raw[start..end]
+        }
+        _ => &raw[split + 4..],
+    };
     let decoded_body = if is_chunked {
         decode_chunked_body(body_bytes)
     } else {
@@ -960,4 +1072,184 @@ fn decode_xml_entities(s: &str) -> String {
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
+}
+
+/// Validates and canonicalizes a remote power action string.
+pub fn validate_remote_power_action(action: &str) -> Result<&'static str, GameStreamError> {
+    match action.trim().to_ascii_lowercase().as_str() {
+        "shutdown" => Ok("shutdown"),
+        "reboot" => Ok("reboot"),
+        "lock" => Ok("lock"),
+        "cancel_shutdown" => Ok("cancel_shutdown"),
+        other => Err(GameStreamError::Protocol(format!(
+            "unsupported remote power action '{other}' (expected shutdown, reboot, lock, or cancel_shutdown)"
+        ))),
+    }
+}
+
+/// Normalizes delay seconds for a canonical remote power action.
+pub fn normalize_remote_power_delay(canonical_action: &str, delay_secs: u32) -> u32 {
+    match canonical_action {
+        "shutdown" | "reboot" => {
+            if delay_secs == 0 {
+                DEFAULT_REMOTE_POWER_DELAY_SECS
+            } else {
+                delay_secs.clamp(1, MAX_REMOTE_POWER_DELAY_SECS)
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Parses PrismDesk `/power` XML response into a structured `RemotePowerResponse`.
+pub fn parse_remote_power_xml(
+    xml: &str,
+    fallback_action: &str,
+    fallback_delay_secs: u32,
+) -> Result<RemotePowerResponse, GameStreamError> {
+    if let Some(code_str) = extract_xml_attr(xml, "status_code") {
+        if let Ok(code) = code_str.trim().parse::<i32>() {
+            if code != 200 {
+                let msg = extract_xml_attr(xml, "status_message")
+                    .map(|s| decode_xml_entities(s.trim()))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "host rejected remote power request".to_string());
+                return Err(GameStreamError::Xml(format!(
+                    "status_code={code}: {msg}"
+                )));
+            }
+        }
+    }
+
+    let action = extract_xml_tag(xml, "action")
+        .map(|s| decode_xml_entities(s.trim()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback_action.to_string());
+
+    let accepted = match extract_xml_tag(xml, "accepted") {
+        Some(raw) => matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        ),
+        None => {
+            return Err(GameStreamError::Xml(
+                "missing <accepted> in /power response".to_string(),
+            ));
+        }
+    };
+
+    let delay_secs = extract_xml_tag(xml, "delay")
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(fallback_delay_secs);
+
+    let message = extract_xml_tag(xml, "message")
+        .map(|s| decode_xml_entities(s.trim()))
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            extract_xml_attr(xml, "status_message")
+                .map(|s| decode_xml_entities(s.trim()))
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| {
+            if accepted {
+                format!("Remote power action '{action}' accepted")
+            } else {
+                format!("Remote power action '{action}' was not accepted")
+            }
+        });
+
+    Ok(RemotePowerResponse {
+        action,
+        accepted,
+        delay_secs,
+        message,
+    })
+}
+
+/// Sends an authenticated mTLS HTTPS `/power` command to a paired PrismDesk host.
+///
+/// - `https_port`: target host HTTPS mTLS port (`0` falls back to `DEFAULT_HTTPS_PORT = 47984`).
+/// - `identity`: local PrismDesk client certificate/key identity (`ClientIdentity`).
+/// - `pinned_server_cert_pem`: optional pinned host certificate PEM for strict MITM protection.
+/// - `action`: `"shutdown"`, `"reboot"`, `"lock"`, or `"cancel_shutdown"`.
+/// - `delay_secs`: delay before shutdown/reboot (defaults to `5` when `0`; ignored for `lock`/`cancel_shutdown`).
+pub fn send_remote_power(
+    host_ip: &str,
+    https_port: u16,
+    identity: &ClientIdentity,
+    pinned_server_cert_pem: Option<&str>,
+    action: &str,
+    delay_secs: u32,
+) -> Result<RemotePowerResponse, String> {
+    let effective_https_port = if https_port == 0 {
+        DEFAULT_HTTPS_PORT
+    } else {
+        https_port
+    };
+    let effective_http_port = effective_https_port
+        .checked_add(5)
+        .unwrap_or(DEFAULT_HTTP_PORT);
+    let client = GameStreamClient::new(
+        host_ip,
+        effective_http_port,
+        effective_https_port,
+        identity.clone(),
+        pinned_server_cert_pem,
+    )
+    .map_err(|e| e.to_string())?;
+    client
+        .remote_power_action(action, delay_secs)
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_power_action_validation_accepts_known_and_rejects_unknown() {
+        assert_eq!(validate_remote_power_action("shutdown").unwrap(), "shutdown");
+        assert_eq!(validate_remote_power_action(" REBOOT ").unwrap(), "reboot");
+        assert_eq!(validate_remote_power_action("Lock").unwrap(), "lock");
+        assert_eq!(
+            validate_remote_power_action("cancel_shutdown").unwrap(),
+            "cancel_shutdown"
+        );
+        assert!(validate_remote_power_action("").is_err());
+        assert!(validate_remote_power_action("hibernate").is_err());
+        assert!(validate_remote_power_action("shutdown;whoami").is_err());
+    }
+
+    #[test]
+    fn remote_power_delay_normalization_clamps_safely() {
+        assert_eq!(normalize_remote_power_delay("shutdown", 0), 5);
+        assert_eq!(normalize_remote_power_delay("shutdown", 5), 5);
+        assert_eq!(normalize_remote_power_delay("reboot", 99_999), 3600);
+        assert_eq!(normalize_remote_power_delay("lock", 10), 0);
+        assert_eq!(normalize_remote_power_delay("cancel_shutdown", 10), 0);
+    }
+
+    #[test]
+    fn parses_remote_power_xml_success_and_rejection() {
+        let ok_xml = r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"><action>shutdown</action><accepted>1</accepted><delay>5</delay><message>远端主机将在 5 秒后关机</message></root>"#;
+        let parsed = parse_remote_power_xml(ok_xml, "shutdown", 5).unwrap();
+        assert_eq!(parsed.action, "shutdown");
+        assert!(parsed.accepted);
+        assert_eq!(parsed.delay_secs, 5);
+        assert_eq!(parsed.message, "远端主机将在 5 秒后关机");
+
+        let not_accepted_xml = r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"><action>cancel_shutdown</action><accepted>0</accepted><delay>0</delay><message>当前没有待取消的关机计划</message></root>"#;
+        let parsed_no = parse_remote_power_xml(not_accepted_xml, "cancel_shutdown", 0).unwrap();
+        assert!(!parsed_no.accepted);
+        assert_eq!(parsed_no.delay_secs, 0);
+        assert_eq!(parsed_no.message, "当前没有待取消的关机计划");
+
+        let err_xml = r#"<?xml version="1.0" encoding="utf-8"?><root status_code="403" status_message="Client certificate not paired"><accepted>0</accepted></root>"#;
+        let err = parse_remote_power_xml(err_xml, "shutdown", 5).unwrap_err();
+        assert!(err.to_string().contains("403"));
+        assert!(err.to_string().contains("Client certificate not paired"));
+
+        let missing_accepted = r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"></root>"#;
+        assert!(parse_remote_power_xml(missing_accepted, "shutdown", 5).is_err());
+    }
 }

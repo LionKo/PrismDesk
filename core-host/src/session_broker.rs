@@ -167,7 +167,17 @@ mod windows_impl {
             None
         }
 
-        fn terminate_and_wait(&self, timeout_ms: u32) {
+        fn graceful_stop_then_terminate(&self, pipe_name: &str, timeout_ms: u32) {
+            // Best-effort graceful stop over Named Pipe so the worker can stop listeners and
+            // restore physical displays before process termination.
+            let _ = crate::ipc::send_ipc_request_sync(
+                pipe_name,
+                crate::ipc::IpcRequest::StopStreamingHost,
+            );
+            let _ = crate::ipc::send_ipc_request_sync(
+                pipe_name,
+                crate::ipc::IpcRequest::RestorePhysicalDisplays,
+            );
             unsafe {
                 let _ = TerminateProcess(self.process.raw(), 0);
                 let _ = WaitForSingleObject(self.process.raw(), timeout_ms);
@@ -372,7 +382,7 @@ mod windows_impl {
                             cur.session_id, active_session
                         ),
                     );
-                    cur.terminate_and_wait(3000);
+                    cur.graceful_stop_then_terminate(&cfg.pipe_name, 3000);
                     child = None;
                 }
             }
@@ -424,7 +434,7 @@ mod windows_impl {
                     cur.session_id, cur.pid
                 ),
             );
-            cur.terminate_and_wait(3000);
+            cur.graceful_stop_then_terminate(&cfg.pipe_name, 3000);
         }
 
         drop(job);

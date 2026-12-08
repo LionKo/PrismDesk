@@ -1,6 +1,7 @@
 use crate::cert::{der_to_pem_certificate, sha256_fingerprint_hex, HostIdentity, PairingManager};
 use crate::encoder::{HostEncoderCapabilities, HostVideoCodec};
 use crate::log_ring::HostLogRing;
+use crate::power::{default_power_executor, PowerAction, PowerExecutor};
 use crate::stream::{StreamSessionConfig, StreamingSessionManager};
 use crate::tailscale_whois::{verify_same_tailscale_owner_live, VerifiedTailscalePeer};
 use crate::vda::VirtualDisplayManager;
@@ -136,7 +137,16 @@ pub fn build_tls_acceptor(identity: &HostIdentity) -> Result<TlsAcceptor, String
 pub async fn serve_http(
     listener: TcpListener,
     state: NvHttpState,
+    shutdown: watch::Receiver<bool>,
+) {
+    serve_http_with_power_executor(listener, state, shutdown, default_power_executor()).await;
+}
+
+pub async fn serve_http_with_power_executor(
+    listener: TcpListener,
+    state: NvHttpState,
     mut shutdown: watch::Receiver<bool>,
+    power_executor: PowerExecutor,
 ) {
     loop {
         tokio::select! {
@@ -150,8 +160,9 @@ pub async fn serve_http(
                     .map(|a| a.ip())
                     .unwrap_or_else(|_| peer.ip());
                 let st = state.clone();
+                let pexec = power_executor.clone();
                 tokio::spawn(async move {
-                    handle_http_connection(stream, peer, local_ip, false, None, None, st).await;
+                    handle_http_connection(stream, peer, local_ip, false, None, None, st, pexec).await;
                 });
             }
         }
@@ -162,7 +173,18 @@ pub async fn serve_https(
     listener: TcpListener,
     acceptor: TlsAcceptor,
     state: NvHttpState,
+    shutdown: watch::Receiver<bool>,
+) {
+    serve_https_with_power_executor(listener, acceptor, state, shutdown, default_power_executor())
+        .await;
+}
+
+pub async fn serve_https_with_power_executor(
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    state: NvHttpState,
     mut shutdown: watch::Receiver<bool>,
+    power_executor: PowerExecutor,
 ) {
     loop {
         tokio::select! {
@@ -177,6 +199,7 @@ pub async fn serve_https(
                     .unwrap_or_else(|_| peer.ip());
                 let acc = acceptor.clone();
                 let st = state.clone();
+                let pexec = power_executor.clone();
                 tokio::spawn(async move {
                     match acc.accept(tcp).await {
                         Ok(tls) => {
@@ -201,6 +224,7 @@ pub async fn serve_https(
                                 client_fp,
                                 client_cert_der,
                                 st,
+                                pexec,
                             )
                             .await;
                         }
@@ -214,6 +238,79 @@ pub async fn serve_https(
     }
 }
 
+const MAX_HTTP_REQUEST_BYTES: usize = 64 * 1024;
+const HTTP_READ_TIMEOUT_SECS: u64 = 10;
+
+/// Loops `stream.read()` until the full HTTP request headers (`\r\n\r\n` or `\n\n`) and any
+/// `Content-Length` body have arrived, preventing silent truncation over Tailscale MTU or split TLS records.
+pub async fn read_full_http_request<S>(stream: &mut S) -> Option<String>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut raw = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+
+    let header_end = tokio::time::timeout(
+        std::time::Duration::from_secs(HTTP_READ_TIMEOUT_SECS),
+        async {
+            loop {
+                let n = stream.read(&mut chunk).await.ok()?;
+                if n == 0 {
+                    // Peer closed connection after sending headers/request line without trailing CRLFCRLF?
+                    return if raw.is_empty() { None } else { Some(raw.len()) };
+                }
+                raw.extend_from_slice(&chunk[..n]);
+                if raw.len() > MAX_HTTP_REQUEST_BYTES {
+                    return None;
+                }
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    return Some(pos + 4);
+                }
+                if let Some(pos) = raw.windows(2).position(|w| w == b"\n\n") {
+                    return Some(pos + 2);
+                }
+            }
+        },
+    )
+    .await
+    .ok()??;
+
+    let head_str = String::from_utf8_lossy(&raw[..header_end]);
+    let content_len = head_str
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                v.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+
+    let expected_total = header_end.saturating_add(content_len);
+    if expected_total > MAX_HTTP_REQUEST_BYTES {
+        return None;
+    }
+
+    if raw.len() < expected_total {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(HTTP_READ_TIMEOUT_SECS),
+            async {
+                while raw.len() < expected_total {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                    }
+                }
+            },
+        )
+        .await;
+    }
+
+    Some(String::from_utf8_lossy(&raw).into_owned())
+}
+
 async fn handle_http_connection<S>(
     mut stream: S,
     peer: SocketAddr,
@@ -222,18 +319,13 @@ async fn handle_http_connection<S>(
     client_cert_fp: Option<String>,
     client_cert_der: Option<Vec<u8>>,
     state: NvHttpState,
+    power_executor: PowerExecutor,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut buf = vec![0u8; 64 * 1024];
-    let Ok(n) = stream.read(&mut buf).await else {
+    let Some(req_text) = read_full_http_request(&mut stream).await else {
         return;
     };
-    if n == 0 {
-        return;
-    }
-
-    let req_text = String::from_utf8_lossy(&buf[..n]);
     let Some(first_line) = req_text.lines().next() else {
         return;
     };
@@ -245,7 +337,7 @@ async fn handle_http_connection<S>(
 
     // Note: ALL HTTP proxy headers (X-Forwarded-For, etc.) are intentionally ignored;
     // authorization uses strictly the OS socket `peer.ip()`.
-    let (status_code, xml_body) = dispatch_gamestream_request(
+    let (status_code, xml_body) = dispatch_gamestream_request_with_power_executor(
         path,
         &query,
         peer,
@@ -254,12 +346,14 @@ async fn handle_http_connection<S>(
         client_cert_fp.as_deref(),
         client_cert_der.as_deref(),
         &state,
+        &power_executor,
     )
     .await;
 
     let status_text = match status_code {
         200 => "OK",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         _ => "Internal Server Error",
@@ -283,6 +377,32 @@ pub async fn dispatch_gamestream_request(
     client_cert_fp: Option<&str>,
     client_cert_der: Option<&[u8]>,
     state: &NvHttpState,
+) -> (u16, String) {
+    let executor = default_power_executor();
+    dispatch_gamestream_request_with_power_executor(
+        path,
+        query,
+        peer,
+        local_ip,
+        is_https,
+        client_cert_fp,
+        client_cert_der,
+        state,
+        &executor,
+    )
+    .await
+}
+
+pub async fn dispatch_gamestream_request_with_power_executor(
+    path: &str,
+    query: &HashMap<String, String>,
+    peer: SocketAddr,
+    local_ip: std::net::IpAddr,
+    is_https: bool,
+    client_cert_fp: Option<&str>,
+    client_cert_der: Option<&[u8]>,
+    state: &NvHttpState,
+    power_executor: &PowerExecutor,
 ) -> (u16, String) {
     let client_paired = is_https
         && client_cert_fp.is_some_and(|fp| state.pairing.is_fingerprint_paired(fp));
@@ -321,7 +441,7 @@ pub async fn dispatch_gamestream_request(
                         .to_string(),
                 );
             }
-            handle_launch_or_resume(path == "/resume", query, peer, local_ip, state)
+            handle_launch_or_resume(path == "/resume", query, peer, local_ip, state).await
         }
         "/cancel" => {
             if !is_https || !client_paired {
@@ -331,7 +451,7 @@ pub async fn dispatch_gamestream_request(
                         .to_string(),
                 );
             }
-            state.sessions.stop_session();
+            state.sessions.stop_session_async().await;
             let _ = state.vda.restore_physical_displays();
             state
                 .logs
@@ -341,6 +461,18 @@ pub async fn dispatch_gamestream_request(
                 r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"><cancel>1</cancel></root>"#
                     .to_string(),
             )
+        }
+        "/power" => {
+            handle_power_endpoint(
+                query,
+                peer,
+                is_https,
+                client_cert_fp,
+                client_paired,
+                state,
+                power_executor,
+            )
+            .await
         }
         _ => (
             404,
@@ -580,7 +712,7 @@ async fn handle_pair_endpoint(
     (200, pair_fail_xml())
 }
 
-fn handle_launch_or_resume(
+async fn handle_launch_or_resume(
     is_resume: bool,
     query: &HashMap<String, String>,
     peer: SocketAddr,
@@ -613,9 +745,20 @@ fn handle_launch_or_resume(
 
     let mut rikey = [0u8; 16];
     if let Some(rk_hex) = query.get("rikey") {
-        if let Ok(bytes) = hex::decode(rk_hex) {
-            if bytes.len() == 16 {
+        match hex::decode(rk_hex) {
+            Ok(bytes) if bytes.len() == 16 => {
                 rikey.copy_from_slice(&bytes);
+            }
+            _ => {
+                state.logs.warn(
+                    "nvhttp",
+                    format!(
+                        "Invalid or truncated rikey parameter on {} from {} (len={})",
+                        if is_resume { "/resume" } else { "/launch" },
+                        peer.ip(),
+                        rk_hex.len()
+                    ),
+                );
             }
         }
     }
@@ -625,15 +768,51 @@ fn handle_launch_or_resume(
         .unwrap_or(0);
     let hdr = query.get("hdrMode").map(String::as_str) == Some("1");
 
-    if use_virtual {
+    let mut target_output_name: Option<String> = None;
+    let mut effective_use_virtual = use_virtual;
+
+    if state.sessions.hardware_capture_enabled() {
+        let vda_report = state.vda.refresh_detection();
         let vda_state = state.vda.state();
         if vda_state.sudovda_ok {
-            let _ = state.vda.ensure_virtual_display(
-                width,
-                height,
-                fps,
-                vda_state.ensure_only_display && vda_state.headless_mode,
-            );
+            let primary_smaller_than_requested = vda_report
+                .active_displays
+                .first()
+                .map(|d| d.width < width || d.height < height)
+                .unwrap_or(true);
+            let want_privacy_virtual = vda_state.ensure_only_display && vda_state.headless_mode;
+            if use_virtual || want_privacy_virtual || primary_smaller_than_requested {
+                match state.vda.ensure_virtual_display(
+                    width,
+                    height,
+                    fps,
+                    want_privacy_virtual,
+                ) {
+                    Ok(_) => {
+                        target_output_name = state.vda.active_virtual_output_name();
+                        effective_use_virtual = true;
+                        state.logs.info(
+                            "vda",
+                            format!(
+                                "Activated SudoVDA virtual display {}x{}@{}Hz (output={}, exclusive={})",
+                                width,
+                                height,
+                                fps,
+                                target_output_name.as_deref().unwrap_or("auto"),
+                                want_privacy_virtual
+                            ),
+                        );
+                    }
+                    Err(e) => {
+                        state.logs.warn(
+                            "vda",
+                            format!(
+                                "SudoVDA virtual display activation ({width}x{height}@{fps}) fell back to physical display: {e}"
+                            ),
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -643,10 +822,11 @@ fn handle_launch_or_resume(
         width,
         height,
         fps,
-        bitrate_kbps: 25_000,
+        bitrate_kbps: 40_000,
         codec: HostVideoCodec::Hevc,
         hdr,
-        use_virtual_display: use_virtual,
+        use_virtual_display: effective_use_virtual,
+        target_output_name,
         rikey,
         rikey_id,
         video_port: state.video_port,
@@ -654,7 +834,7 @@ fn handle_launch_or_resume(
         audio_port: state.audio_port,
         ..StreamSessionConfig::default()
     };
-    state.sessions.prepare_session(cfg);
+    state.sessions.prepare_session_async(cfg).await;
 
     state.logs.info(
         "nvhttp",
@@ -823,6 +1003,125 @@ async fn handle_autopair_endpoint(
     (200, xml)
 }
 
+fn power_error_xml(status_code: u16, reason: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><root status_code="{status_code}" status_message="{}"><accepted>0</accepted></root>"#,
+        xml_escape(reason)
+    )
+}
+
+async fn handle_power_endpoint(
+    query: &HashMap<String, String>,
+    peer: SocketAddr,
+    is_https: bool,
+    client_cert_fp: Option<&str>,
+    client_paired: bool,
+    state: &NvHttpState,
+    power_executor: &PowerExecutor,
+) -> (u16, String) {
+    let peer_ip = peer.ip();
+    let raw_action = query.get("action").map(String::as_str).unwrap_or("");
+
+    if !is_https {
+        let reason = "HTTPS mTLS is required for remote power actions";
+        state.logs.warn(
+            "power",
+            format!("Rejected plain HTTP /power (action='{raw_action}') from {peer_ip}"),
+        );
+        return (403, power_error_xml(403, reason));
+    }
+
+    let Some(cert_fp) = client_cert_fp else {
+        let reason = "Client mTLS certificate is required for remote power actions";
+        state.logs.warn(
+            "power",
+            format!("Rejected unauthenticated HTTPS /power (action='{raw_action}') from {peer_ip} (missing client cert)"),
+        );
+        return (401, power_error_xml(401, reason));
+    };
+
+    if !client_paired {
+        let fp_prefix = &cert_fp[..16.min(cert_fp.len())];
+        let reason = "Client certificate not paired";
+        state.logs.warn(
+            "power",
+            format!("Rejected unpaired HTTPS /power (action='{raw_action}') from {peer_ip} (fp={fp_prefix})"),
+        );
+        return (403, power_error_xml(403, reason));
+    }
+
+    let action = match PowerAction::parse(raw_action) {
+        Ok(a) => a,
+        Err(reason) => {
+            state.logs.warn(
+                "power",
+                format!("Rejected invalid /power action='{raw_action}' from {peer_ip}: {reason}"),
+            );
+            return (400, power_error_xml(400, &reason));
+        }
+    };
+
+    let requested_delay = query
+        .get("delay")
+        .and_then(|raw| raw.trim().parse::<u32>().ok());
+    let effective_delay = action.normalize_delay(requested_delay);
+    let fp_prefix = &cert_fp[..16.min(cert_fp.len())];
+
+    state.logs.info(
+        "power",
+        format!(
+            "Authorized remote power request action='{}' delay={}s from {} (fp={})",
+            action.as_str(),
+            effective_delay,
+            peer_ip,
+            fp_prefix
+        ),
+    );
+
+    let exec = power_executor.clone();
+    let outcome = match tokio::task::spawn_blocking(move || (exec)(action, effective_delay)).await {
+        Ok(res) => res,
+        Err(err) => {
+            let msg = format!("Failed to join remote power execution task: {err}");
+            state.logs.error("power", &msg);
+            return (500, power_error_xml(500, &msg));
+        }
+    };
+
+    if outcome.accepted {
+        state.logs.info(
+            "power",
+            format!(
+                "Remote power action '{}' accepted (delay={}s, peer={}): {}",
+                action.as_str(),
+                outcome.delay_secs,
+                peer_ip,
+                outcome.message
+            ),
+        );
+    } else {
+        state.logs.warn(
+            "power",
+            format!(
+                "Remote power action '{}' not accepted (delay={}s, peer={}): {}",
+                action.as_str(),
+                outcome.delay_secs,
+                peer_ip,
+                outcome.message
+            ),
+        );
+    }
+
+    let accepted_flag = if outcome.accepted { 1 } else { 0 };
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"><action>{}</action><accepted>{accepted_flag}</accepted><delay>{}</delay><message>{}</message></root>"#,
+        action.as_str(),
+        outcome.delay_secs,
+        xml_escape(&outcome.message)
+    );
+    (200, xml)
+}
+
 fn pair_fail_xml() -> String {
     r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"><paired>0</paired></root>"#
         .to_string()
@@ -933,6 +1232,254 @@ mod tests {
 
         let _ = tx.send(true);
         let _ = srv.await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn reads_multi_chunk_http_request_across_split_tcp_segments() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            read_full_http_request(&mut sock).await
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let big_cert_hex = "AB".repeat(1600); // 3200 bytes > Tailscale 1280B MTU
+        let full_req = format!(
+            "GET /pair?phrase=getservercert&salt=00112233445566778899AABBCCDDEEFF&clientcert={big_cert_hex}&rikey=0123456789ABCDEF0123456789ABCDEF HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        );
+        for chunk in full_req.as_bytes().chunks(300) {
+            client.write_all(chunk).await.unwrap();
+            client.flush().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        drop(client);
+
+        let received = server_task.await.unwrap().expect("must assemble full request");
+        assert_eq!(received, full_req);
+        assert!(received.contains(&big_cert_hex));
+        assert!(received.contains("rikey=0123456789ABCDEF0123456789ABCDEF"));
+    }
+
+    #[tokio::test]
+    async fn power_endpoint_enforces_mtls_pairing_validation_and_executes_actions() {
+        use crate::power::PowerExecutionOutcome;
+        use prismdesk_client::certs::ClientIdentity;
+        use prismdesk_client::gamestream::send_remote_power;
+        use std::sync::Mutex as StdMutex;
+
+        let tmp = std::env::temp_dir().join(format!("prismdesk-power-test-{}", Uuid::new_v4()));
+        let identity = HostIdentity::load_or_generate(&tmp.join("host_certs")).unwrap();
+        let pairing = PairingManager::load_or_create(&tmp.join("host_store")).unwrap();
+        let logs = HostLogRing::new(128, None);
+        let sessions = StreamingSessionManager::new(logs.clone());
+        let vda = Arc::new(VirtualDisplayManager::new(Arc::new(WindowsDisplayBackend)));
+
+        // Generate two client identities: one paired, one unpaired.
+        let paired_client = ClientIdentity::generate_in(&tmp.join("client_paired")).unwrap();
+        let unpaired_client = ClientIdentity::generate_in(&tmp.join("client_unpaired")).unwrap();
+        pairing
+            .auto_pair_client_cert(
+                &paired_client.unique_id,
+                "Paired-Workstation",
+                &paired_client.cert_pem,
+                &paired_client.fingerprint_sha256,
+                "127.0.0.1",
+            )
+            .unwrap();
+
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let https_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let https_addr = https_listener.local_addr().unwrap();
+
+        let state = NvHttpState {
+            hostname: "PrismDesk-PowerTest".into(),
+            http_port: http_addr.port(),
+            https_port: https_addr.port(),
+            rtsp_port: 48010,
+            video_port: 0,
+            control_port: 0,
+            audio_port: 0,
+            identity: identity.clone(),
+            pairing,
+            encoder_caps: evaluate_gpu_encoder_truth("AMD Radeon RX 6800", vec![]),
+            vda,
+            sessions,
+            logs: logs.clone(),
+            pair_wait_timeout_secs: 5,
+            auto_pair_same_tailnet: Arc::new(AtomicBool::new(false)),
+            tailscale_verifier: default_tailscale_verifier(),
+        };
+
+        let recorded: Arc<StdMutex<Vec<(PowerAction, u32)>>> = Arc::new(StdMutex::new(Vec::new()));
+        let recorded_clone = recorded.clone();
+        let mock_executor: PowerExecutor = Arc::new(move |action, delay| {
+            recorded_clone.lock().unwrap().push((action, delay));
+            PowerExecutionOutcome {
+                accepted: true,
+                delay_secs: delay,
+                message: format!("mock executed {} (delay={}s)", action.as_str(), delay),
+            }
+        });
+
+        let acceptor = build_tls_acceptor(&identity).unwrap();
+        let (tx, rx) = watch::channel(false);
+        let http_srv = tokio::spawn(serve_http_with_power_executor(
+            http_listener,
+            state.clone(),
+            rx.clone(),
+            mock_executor.clone(),
+        ));
+        let https_srv = tokio::spawn(serve_https_with_power_executor(
+            https_listener,
+            acceptor,
+            state.clone(),
+            rx,
+            mock_executor.clone(),
+        ));
+
+        // 1. Plain HTTP MUST be rejected with 403 and NEVER execute power action.
+        let mut raw_http = TcpStream::connect(http_addr).await.unwrap();
+        raw_http
+            .write_all(b"GET /power?action=shutdown&delay=5 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut http_resp = String::new();
+        raw_http.read_to_string(&mut http_resp).await.unwrap();
+        assert!(http_resp.contains("403 Forbidden"), "got: {http_resp}");
+        assert!(recorded.lock().unwrap().is_empty());
+
+        // 2. HTTPS with missing client cert MUST be rejected with 401.
+        let (status_no_cert, body_no_cert) = dispatch_gamestream_request_with_power_executor(
+            "/power",
+            &parse_query("action=shutdown&delay=5"),
+            "127.0.0.1:50000".parse().unwrap(),
+            "127.0.0.1".parse().unwrap(),
+            true,
+            None,
+            None,
+            &state,
+            &mock_executor,
+        )
+        .await;
+        assert_eq!(status_no_cert, 401);
+        assert!(body_no_cert.contains("<accepted>0</accepted>"));
+        assert!(recorded.lock().unwrap().is_empty());
+
+        // 3. HTTPS with unpaired client cert MUST be rejected with 403 over live mTLS.
+        let host_cert_pem = identity.cert_pem.clone();
+        let https_port = https_addr.port();
+        let unpaired_err = tokio::task::spawn_blocking(move || {
+            send_remote_power(
+                "127.0.0.1",
+                https_port,
+                &unpaired_client,
+                Some(&host_cert_pem),
+                "shutdown",
+                5,
+            )
+        })
+        .await
+        .unwrap()
+        .expect_err("unpaired client must be rejected");
+        assert!(
+            unpaired_err.contains("403") && unpaired_err.contains("not paired"),
+            "unexpected unpaired error: {unpaired_err}"
+        );
+        assert!(recorded.lock().unwrap().is_empty());
+
+        // 4. Paired client with invalid action MUST be rejected with 400.
+        let (status_bad_action, _) = dispatch_gamestream_request_with_power_executor(
+            "/power",
+            &parse_query("action=format_disk"),
+            "127.0.0.1:50001".parse().unwrap(),
+            "127.0.0.1".parse().unwrap(),
+            true,
+            Some(&paired_client.fingerprint_sha256),
+            Some(&paired_client.cert_der),
+            &state,
+            &mock_executor,
+        )
+        .await;
+        assert_eq!(status_bad_action, 400);
+        assert!(recorded.lock().unwrap().is_empty());
+
+        // 5. Paired client calling all 4 valid actions over live mTLS HTTPS succeeds!
+        let host_cert_pem = identity.cert_pem.clone();
+        let results = tokio::task::spawn_blocking(move || {
+            let r1 = send_remote_power(
+                "127.0.0.1",
+                https_port,
+                &paired_client,
+                Some(&host_cert_pem),
+                "shutdown",
+                5,
+            )
+            .unwrap();
+            let r2 = send_remote_power(
+                "127.0.0.1",
+                https_port,
+                &paired_client,
+                Some(&host_cert_pem),
+                "reboot",
+                10,
+            )
+            .unwrap();
+            let r3 = send_remote_power(
+                "127.0.0.1",
+                https_port,
+                &paired_client,
+                Some(&host_cert_pem),
+                "lock",
+                5,
+            )
+            .unwrap();
+            let r4 = send_remote_power(
+                "127.0.0.1",
+                https_port,
+                &paired_client,
+                Some(&host_cert_pem),
+                "cancel_shutdown",
+                5,
+            )
+            .unwrap();
+            (r1, r2, r3, r4)
+        })
+        .await
+        .unwrap();
+
+        assert!(results.0.accepted && results.0.action == "shutdown" && results.0.delay_secs == 5);
+        assert!(results.1.accepted && results.1.action == "reboot" && results.1.delay_secs == 10);
+        assert!(results.2.accepted && results.2.action == "lock" && results.2.delay_secs == 0);
+        assert!(
+            results.3.accepted
+                && results.3.action == "cancel_shutdown"
+                && results.3.delay_secs == 0
+        );
+
+        let calls = recorded.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec![
+                (PowerAction::Shutdown, 5),
+                (PowerAction::Reboot, 10),
+                (PowerAction::Lock, 0),
+                (PowerAction::CancelShutdown, 0),
+            ]
+        );
+
+        let log_entries = logs.recent(100);
+        assert!(
+            log_entries.iter().any(|e| e.category == "power" && e.message.contains("Authorized remote power request")),
+            "expected power audit logs to be recorded"
+        );
+
+        let _ = tx.send(true);
+        let _ = http_srv.await;
+        let _ = https_srv.await;
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -745,7 +745,7 @@ bool PltDecryptMessage(PPLT_CRYPTO_CONTEXT ctx, int algorithm, int flags,
         }
 
         ULONG decFlags = (flags & CIPHER_FLAG_FINISH) ? BCRYPT_BLOCK_PADDING : 0;
-        ULONG outCapacity = (ULONG)ROUND_TO_PKCS7_PADDED_LEN(inputDataLength);
+        ULONG outCapacity = (ULONG)inputDataLength;
         ULONG outLen = 0;
 
         NTSTATUS status = BCryptDecrypt(

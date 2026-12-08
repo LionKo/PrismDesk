@@ -57,6 +57,32 @@ impl InputState {
         self.left_ctrl_down && self.left_alt_down && self.left_shift_down
     }
 
+    /// Returns true when any Ctrl + Alt + Shift chord is held (safe with AltGr since Shift is required).
+    pub fn shortcut_chord_active(&self) -> bool {
+        (self.left_ctrl_down || self.right_ctrl_down)
+            && (self.left_alt_down || self.right_alt_down)
+            && (self.left_shift_down || self.right_shift_down)
+    }
+
+    /// Synchronizes modifier flags from live OS key state (e.g. Win32 `GetKeyState`),
+    /// preventing missed modifier edges across focus transitions (`WM_KILLFOCUS`).
+    pub fn sync_modifiers(
+        &mut self,
+        lctrl: bool,
+        rctrl: bool,
+        lalt: bool,
+        ralt: bool,
+        lshift: bool,
+        rshift: bool,
+    ) {
+        self.left_ctrl_down = lctrl;
+        self.right_ctrl_down = rctrl;
+        self.left_alt_down = lalt;
+        self.right_alt_down = ralt;
+        self.left_shift_down = lshift;
+        self.right_shift_down = rshift;
+    }
+
     pub fn current_modifiers(&self, is_extended: bool) -> i8 {
         let mut mods: i8 = 0;
         if self.left_shift_down || self.right_shift_down {
@@ -88,6 +114,7 @@ impl InputState {
         forward_to_stream: bool,
     ) -> Option<LocalShortcutAction> {
         let is_extended = ((lparam >> 24) & 1) != 0;
+        let is_repeat = ((lparam >> 30) & 1) != 0;
         let scancode = ((lparam >> 16) & 0xFF) as u16;
 
         // Track left vs right modifiers accurately
@@ -126,9 +153,12 @@ impl InputState {
             _ => {}
         }
 
-        // Intercept Left Ctrl+Alt+Shift shortcuts on key-down
-        if is_down && self.left_chord_active() {
+        // Intercept Ctrl+Alt+Shift shortcuts on initial key-down (ignore auto-repeat so toggles never flicker)
+        if is_down && self.shortcut_chord_active() {
             if let Some(action) = match_left_chord_shortcut(vk) {
+                if is_repeat {
+                    return None;
+                }
                 return Some(action);
             }
         }
@@ -150,10 +180,11 @@ impl InputState {
             } else {
                 ffi::KEY_ACTION_UP
             };
+            let resolved_vk = resolve_specific_vk(vk, scancode, is_extended);
             let mods = self.current_modifiers(is_extended);
-            // Moonlight expects Windows VK codes directly (0x8000 | vk is also accepted,
-            // standard LiSendKeyboardEvent takes raw Win32 VK in low byte).
-            let key_code = (vk as i16) | (0x8000u16 as i16);
+            // Moonlight expects Windows VK codes with 0x8000 flag; resolved L/R modifier
+            // VKs ensure Right Ctrl/Alt/Shift preserve extended-key semantics on host SendInput.
+            let key_code = (resolved_vk as i16) | (0x8000u16 as i16);
             unsafe {
                 ffi::LiSendKeyboardEvent(key_code, action, mods);
             }
@@ -174,8 +205,7 @@ impl InputState {
         if client_w <= 0 || client_h <= 0 {
             return;
         }
-        let clamped_x = x.clamp(0, client_w);
-        let clamped_y = y.clamp(0, client_h);
+        let (clamped_x, clamped_y) = clamp_client_mouse_coords(x, y, client_w, client_h);
 
         if self.absolute_mouse {
             if forward_to_stream {
@@ -244,7 +274,45 @@ impl InputState {
     }
 }
 
-/// Maps Win32 virtual key under Left `Ctrl+Alt+Shift` to a local PrismDesk shortcut action.
+/// Resolves generic Win32 modifier VKs (`VK_SHIFT`, `VK_CONTROL`, `VK_MENU`) into
+/// explicit left/right VKs (`VK_LSHIFT`/`VK_RSHIFT`, `VK_LCONTROL`/`VK_RCONTROL`,
+/// `VK_LMENU`/`VK_RMENU`) using scancode & extended-key bit so host `SendInput`
+/// preserves exact left/right and extended-key semantics.
+pub fn resolve_specific_vk(vk: u16, scancode: u16, is_extended: bool) -> u16 {
+    match vk {
+        0x10 => {
+            if scancode == 0x36 {
+                0xA1 // VK_RSHIFT
+            } else {
+                0xA0 // VK_LSHIFT
+            }
+        }
+        0x11 => {
+            if is_extended {
+                0xA3 // VK_RCONTROL
+            } else {
+                0xA2 // VK_LCONTROL
+            }
+        }
+        0x12 => {
+            if is_extended {
+                0xA5 // VK_RMENU
+            } else {
+                0xA4 // VK_LMENU
+            }
+        }
+        other => other,
+    }
+}
+
+/// Clamps client viewport coordinates into valid pixel indices `[0, width - 1]` x `[0, height - 1]`.
+pub fn clamp_client_mouse_coords(x: i32, y: i32, client_w: i32, client_h: i32) -> (i32, i32) {
+    let max_x = (client_w - 1).max(0);
+    let max_y = (client_h - 1).max(0);
+    (x.clamp(0, max_x), y.clamp(0, max_y))
+}
+
+/// Maps Win32 virtual key under `Ctrl+Alt+Shift` to a local PrismDesk shortcut action.
 pub fn match_left_chord_shortcut(vk: u16) -> Option<LocalShortcutAction> {
     match vk {
         0x51 => Some(LocalShortcutAction::DisconnectLocal), // 'Q'
@@ -253,5 +321,29 @@ pub fn match_left_chord_shortcut(vk: u16) -> Option<LocalShortcutAction> {
         0x53 => Some(LocalShortcutAction::ToggleHud),        // 'S'
         0x4B => Some(LocalShortcutAction::ToggleCaptureSysKeys), // 'K'
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toggle_hud_shortcut_works_with_synced_modifiers_and_ignores_auto_repeat() {
+        let mut input = InputState::new(true, false);
+
+        // Simulate modifier state synced after focus recovery (e.g. Right Shift + Left Ctrl + Left Alt)
+        input.reset_modifiers();
+        input.sync_modifiers(true, false, true, false, false, true);
+        assert!(input.shortcut_chord_active());
+
+        // First keydown of 'S' triggers ToggleHud
+        assert_eq!(
+            input.handle_key_event(0x53, 0, true, false),
+            Some(LocalShortcutAction::ToggleHud)
+        );
+        // Key auto-repeat (bit 30 = 1) is swallowed and does NOT bounce the HUD back visible
+        let repeat_lparam = 1isize << 30;
+        assert_eq!(input.handle_key_event(0x53, repeat_lparam, true, false), None);
     }
 }

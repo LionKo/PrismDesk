@@ -28,7 +28,7 @@
 
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
-    [string]$Version = '0.1.2',
+    [string]$Version = '0.1.3',
 
     [ValidateSet('Online', 'Offline')]
     [string]$WebView2Mode = 'Online',
@@ -195,11 +195,11 @@ if (-not $SkipNativeBuild) {
         if ($devEnvExists -and (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'PrismDesk-Toolchain\llvm-mingw\bin\x86_64-w64-mingw32-clang.exe'))) {
             . $devEnvScript
         }
-        & npm.cmd run build
-        if ($LASTEXITCODE -ne 0) { throw "Frontend build failed ($LASTEXITCODE)." }
+        & npm.cmd run tauri build -- --no-bundle
+        if ($LASTEXITCODE -ne 0) { throw "Tauri release build failed ($LASTEXITCODE)." }
 
-        & cargo build --release --workspace
-        if ($LASTEXITCODE -ne 0) { throw "Cargo workspace release build failed ($LASTEXITCODE)." }
+        & cargo build --release -p prismdesk-host --bin prismdesk-service
+        if ($LASTEXITCODE -ne 0) { throw "Host service release build failed ($LASTEXITCODE)." }
     } finally {
         Pop-Location
     }

@@ -11,6 +11,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
 const MAX_RTSP_REQUEST_BYTES: usize = 128 * 1024;
+const RTSP_READ_TIMEOUT_SECS: u64 = 15;
 
 #[derive(Debug, Clone)]
 pub struct RtspRequest {
@@ -305,7 +306,7 @@ async fn dispatch_rtsp_request(
             }
         },
         "TEARDOWN" => {
-            ctx.sessions.stop_session();
+            ctx.sessions.stop_session_async().await;
             RtspResponse {
                 headers: format!(
                     "RTSP/1.0 200 OK\r\nCSeq: {}\r\nSession: {}\r\n\r\n",
@@ -419,7 +420,8 @@ pub async fn serve_rtsp_with_caps(
         control_port,
         audio_port,
         hevc_supported: encoder_caps.map(|c| c.hevc_8bit).unwrap_or(true),
-        av1_supported: encoder_caps.map(|c| c.av1_encode).unwrap_or(false),
+        // Never advertise AV1/90000 until a real AV1 MFT encoder is implemented.
+        av1_supported: false,
         sessions,
         logs,
     };
@@ -459,7 +461,12 @@ pub async fn serve_rtsp_with_caps(
 }
 
 async fn handle_rtsp_tcp_connection(mut stream: TcpStream, peer: SocketAddr, ctx: RtspContext) {
-    let Some(req) = read_full_rtsp_request(&mut stream).await else {
+    let Ok(Some(req)) = tokio::time::timeout(
+        std::time::Duration::from_secs(RTSP_READ_TIMEOUT_SECS),
+        read_full_rtsp_request(&mut stream),
+    )
+    .await
+    else {
         return;
     };
     let response = dispatch_rtsp_request(&req, peer, &ctx).await;

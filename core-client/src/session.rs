@@ -7,10 +7,10 @@
 
 use crate::audio::WasapiOpusAudioRenderer;
 use crate::certs::{random_bytes, ClientIdentity};
-use crate::decoder::D3d11MftVideoRenderer;
+use crate::decoder::{has_mft_decoder_for_codec, D3d11MftVideoRenderer, DecoderMetrics};
 use crate::ffi;
 use crate::gamestream::{
-    GameStreamClient, LaunchParameters, DEFAULT_HTTP_PORT, DEFAULT_HTTPS_PORT,
+    GameStreamClient, GameStreamError, LaunchParameters, DEFAULT_HTTPS_PORT, DEFAULT_HTTP_PORT,
 };
 use crate::window::{spawn_stream_window, StreamWindowConfig, StreamWindowHandle, StreamWindowMode};
 use chrono::Utc;
@@ -19,6 +19,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientCodec {
@@ -68,6 +69,11 @@ static GLOBAL_LOG_CB: OnceLock<Mutex<Option<LogCallback>>> = OnceLock::new();
 static GLOBAL_VIDEO_RENDERER: OnceLock<Mutex<Option<D3d11MftVideoRenderer>>> = OnceLock::new();
 static GLOBAL_AUDIO_RENDERER: OnceLock<Mutex<Option<WasapiOpusAudioRenderer>>> = OnceLock::new();
 static GLOBAL_ACTIVE_SESSION: OnceLock<Mutex<Option<ActiveNativeSession>>> = OnceLock::new();
+static GLOBAL_FORWARD_INPUT: OnceLock<Mutex<Option<Arc<AtomicBool>>>> = OnceLock::new();
+static LAST_STAGE_FAILURE: OnceLock<Mutex<Option<(i32, i32)>>> = OnceLock::new();
+/// Serializes all `LiStartConnection` / `LiStopConnection` calls (moonlight-common-c uses global non-thread-safe state).
+static LIMELIGHT_LIFECYCLE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static LIMELIGHT_CONNECTED: AtomicBool = AtomicBool::new(false);
 static GLOBAL_STREAM_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 struct ActiveNativeSession {
@@ -90,6 +96,41 @@ fn audio_renderer_slot() -> &'static Mutex<Option<WasapiOpusAudioRenderer>> {
 
 fn active_session_slot() -> &'static Mutex<Option<ActiveNativeSession>> {
     GLOBAL_ACTIVE_SESSION.get_or_init(|| Mutex::new(None))
+}
+
+fn forward_input_slot() -> &'static Mutex<Option<Arc<AtomicBool>>> {
+    GLOBAL_FORWARD_INPUT.get_or_init(|| Mutex::new(None))
+}
+
+fn last_stage_failure_slot() -> &'static Mutex<Option<(i32, i32)>> {
+    LAST_STAGE_FAILURE.get_or_init(|| Mutex::new(None))
+}
+
+fn limelight_lock() -> &'static Mutex<()> {
+    LIMELIGHT_LIFECYCLE_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn set_global_forward_input(enabled: bool) {
+    if let Ok(guard) = forward_input_slot().lock() {
+        if let Some(flag) = guard.as_ref() {
+            flag.store(enabled, Ordering::Release);
+        }
+    }
+}
+
+/// Safely stops an active `moonlight-common-c` connection under `LIMELIGHT_LIFECYCLE_LOCK`,
+/// guaranteeing `LiStopConnection()` is never invoked concurrently with `LiStartConnection()`
+/// or duplicated after `LiStartConnection()` already failed and rolled back internally.
+fn stop_limelight_serialized() {
+    unsafe {
+        ffi::LiInterruptConnection();
+    }
+    let _guard = limelight_lock().lock().unwrap_or_else(|e| e.into_inner());
+    if LIMELIGHT_CONNECTED.swap(false, Ordering::AcqRel) {
+        unsafe {
+            ffi::LiStopConnection();
+        }
+    }
 }
 
 /// Registers a global log sink receiving all `core-client` and `moonlight-common-c` logs.
@@ -180,19 +221,27 @@ unsafe extern "C" fn dr_submit_decode_unit(du: *mut ffi::DECODE_UNIT) -> c_int {
     if du.is_null() {
         return ffi::DR_OK;
     }
-    if let Ok(mut slot) = video_renderer_slot().lock() {
-        if let Some(renderer) = slot.as_mut() {
-            let status = renderer.submit_decode_unit(&*du);
-            let metrics = renderer.metrics_snapshot();
-            if let Ok(active) = active_session_slot().lock() {
-                if let Some(sess) = active.as_ref() {
-                    sess.window.update_metrics(&metrics);
-                }
+    let (status, metrics): (c_int, Option<DecoderMetrics>) =
+        if let Ok(mut slot) = video_renderer_slot().lock() {
+            if let Some(renderer) = slot.as_mut() {
+                let st = renderer.submit_decode_unit(&*du);
+                let m = renderer.metrics_snapshot();
+                (st, Some(m))
+            } else {
+                (ffi::DR_OK, None)
             }
-            return status;
+        } else {
+            (ffi::DR_OK, None)
+        };
+
+    if let Some(metrics) = metrics {
+        if let Ok(active) = active_session_slot().lock() {
+            if let Some(sess) = active.as_ref() {
+                sess.window.update_metrics(&metrics);
+            }
         }
     }
-    ffi::DR_OK
+    status
 }
 
 // --- moonlight-common-c Audio Callbacks ---
@@ -267,6 +316,9 @@ unsafe extern "C" fn cl_stage_complete(stage: c_int) {
 }
 
 unsafe extern "C" fn cl_stage_failed(stage: c_int, error_code: c_int) {
+    if let Ok(mut slot) = last_stage_failure_slot().lock() {
+        *slot = Some((stage, error_code));
+    }
     emit_log(
         "error",
         format!(
@@ -279,16 +331,18 @@ unsafe extern "C" fn cl_stage_failed(stage: c_int, error_code: c_int) {
 
 unsafe extern "C" fn cl_connection_started() {
     GLOBAL_STREAM_ACTIVE.store(true, Ordering::Release);
+    set_global_forward_input(true);
     emit_log("info", "moonlight-common-c 串流通道已建立，开始原生硬解渲染");
     if let Ok(active) = active_session_slot().lock() {
         if let Some(sess) = active.as_ref() {
-            sess.window.update_status("已连接");
+            sess.window.update_status("已连接 · 等待首帧画面...");
         }
     }
 }
 
 unsafe extern "C" fn cl_connection_terminated(error_code: c_int) {
     GLOBAL_STREAM_ACTIVE.store(false, Ordering::Release);
+    set_global_forward_input(false);
     emit_log(
         if error_code == 0 { "info" } else { "warn" },
         format!("远端串流会话结束 (error_code={error_code})"),
@@ -307,10 +361,12 @@ unsafe extern "C" fn cl_connection_status_update(status: c_int) {
 }
 
 /// Computes `STREAM_CONFIGURATION.supportedVideoFormats` matching honest PrismDesk GPU matrix.
+/// Always includes `VIDEO_FORMAT_H264` as fallback alongside HEVC so RTSP codec negotiation
+/// succeeds even when a remote host only supports H.264.
 pub fn build_supported_video_formats(codec: ClientCodec, hdr: bool, yuv444: bool) -> i32 {
     match codec {
         ClientCodec::Hevc => {
-            let mut mask = ffi::VIDEO_FORMAT_H265;
+            let mut mask = ffi::VIDEO_FORMAT_H265 | ffi::VIDEO_FORMAT_H264;
             if hdr {
                 mask |= ffi::VIDEO_FORMAT_H265_MAIN10;
             }
@@ -332,9 +388,28 @@ pub fn build_supported_video_formats(codec: ClientCodec, hdr: bool, yuv444: bool
     }
 }
 
+/// Resolves the effective client video codec & `supportedVideoFormats` mask based on
+/// whether the local machine has a usable HEVC Media Foundation decoder MFT.
+pub fn resolve_effective_codec_and_formats(
+    requested: ClientCodec,
+    hdr: bool,
+    yuv444: bool,
+    hevc_mft_available: bool,
+) -> (ClientCodec, i32) {
+    let effective = if requested == ClientCodec::Hevc && !hevc_mft_available {
+        ClientCodec::H264
+    } else {
+        requested
+    };
+    let effective_hdr = hdr && effective == ClientCodec::Hevc;
+    let mask = build_supported_video_formats(effective, effective_hdr, yuv444);
+    (effective, mask)
+}
+
 /// Starts a native embedded streaming session inside `PrismDesk.exe`.
 pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionInfo, String> {
-    // Stop any previous active local session cleanly (moonlight-common-c uses global connection state)
+    // Stop any previous active local session cleanly and wait for Limelight teardown
+    // before opening new sockets or calling LiStartConnection().
     stop_all_local_sessions();
 
     let identity = ClientIdentity::load_or_generate_in(&req.certs_dir)
@@ -351,7 +426,7 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
         req.https_port
     };
 
-    let gs = GameStreamClient::new(
+    let mut gs = GameStreamClient::new(
         &req.host_ip,
         http_port,
         https_port,
@@ -368,13 +443,25 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
         ),
     );
 
-    // 1. Fetch serverinfo over HTTPS (fallback HTTP if needed)
-    let server_info = gs
-        .get_server_info_https()
-        .or_else(|_| gs.get_server_info_http())
-        .map_err(|e| format!("查询目标主机 /serverinfo 失败: {e}"))?;
+    // 1. Fetch /serverinfo: prefer HTTPS when a server cert is pinned so TLS/cert errors
+    // propagate accurately (enabling auto-pair retry); update gs.https_port from host response.
+    let server_info = match gs.get_server_info_https() {
+        Ok(info) => info,
+        Err(https_err) => {
+            if matches!(https_err, GameStreamError::Tls(_))
+                && req.pinned_server_cert_pem.is_some()
+            {
+                return Err(format!("查询目标主机 /serverinfo 失败: {https_err}"));
+            }
+            gs.get_server_info_http()
+                .map_err(|e| format!("查询目标主机 /serverinfo 失败: {e} (HTTPS: {https_err})"))?
+        }
+    };
+    if server_info.https_port > 0 {
+        gs.https_port = server_info.https_port;
+    }
 
-    // 2. Resolve target app ID from /applist (default to Desktop / id=1)
+    // 2. Resolve target app ID from /applist (propagate auth/TLS errors; fallback id=1 only on parse/missing)
     let app_id = match gs.get_app_list() {
         Ok(apps) => apps
             .iter()
@@ -386,6 +473,12 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
             .or_else(|| apps.first())
             .map(|a| a.id)
             .unwrap_or(1),
+        Err(err @ GameStreamError::Tls(_)) => {
+            return Err(format!("查询目标主机 /applist 失败: {err}"));
+        }
+        Err(err @ GameStreamError::Http { status: 401 | 403, .. }) => {
+            return Err(format!("查询目标主机 /applist 失败: {err}"));
+        }
         Err(err) => {
             emit_log(
                 "warn",
@@ -395,7 +488,23 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
         }
     };
 
-    // 3. Generate session AES key/IV and call /launch or /resume
+    // 3. Probe local client HEVC MFT availability so we never negotiate HEVC without a decoder
+    let hevc_mft_available = if req.codec == ClientCodec::Hevc {
+        has_mft_decoder_for_codec(true)
+    } else {
+        true
+    };
+    let (effective_codec, supported_video_formats) =
+        resolve_effective_codec_and_formats(req.codec, req.hdr, req.yuv444, hevc_mft_available);
+    let effective_hdr = req.hdr && effective_codec == ClientCodec::Hevc;
+    if req.codec == ClientCodec::Hevc && effective_codec == ClientCodec::H264 {
+        emit_log(
+            "warn",
+            "本机未检测到 Windows HEVC 解码器 MFT，已自动降级协商 H.264 硬解以避免白屏",
+        );
+    }
+
+    // 4. Generate session AES key/IV and call /launch or /resume
     let rikey: [u8; 16] = random_bytes();
     let rikey_id_bytes: [u8; 4] = random_bytes();
     let rikey_id = u32::from_be_bytes(rikey_id_bytes);
@@ -406,7 +515,7 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
         height: req.height,
         fps: req.fps,
         bitrate_kbps: req.bitrate_kbps,
-        hdr: req.hdr,
+        hdr: effective_hdr,
         local_audio: false,
         audio_configuration: ffi::AUDIO_CONFIGURATION_STEREO,
         rikey,
@@ -430,8 +539,8 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
         ),
     );
 
-    // 4. Create the native Win32 streaming window owned by PrismDesk.exe
-    let codec_label = match (req.codec, req.hdr) {
+    // 5. Create the native Win32 streaming window owned by PrismDesk.exe
+    let codec_label = match (effective_codec, effective_hdr) {
         (ClientCodec::Hevc, true) => "HEVC Main10",
         (ClientCodec::Hevc, false) => "HEVC 8-bit",
         (ClientCodec::H264, _) => "H.264",
@@ -440,7 +549,18 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
 
     let stopping = Arc::new(AtomicBool::new(false));
     let forward_input = Arc::new(AtomicBool::new(false));
+    if let Ok(mut slot) = forward_input_slot().lock() {
+        *slot = Some(forward_input.clone());
+    }
     let stopping_for_cb = stopping.clone();
+    let forward_for_cb = forward_input.clone();
+
+    let shutdown_in_flight = Arc::new(AtomicBool::new(false));
+    let shutdown_host_ip = req.host_ip.clone();
+    let shutdown_host_name = req.host_name.clone();
+    let shutdown_https_port = gs.https_port;
+    let shutdown_identity = gs.identity.clone();
+    let shutdown_pinned_cert = req.pinned_server_cert_pem.clone();
 
     let window = Arc::new(spawn_stream_window(
         StreamWindowConfig {
@@ -466,21 +586,73 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
             if !stopping_for_cb.swap(true, Ordering::AcqRel) {
                 emit_log("info", "串流窗口关闭，执行本地安全断开 LiStopConnection（保留远端桌面）");
                 GLOBAL_STREAM_ACTIVE.store(false, Ordering::Release);
-                thread::spawn(|| unsafe {
-                    ffi::LiInterruptConnection();
-                    ffi::LiStopConnection();
-                });
+                forward_for_cb.store(false, Ordering::Release);
                 if let Ok(mut active) = active_session_slot().lock() {
                     *active = None;
                 }
+                // Run LiStopConnection serialized under LIMELIGHT_LIFECYCLE_LOCK off the UI thread
+                thread::Builder::new()
+                    .name("prismdesk-limelight-stop".to_string())
+                    .spawn(stop_limelight_serialized)
+                    .ok();
             }
+        }),
+        Arc::new(move || {
+            if shutdown_in_flight.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let in_flight = shutdown_in_flight.clone();
+            let host_ip = shutdown_host_ip.clone();
+            let host_name = shutdown_host_name.clone();
+            let identity = shutdown_identity.clone();
+            let pinned_cert = shutdown_pinned_cert.clone();
+            let https_port = shutdown_https_port;
+
+            thread::Builder::new()
+                .name("prismdesk-hud-remote-power".to_string())
+                .spawn(move || {
+                    let result = crate::gamestream::send_remote_power(
+                        &host_ip,
+                        https_port,
+                        &identity,
+                        pinned_cert.as_deref(),
+                        "shutdown",
+                        5,
+                    );
+                    let ok = match result {
+                        Ok(resp) => {
+                            emit_log(
+                                "info",
+                                format!(
+                                    "已向 {} ({}) 发送远程关机指令（{}秒后关机）: {}",
+                                    host_name, host_ip, resp.delay_secs, resp.message
+                                ),
+                            );
+                            resp.accepted
+                        }
+                        Err(err) => {
+                            emit_log(
+                                "error",
+                                format!("向 {} ({}) 发送远程关机指令失败: {err}", host_name, host_ip),
+                            );
+                            false
+                        }
+                    };
+                    if let Ok(active) = active_session_slot().lock() {
+                        if let Some(sess) = active.as_ref() {
+                            sess.window.notify_shutdown_result(ok);
+                        }
+                    }
+                    in_flight.store(false, Ordering::Release);
+                })
+                .ok();
         }),
         Arc::new(|m| emit_log("info", m)),
     )?);
 
     let session_id = format!(
         "native-{}-{}",
-        req.host_ip.replace('.', "-"),
+        req.host_ip.replace(['.', ':'], "-"),
         Utc::now().timestamp_millis()
     );
     let session_info = NativeSessionInfo {
@@ -489,7 +661,7 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
         host_name: req.host_name.clone(),
         app_name: req.app_name.clone(),
         started_at: Utc::now().to_rfc3339(),
-        codec: req.codec,
+        codec: effective_codec,
         width: req.width,
         height: req.height,
         fps: req.fps,
@@ -503,19 +675,32 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
         });
     }
 
-    // 5. Start moonlight-common-c connection on background worker thread
+    // 6. Start moonlight-common-c connection under LIMELIGHT_LIFECYCLE_LOCK and wait for
+    // handshake + stream start result before returning Ok to Tauri!
     let hwnd_raw = window.hwnd_raw();
     let host_ip_c = CString::new(req.host_ip.clone()).map_err(|e| e.to_string())?;
     let app_ver_c = CString::new(server_info.app_version.clone()).map_err(|e| e.to_string())?;
     let gfe_ver_c = CString::new(server_info.gfe_version.clone()).map_err(|e| e.to_string())?;
     let rtsp_url_c = CString::new(launch_resp.session_url.clone()).map_err(|e| e.to_string())?;
     let server_codec_support = server_info.server_codec_mode_support;
-    let supported_video_formats = build_supported_video_formats(req.codec, req.hdr, req.yuv444);
     let vsync_flag = if req.vsync { 1 } else { 0 };
+    let (conn_tx, conn_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    let window_for_conn = window.clone();
+    let stopping_for_conn = stopping.clone();
 
     thread::Builder::new()
         .name("prismdesk-limelight-conn".to_string())
         .spawn(move || unsafe {
+            let _lifecycle = limelight_lock().lock().unwrap_or_else(|e| e.into_inner());
+
+            // Ensure any lingering previous connection is completely stopped before starting anew
+            if LIMELIGHT_CONNECTED.swap(false, Ordering::AcqRel) {
+                ffi::LiStopConnection();
+            }
+            if let Ok(mut slot) = last_stage_failure_slot().lock() {
+                *slot = None;
+            }
+
             let mut srv_info: ffi::SERVER_INFORMATION = std::mem::zeroed();
             ffi::LiInitializeServerInformation(&mut srv_info);
             srv_info.address = host_ip_c.as_ptr();
@@ -535,7 +720,7 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
             stream_cfg.audioConfiguration = ffi::AUDIO_CONFIGURATION_STEREO;
             stream_cfg.supportedVideoFormats = supported_video_formats;
             stream_cfg.clientRefreshRateX100 = (req.fps * 100) as c_int;
-            stream_cfg.colorSpace = if req.hdr {
+            stream_cfg.colorSpace = if effective_hdr {
                 ffi::COLORSPACE_REC_2020
             } else {
                 ffi::COLORSPACE_REC_709
@@ -592,22 +777,45 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
             );
 
             if rc != 0 {
-                emit_log(
-                    "error",
-                    format!("LiStartConnection 返回错误码 {rc}，正在清理本地串流窗口"),
-                );
+                // Note: Connection.c:549 ALREADY called LiStopConnection() before returning rc != 0.
+                LIMELIGHT_CONNECTED.store(false, Ordering::Release);
+                GLOBAL_STREAM_ACTIVE.store(false, Ordering::Release);
                 forward_input.store(false, Ordering::Release);
-                window.request_close();
+                // Mark stopping=true before closing window so WM_CLOSE does NOT invoke a duplicate stop
+                stopping_for_conn.store(true, Ordering::Release);
+                let stage_detail = last_stage_failure_slot()
+                    .lock()
+                    .ok()
+                    .and_then(|g| *g)
+                    .map(|(st, code)| format!("{} (code={})", ffi::stage_name(st), code))
+                    .unwrap_or_else(|| format!("error_code={rc}"));
+                let err_msg = format!("建立原生串流通道失败：{stage_detail}");
+                emit_log("error", format!("{err_msg}，已清理本地串流窗口"));
                 if let Ok(mut active) = active_session_slot().lock() {
                     *active = None;
                 }
+                window_for_conn.request_close();
+                let _ = conn_tx.send(Err(err_msg));
             } else {
+                LIMELIGHT_CONNECTED.store(true, Ordering::Release);
                 forward_input.store(true, Ordering::Release);
+                let _ = conn_tx.send(Ok(()));
             }
         })
         .map_err(|e| format!("failed to spawn limelight connection thread: {e}"))?;
 
-    Ok(session_info)
+    match conn_rx.recv_timeout(Duration::from_secs(25)) {
+        Ok(Ok(())) => Ok(session_info),
+        Ok(Err(err)) => {
+            window.join();
+            Err(err)
+        }
+        Err(_) => {
+            emit_log("error", "等待原生串流握手超时（>25s），正在中断连接");
+            stop_all_local_sessions();
+            Err("连接远端串流超时（>25s），请检查目标主机网络与防火墙端口（TCP 48010 / UDP 47998-48000）".to_string())
+        }
+    }
 }
 
 /// Lists currently active embedded sessions (filters out any closed windows).
@@ -649,7 +857,7 @@ pub fn disconnect_local_session(host_ip: &str) -> bool {
     }
 }
 
-/// Stops all local embedded sessions cleanly (called by system tray Quit).
+/// Stops all local embedded sessions cleanly (called by system tray Quit or before reconnect).
 pub fn stop_all_local_sessions() {
     let taken = if let Ok(mut guard) = active_session_slot().lock() {
         guard.take()
@@ -658,6 +866,10 @@ pub fn stop_all_local_sessions() {
     };
     if let Some(sess) = taken {
         stop_session_handle(sess);
+    } else {
+        // Also wait for any in-flight WM_CLOSE teardown thread holding LIMELIGHT_LIFECYCLE_LOCK
+        // so stale video/audio sockets are 100% closed before returning!
+        stop_limelight_serialized();
     }
 }
 
@@ -671,10 +883,12 @@ fn stop_session_handle(sess: ActiveNativeSession) {
             ),
         );
         GLOBAL_STREAM_ACTIVE.store(false, Ordering::Release);
-        unsafe {
-            ffi::LiInterruptConnection();
-            ffi::LiStopConnection();
-        }
+        set_global_forward_input(false);
+        stop_limelight_serialized();
         sess.window.request_close();
+        sess.window.join();
+    } else {
+        // Already stopping via WM_CLOSE; wait until serialized teardown finishes.
+        stop_limelight_serialized();
     }
 }

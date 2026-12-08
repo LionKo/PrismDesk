@@ -2,10 +2,10 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
-/// Official SudoMaker Virtual Display Adapter (SudoVDA) device interface GUID:
-/// `{946A7B1A-EBBC-422A-A81F-F07C8D41D34F}`.
-pub const SUDOVDA_INTERFACE_GUID_STR: &str = "{946A7B1A-EBBC-422A-A81F-F07C8D41D34F}";
-pub const SUDOVDA_HARDWARE_ID: &str = r"Root\SudoVDA";
+/// Official SudoMaker Virtual Display Adapter (SudoVDA 0.2.x) device interface GUID:
+/// `{E5BCC234-1E0C-418A-A0D4-EF8B7501414D}`.
+pub const SUDOVDA_INTERFACE_GUID_STR: &str = "{E5BCC234-1E0C-418A-A0D4-EF8B7501414D}";
+pub const SUDOVDA_HARDWARE_ID: &str = r"root\sudomaker\sudovda";
 
 #[derive(Debug, Error)]
 pub enum VdaError {
@@ -96,6 +96,9 @@ pub trait DisplayTopologyBackend: Send + Sync {
     ) -> Result<(), VdaError>;
     fn restore_topology(&self, snapshot: &DisplayTopologySnapshot) -> Result<(), VdaError>;
     fn fallback_extend_all(&self) -> Result<(), VdaError>;
+    fn active_virtual_output_name(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Real Windows backend using SetupAPI + `QueryDisplayConfig` / `SetDisplayConfig`.
@@ -173,6 +176,17 @@ impl DisplayTopologyBackend for WindowsDisplayBackend {
         #[cfg(not(windows))]
         {
             Ok(())
+        }
+    }
+
+    fn active_virtual_output_name(&self) -> Option<String> {
+        #[cfg(windows)]
+        {
+            windows_impl::active_virtual_output_name_live()
+        }
+        #[cfg(not(windows))]
+        {
+            None
         }
     }
 }
@@ -262,6 +276,10 @@ impl VirtualDisplayManager {
             has_restore_snapshot: guard.saved_snapshot.is_some(),
             device_path: guard.last_detection.sudovda_device_path.clone(),
         }
+    }
+
+    pub fn active_virtual_output_name(&self) -> Option<String> {
+        self.backend.active_virtual_output_name()
     }
 
     /// Snapshots current physical topology and activates virtual display (optionally exclusive).
@@ -371,7 +389,10 @@ mod windows_impl {
     use super::*;
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
-    use windows::core::GUID;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread::JoinHandle;
+    use std::time::{Duration, Instant};
+    use windows::core::{GUID, PCWSTR};
     use windows::Win32::Devices::DeviceAndDriverInstallation::{
         SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiEnumDeviceInterfaces,
         SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
@@ -381,27 +402,130 @@ mod windows_impl {
     };
     use windows::Win32::Devices::Display::{
         DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
-        SetDisplayConfig, DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
+        SetDisplayConfig, DISPLAYCONFIG_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
         DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
         DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_PATH_INFO,
-        DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_ADAPTER_NAME, QDC_ONLY_ACTIVE_PATHS,
-        SDC_APPLY, SDC_TOPOLOGY_EXTEND, SDC_USE_SUPPLIED_DISPLAY_CONFIG,
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS, SDC_ALLOW_CHANGES, SDC_APPLY,
+        SDC_TOPOLOGY_EXTEND, SDC_USE_SUPPLIED_DISPLAY_CONFIG,
     };
-    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, LUID};
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    use windows::Win32::Graphics::Gdi::{
+        ChangeDisplaySettingsExW, EnumDisplaySettingsW, CDS_UPDATEREGISTRY, DEVMODEW,
+        DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH,
+        ENUM_CURRENT_SETTINGS,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows::Win32::System::IO::DeviceIoControl;
 
-    /// `{946A7B1A-EBBC-422A-A81F-F07C8D41D34F}`
+    const IOCTL_ADD_VIRTUAL_DISPLAY: u32 = 0x0022_2000;
+    const IOCTL_REMOVE_VIRTUAL_DISPLAY: u32 = 0x0022_2004;
+    const IOCTL_SET_RENDER_ADAPTER: u32 = 0x0022_2008;
+    const IOCTL_GET_WATCHDOG: u32 = 0x0022_200C;
+    const IOCTL_DRIVER_PING: u32 = 0x0022_2220;
+    const IOCTL_GET_PROTOCOL_VERSION: u32 = 0x0022_23FC;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct SudoVdaProtocolVersion {
+        major: u8,
+        minor: u8,
+        incremental: u8,
+        test_build: u8,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct VirtualDisplayAddParams {
+        width: u32,
+        height: u32,
+        refresh_rate: u32,
+        monitor_guid: GUID,
+        device_name: [u8; 14],
+        serial_number: [u8; 14],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct VirtualDisplayRemoveParams {
+        monitor_guid: GUID,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct VirtualDisplayAddOut {
+        adapter_luid: LUID,
+        target_id: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct VirtualDisplaySetRenderAdapterParams {
+        adapter_luid: LUID,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct VirtualDisplayGetWatchdogOut {
+        timeout: u32,
+        countdown: u32,
+    }
+
+    struct ActiveSudoVdaSession {
+        handle_raw: usize,
+        monitor_guid: GUID,
+        output_name: String,
+        ping_stop: Arc<AtomicBool>,
+        ping_thread: Option<JoinHandle<()>>,
+    }
+
+    struct RawDisplayConfigSnapshot {
+        captured_at: String,
+        paths: Vec<DISPLAYCONFIG_PATH_INFO>,
+        modes: Vec<DISPLAYCONFIG_MODE_INFO>,
+    }
+
+    static SAVED_RAW_TOPOLOGY: Mutex<Option<RawDisplayConfigSnapshot>> = Mutex::new(None);
+    static ACTIVE_SUDOVDA: Mutex<Option<ActiveSudoVdaSession>> = Mutex::new(None);
+
+    /// Official SudoVDA 0.2.x device interface GUID `{E5BCC234-1E0C-418A-A0D4-EF8B7501414D}`
     const SUDOVDA_GUID: GUID = GUID::from_values(
+        0xE5BC_C234,
+        0x1E0C,
+        0x418A,
+        [0xA0, 0xD4, 0xEF, 0x8B, 0x75, 0x01, 0x41, 0x4D],
+    );
+
+    /// Legacy SudoVDA interface GUID `{946A7B1A-EBBC-422A-A81F-F07C8D41D34F}`
+    const SUDOVDA_LEGACY_GUID: GUID = GUID::from_values(
         0x946A_7B1A,
         0xEBBC,
         0x422A,
         [0xA8, 0x1F, 0xF0, 0x7C, 0x8D, 0x41, 0xD3, 0x4F],
     );
 
-    fn probe_sudovda_device_interface() -> Option<String> {
+    /// Deterministic Monitor GUID owned by PrismDesk for clean creation/removal
+    const PRISMDESK_VDA_MONITOR_GUID: GUID = GUID::from_values(
+        0x5052_4953,
+        0x4D44,
+        0x4553,
+        [0x4B, 0x32, 0x4B, 0x56, 0x44, 0x41, 0x00, 0x01],
+    );
+
+    pub fn active_virtual_output_name_live() -> Option<String> {
+        ACTIVE_SUDOVDA
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|s| s.output_name.clone()))
+    }
+
+    fn probe_device_interface_for_guid(guid: &GUID) -> Option<String> {
         unsafe {
             let dev_info = SetupDiGetClassDevsW(
-                Some(&SUDOVDA_GUID),
+                Some(guid),
                 None,
                 None,
                 DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
@@ -414,9 +538,7 @@ mod windows_impl {
             };
 
             let mut found_path = None;
-            if SetupDiEnumDeviceInterfaces(dev_info, None, &SUDOVDA_GUID, 0, &mut iface_data)
-                .is_ok()
-            {
+            if SetupDiEnumDeviceInterfaces(dev_info, None, guid, 0, &mut iface_data).is_ok() {
                 let mut required_size = 0u32;
                 let _ = SetupDiGetDeviceInterfaceDetailW(
                     dev_info,
@@ -455,6 +577,11 @@ mod windows_impl {
             let _ = SetupDiDestroyDeviceInfoList(dev_info);
             found_path
         }
+    }
+
+    fn probe_sudovda_device_interface() -> Option<String> {
+        probe_device_interface_for_guid(&SUDOVDA_GUID)
+            .or_else(|| probe_device_interface_for_guid(&SUDOVDA_LEGACY_GUID))
     }
 
     /// `{4D36E968-E325-11CE-BFC1-08002BE10318}` — Standard Windows Display Adapter PnP Class GUID
@@ -668,21 +795,8 @@ mod windows_impl {
         }
     }
 
-    pub fn snapshot_topology_live() -> Result<DisplayTopologySnapshot, VdaError> {
-        let (displays, raw_path_count) = query_active_displays()?;
-        Ok(DisplayTopologySnapshot {
-            captured_at: chrono::Utc::now().to_rfc3339(),
-            displays,
-            raw_path_count,
-        })
-    }
-
-    pub fn apply_virtual_only_live(
-        _width: u32,
-        _height: u32,
-        _refresh_hz: u32,
-        exclusive: bool,
-    ) -> Result<(), VdaError> {
+    fn query_raw_active_config(
+    ) -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>), VdaError> {
         unsafe {
             let mut path_count = 0u32;
             let mut mode_count = 0u32;
@@ -715,54 +829,429 @@ mod windows_impl {
             }
             paths.truncate(path_count as usize);
             modes.truncate(mode_count as usize);
+            Ok((paths, modes))
+        }
+    }
 
-            if !exclusive {
-                return Ok(());
+    pub fn snapshot_topology_live() -> Result<DisplayTopologySnapshot, VdaError> {
+        let (displays, raw_path_count) = query_active_displays()?;
+        let captured_at = chrono::Utc::now().to_rfc3339();
+        if let Ok((paths, modes)) = query_raw_active_config() {
+            if let Ok(mut slot) = SAVED_RAW_TOPOLOGY.lock() {
+                *slot = Some(RawDisplayConfigSnapshot {
+                    captured_at: captured_at.clone(),
+                    paths,
+                    modes,
+                });
             }
+        }
+        Ok(DisplayTopologySnapshot {
+            captured_at,
+            displays,
+            raw_path_count,
+        })
+    }
 
-            // Filter active paths to virtual display adapter paths only when exclusive mode requested.
-            let virtual_paths: Vec<DISPLAYCONFIG_PATH_INFO> = paths
-                .into_iter()
-                .filter(|p| {
-                    let mut req = DISPLAYCONFIG_ADAPTER_NAME {
-                        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
-                            size: std::mem::size_of::<DISPLAYCONFIG_ADAPTER_NAME>() as u32,
-                            adapterId: p.sourceInfo.adapterId,
-                            id: 0,
-                        },
-                        ..Default::default()
-                    };
-                    if DisplayConfigGetDeviceInfo(&mut req.header) == 0 {
-                        let name = utf16_cstr(&req.adapterDevicePath).to_ascii_lowercase();
-                        name.contains("sudovda") || name.contains("sudomaker")
-                    } else {
-                        false
+    fn find_primary_hardware_gpu_luid() -> Option<LUID> {
+        unsafe {
+            let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+            let mut idx = 0u32;
+            while let Ok(adapter) = factory.EnumAdapters1(idx) {
+                idx += 1;
+                if let Ok(desc) = adapter.GetDesc1() {
+                    let name = utf16_cstr(&desc.Description).to_ascii_lowercase();
+                    if name.contains("basic render")
+                        || name.contains("sudomaker")
+                        || name.contains("sudovda")
+                        || name.contains("virtual")
+                    {
+                        continue;
                     }
-                })
-                .collect();
-
-            if virtual_paths.is_empty() {
-                return Err(VdaError::TopologyError(
-                    "SudoVDA output is not currently attached to desktop; cannot switch to exclusive virtual display without stranding physical monitors".to_string(),
-                ));
+                    return Some(desc.AdapterLuid);
+                }
             }
+            None
+        }
+    }
 
-            let status = SetDisplayConfig(
-                Some(&virtual_paths),
-                Some(&modes),
-                SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG,
+    fn resolve_added_display_gdi_name(add_out: &VirtualDisplayAddOut) -> Option<String> {
+        let (paths, _modes) = query_raw_active_config().ok()?;
+        let matched = paths.iter().find(|p| p.targetInfo.id == add_out.target_id)?;
+        unsafe {
+            let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                    size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                    adapterId: matched.sourceInfo.adapterId,
+                    id: matched.sourceInfo.id,
+                },
+                ..Default::default()
+            };
+            if DisplayConfigGetDeviceInfo(&mut src_name.header) == 0 {
+                let name = utf16_cstr(&src_name.viewGdiDeviceName);
+                if !name.is_empty() {
+                    return Some(name);
+                }
+            }
+        }
+        None
+    }
+
+    fn ensure_gdi_display_mode(device_name: &str, width: u32, height: u32, refresh_hz: u32) {
+        unsafe {
+            let wide: Vec<u16> = device_name
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut cur = DEVMODEW {
+                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            if EnumDisplaySettingsW(PCWSTR(wide.as_ptr()), ENUM_CURRENT_SETTINGS, &mut cur)
+                .as_bool()
+                && cur.dmPelsWidth == width
+                && cur.dmPelsHeight == height
+            {
+                return;
+            }
+            let mut dm = cur;
+            dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+            dm.dmPelsWidth = width;
+            dm.dmPelsHeight = height;
+            dm.dmDisplayFrequency = refresh_hz;
+            dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+            let status =
+                ChangeDisplaySettingsExW(PCWSTR(wide.as_ptr()), Some(&dm), None, CDS_UPDATEREGISTRY, None);
+            if status != DISP_CHANGE_SUCCESSFUL {
+                dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+                let _ = ChangeDisplaySettingsExW(
+                    PCWSTR(wide.as_ptr()),
+                    Some(&dm),
+                    None,
+                    CDS_UPDATEREGISTRY,
+                    None,
+                );
+            }
+        }
+    }
+
+    fn teardown_active_sudovda_session() {
+        let taken = ACTIVE_SUDOVDA.lock().ok().and_then(|mut slot| slot.take());
+        let Some(mut sess) = taken else {
+            return;
+        };
+        sess.ping_stop.store(true, Ordering::Release);
+        if let Some(th) = sess.ping_thread.take() {
+            let _ = th.join();
+        }
+        unsafe {
+            let handle = HANDLE(sess.handle_raw as *mut _);
+            let remove = VirtualDisplayRemoveParams {
+                monitor_guid: sess.monitor_guid,
+            };
+            let mut bytes_ret = 0u32;
+            let _ = DeviceIoControl(
+                handle,
+                IOCTL_REMOVE_VIRTUAL_DISPLAY,
+                Some(&remove as *const _ as *const _),
+                std::mem::size_of::<VirtualDisplayRemoveParams>() as u32,
+                None,
+                0,
+                Some(&mut bytes_ret),
+                None,
             );
-            if status != 0 {
+            let _ = CloseHandle(handle);
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+
+    pub fn apply_virtual_only_live(
+        width: u32,
+        height: u32,
+        refresh_hz: u32,
+        exclusive: bool,
+    ) -> Result<(), VdaError> {
+        // Tear down any previous SudoVDA virtual monitor cleanly before creating a fresh one.
+        teardown_active_sudovda_session();
+
+        let device_path = probe_device_interface_for_guid(&SUDOVDA_GUID)
+            .ok_or(VdaError::AdapterUnavailable)?;
+
+        unsafe {
+            let wide_path: Vec<u16> = device_path
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let handle = CreateFileW(
+                PCWSTR(wide_path.as_ptr()),
+                (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+            .map_err(|e| VdaError::TopologyError(format!("Open SudoVDA device failed: {e}")))?;
+
+            // 1. Verify protocol compatibility (0.2.x)
+            let mut proto = SudoVdaProtocolVersion::default();
+            let mut ret = 0u32;
+            if DeviceIoControl(
+                handle,
+                IOCTL_GET_PROTOCOL_VERSION,
+                None,
+                0,
+                Some(&mut proto as *mut _ as *mut _),
+                std::mem::size_of::<SudoVdaProtocolVersion>() as u32,
+                Some(&mut ret),
+                None,
+            )
+            .is_err()
+                || proto.major != 0
+                || proto.minor < 2
+            {
+                let _ = CloseHandle(handle);
                 return Err(VdaError::TopologyError(format!(
-                    "SetDisplayConfig(exclusive virtual) returned error {status}"
+                    "Incompatible SudoVDA protocol version {}.{}.{}",
+                    proto.major, proto.minor, proto.incremental
                 )));
             }
+
+            // 2. Bind SudoVDA render adapter to primary hardware GPU LUID (best-effort)
+            if let Some(gpu_luid) = find_primary_hardware_gpu_luid() {
+                let set_adapter = VirtualDisplaySetRenderAdapterParams {
+                    adapter_luid: gpu_luid,
+                };
+                let mut r = 0u32;
+                let _ = DeviceIoControl(
+                    handle,
+                    IOCTL_SET_RENDER_ADAPTER,
+                    Some(&set_adapter as *const _ as *const _),
+                    std::mem::size_of::<VirtualDisplaySetRenderAdapterParams>() as u32,
+                    None,
+                    0,
+                    Some(&mut r),
+                    None,
+                );
+            }
+
+            // 3. Query watchdog timeout and start keepalive ping thread
+            let mut wd = VirtualDisplayGetWatchdogOut::default();
+            let mut wd_ret = 0u32;
+            let _ = DeviceIoControl(
+                handle,
+                IOCTL_GET_WATCHDOG,
+                None,
+                0,
+                Some(&mut wd as *mut _ as *mut _),
+                std::mem::size_of::<VirtualDisplayGetWatchdogOut>() as u32,
+                Some(&mut wd_ret),
+                None,
+            );
+            let ping_interval_ms = if wd.timeout > 0 {
+                ((wd.timeout as u64) * 1000 / 3).clamp(400, 3000)
+            } else {
+                1000
+            };
+            let ping_stop = Arc::new(AtomicBool::new(false));
+            let ping_stop_bg = ping_stop.clone();
+            let handle_raw = handle.0 as usize;
+            let ping_thread = std::thread::Builder::new()
+                .name("prismdesk-sudovda-ping".to_string())
+                .spawn(move || {
+                    let h = HANDLE(handle_raw as *mut _);
+                    while !ping_stop_bg.load(Ordering::Acquire) {
+                        let mut br = 0u32;
+                        let _ = DeviceIoControl(
+                            h,
+                            IOCTL_DRIVER_PING,
+                            None,
+                            0,
+                            None,
+                            0,
+                            Some(&mut br),
+                            None,
+                        );
+                        let deadline = Instant::now() + Duration::from_millis(ping_interval_ms);
+                        while Instant::now() < deadline && !ping_stop_bg.load(Ordering::Acquire) {
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                    }
+                })
+                .ok();
+
+            // 4. Add dynamic virtual display with exact requested 2K resolution & refresh rate
+            let mut dev_name = [0u8; 14];
+            let label = b"PrismDesk2K";
+            dev_name[..label.len()].copy_from_slice(label);
+            let mut serial = [0u8; 14];
+            let ser = b"PRISMDESK001";
+            serial[..ser.len()].copy_from_slice(ser);
+
+            let add_params = VirtualDisplayAddParams {
+                width,
+                height,
+                refresh_rate: refresh_hz.max(30),
+                monitor_guid: PRISMDESK_VDA_MONITOR_GUID,
+                device_name: dev_name,
+                serial_number: serial,
+            };
+            let mut add_out = VirtualDisplayAddOut::default();
+            let mut add_ret = 0u32;
+            if let Err(e) = DeviceIoControl(
+                handle,
+                IOCTL_ADD_VIRTUAL_DISPLAY,
+                Some(&add_params as *const _ as *const _),
+                std::mem::size_of::<VirtualDisplayAddParams>() as u32,
+                Some(&mut add_out as *mut _ as *mut _),
+                std::mem::size_of::<VirtualDisplayAddOut>() as u32,
+                Some(&mut add_ret),
+                None,
+            ) {
+                ping_stop.store(true, Ordering::Release);
+                if let Some(th) = ping_thread {
+                    let _ = th.join();
+                }
+                let _ = CloseHandle(handle);
+                return Err(VdaError::TopologyError(format!(
+                    "SudoVDA IOCTL_ADD_VIRTUAL_DISPLAY({width}x{height}@{refresh_hz}) failed: {e}"
+                )));
+            }
+
+            // 5. Wait for Windows Display Manager to attach the newly created virtual monitor
+            let mut resolved_name = None;
+            let wait_deadline = Instant::now() + Duration::from_millis(3000);
+            while Instant::now() < wait_deadline {
+                if let Some(name) = resolve_added_display_gdi_name(&add_out) {
+                    resolved_name = Some(name);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+
+            let Some(output_name) = resolved_name else {
+                // Clean up virtual display if Windows didn't attach it in time
+                ping_stop.store(true, Ordering::Release);
+                if let Some(th) = ping_thread {
+                    let _ = th.join();
+                }
+                let remove = VirtualDisplayRemoveParams {
+                    monitor_guid: PRISMDESK_VDA_MONITOR_GUID,
+                };
+                let mut r = 0u32;
+                let _ = DeviceIoControl(
+                    handle,
+                    IOCTL_REMOVE_VIRTUAL_DISPLAY,
+                    Some(&remove as *const _ as *const _),
+                    std::mem::size_of::<VirtualDisplayRemoveParams>() as u32,
+                    None,
+                    0,
+                    Some(&mut r),
+                    None,
+                );
+                let _ = CloseHandle(handle);
+                return Err(VdaError::TopologyError(
+                    "Timed out waiting for Windows to attach newly created SudoVDA virtual display"
+                        .to_string(),
+                ));
+            };
+
+            if let Ok(mut slot) = ACTIVE_SUDOVDA.lock() {
+                *slot = Some(ActiveSudoVdaSession {
+                    handle_raw,
+                    monitor_guid: PRISMDESK_VDA_MONITOR_GUID,
+                    output_name: output_name.clone(),
+                    ping_stop,
+                    ping_thread,
+                });
+            }
+
+            // 6. Enforce requested resolution on the newly attached virtual display
+            ensure_gdi_display_mode(&output_name, width, height, refresh_hz);
+
+            // 7. Promote the newly created 2K virtual display to Primary at (0, 0) so Windows moves
+            // ALL desktop icons, taskbar, and open windows onto the streamed 2K display.
+            // (Windows SetDisplayConfig requires the primary/sole source mode to sit at (0, 0).)
+            if let Ok((paths, mut modes)) = query_raw_active_config() {
+                if exclusive {
+                    let virtual_paths: Vec<DISPLAYCONFIG_PATH_INFO> = paths
+                        .into_iter()
+                        .filter(|p| p.targetInfo.id == add_out.target_id)
+                        .collect();
+                    if let Some(vp) = virtual_paths.first() {
+                        let s_idx = vp.sourceInfo.Anonymous.modeInfoIdx as usize;
+                        if let Some(m) = modes.get_mut(s_idx) {
+                            if m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+                                m.Anonymous.sourceMode.position.x = 0;
+                                m.Anonymous.sourceMode.position.y = 0;
+                                m.Anonymous.sourceMode.width = width;
+                                m.Anonymous.sourceMode.height = height;
+                            }
+                        }
+                        let status = SetDisplayConfig(
+                            Some(&virtual_paths),
+                            Some(&modes),
+                            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
+                        );
+                        if status == 0 {
+                            std::thread::sleep(Duration::from_millis(250));
+                            ensure_gdi_display_mode(&output_name, width, height, refresh_hz);
+                        }
+                    }
+                } else {
+                    // Non-exclusive: shift all active displays so the virtual display becomes (0, 0) Primary
+                    if let Some(vp) = paths.iter().find(|p| p.targetInfo.id == add_out.target_id) {
+                        let s_idx = vp.sourceInfo.Anonymous.modeInfoIdx as usize;
+                        let (vx, vy) = modes
+                            .get(s_idx)
+                            .filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+                            .map(|m| (m.Anonymous.sourceMode.position.x, m.Anonymous.sourceMode.position.y))
+                            .unwrap_or((0, 0));
+                        if vx != 0 || vy != 0 {
+                            for m in modes.iter_mut() {
+                                if m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+                                    m.Anonymous.sourceMode.position.x -= vx;
+                                    m.Anonymous.sourceMode.position.y -= vy;
+                                }
+                            }
+                            let _ = SetDisplayConfig(
+                                Some(&paths),
+                                Some(&modes),
+                                SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
+                            );
+                            std::thread::sleep(Duration::from_millis(200));
+                        }
+                    }
+                }
+            }
+
             Ok(())
         }
     }
 
-    pub fn restore_topology_live(_snapshot: &DisplayTopologySnapshot) -> Result<(), VdaError> {
+    pub fn restore_topology_live(snapshot: &DisplayTopologySnapshot) -> Result<(), VdaError> {
+        teardown_active_sudovda_session();
+
+        let saved = SAVED_RAW_TOPOLOGY
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+
+        if let Some(raw) = saved {
+            if raw.captured_at == snapshot.captured_at && !raw.paths.is_empty() {
+                let status = unsafe {
+                    SetDisplayConfig(
+                        Some(&raw.paths),
+                        Some(&raw.modes),
+                        SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
+                    )
+                };
+                if status == 0 {
+                    return Ok(());
+                }
+            }
+        }
+
         fallback_extend_all_live()
     }
 

@@ -1,16 +1,16 @@
 use crate::config;
 use crate::logger;
 use crate::models::{
-    AppConfig, AppRole, HostPrivacyPolicyPatch, HostStreamTelemetrySnapshot, LogComponent,
-    LogLevel, PairedHost, PendingPairRequest, UnifiedHostStatus, UnifiedLogEntry,
+    ActiveHostClient, AppConfig, AppRole, HostPrivacyPolicyPatch, HostStreamTelemetrySnapshot,
+    LogComponent, LogLevel, PairedHost, PendingPairRequest, UnifiedHostStatus, UnifiedLogEntry,
 };
 use prismdesk_host::audio_privacy::{
     is_virtual_audio_sink_name, AudioPrivacyBackend, WindowsAudioPrivacyBackend,
 };
 use prismdesk_host::cert::{PairedClientRecord, PendingPairRequestInfo};
 use prismdesk_host::ipc::{
-    send_ipc_request_sync, HostStatusSnapshot, HostStreamTelemetry, IpcRequest, IpcResponseData,
-    DEFAULT_PIPE_NAME,
+    send_ipc_request_sync, ActiveClientInfo, HostStatusSnapshot, HostStreamTelemetry, IpcRequest,
+    IpcResponseData, OutgoingSessionInfo, DEFAULT_PIPE_NAME,
 };
 use prismdesk_host::log_ring::{HostLogEntry, HostLogLevel};
 use prismdesk_host::vda::{DisplayTopologyBackend, WindowsDisplayBackend};
@@ -224,6 +224,15 @@ fn map_host_stream_telemetry(t: HostStreamTelemetry) -> HostStreamTelemetrySnaps
     }
 }
 
+fn map_active_host_client(c: ActiveClientInfo) -> ActiveHostClient {
+    ActiveHostClient {
+        client_ip: c.client_ip,
+        device_name: c.device_name,
+        cert_fingerprint: c.cert_fingerprint,
+        origin_hosts: c.origin_hosts,
+    }
+}
+
 pub fn map_snapshot_to_unified_status(
     snap: HostStatusSnapshot,
     service_installed: bool,
@@ -264,6 +273,7 @@ pub fn map_snapshot_to_unified_status(
         client_audio_preserved: snap.client_audio_preserved,
         auto_pair_same_tailnet: snap.auto_pair_same_tailnet,
         active_client_count: snap.active_client_count,
+        active_client: snap.active_client.map(map_active_host_client),
         paired_clients: snap
             .paired_clients
             .into_iter()
@@ -338,6 +348,7 @@ fn build_offline_status_with_probes(
         client_audio_preserved: true,
         auto_pair_same_tailnet: cfg.auto_pair_same_tailnet,
         active_client_count: 0,
+        active_client: None,
         paired_clients: Vec::new(),
         pending_pair_requests: Vec::new(),
         listen_port: cfg.host_listen_port,
@@ -379,6 +390,31 @@ fn query_status_over_pipe() -> Result<UnifiedHostStatus, String> {
         }
         _ => Err("Unexpected IPC payload for GetHostStatus".to_string()),
     }
+}
+
+/// Best-effort synchronous read of the raw `HostStatusSnapshot` from local `PrismDeskService`
+/// (used by the native client to inspect active incoming controllers and host `unique_id`).
+pub fn query_host_status_snapshot_sync() -> Option<HostStatusSnapshot> {
+    let resp = send_ipc_request_sync(&pipe_name(), IpcRequest::GetHostStatus).ok()?;
+    if !resp.ok {
+        return None;
+    }
+    match resp.data {
+        Some(IpcResponseData::HostStatus(snap)) => Some(snap),
+        _ => None,
+    }
+}
+
+/// Best-effort notification to local `PrismDeskService` listing this client process's currently
+/// active outgoing remote-control targets so the host can reject reverse-loop `/launch` requests.
+pub fn sync_outgoing_sessions_to_host_sync(sessions: Vec<OutgoingSessionInfo>) {
+    let _ = send_ipc_request_sync(
+        &pipe_name(),
+        IpcRequest::SetOutgoingSessions {
+            owner_pid: std::process::id(),
+            sessions,
+        },
+    );
 }
 
 pub fn get_unified_host_status_sync() -> Result<UnifiedHostStatus, String> {
@@ -1060,6 +1096,7 @@ mod tests {
             host_unique_id: "uid-1".into(),
             host_cert_fingerprint: "fp-1".into(),
             active_client_count: 1,
+            active_client: None,
             privacy_blackout_enabled: true,
             auto_pair_same_tailnet: true,
             strict_privacy_mode: true,

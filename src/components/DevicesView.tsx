@@ -1,5 +1,6 @@
 import React, { useMemo, useRef, useState, useEffect } from "react";
 import {
+  AlertTriangle,
   ArrowRight,
   Check,
   Copy,
@@ -25,6 +26,7 @@ import type {
   UnifiedHostStatus,
 } from "../types/prismdesk";
 import { DeviceCard } from "./DeviceCard";
+import { isPeerControllingThisHost } from "../lib/tauri";
 import type { SelectablePowerAction } from "./RemotePowerModal";
 
 type FilterMode = "all" | "online" | "paired";
@@ -142,6 +144,15 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   const selfNode = tailscaleStatus?.self_node ?? null;
   const hostRunning = Boolean(hostStatus?.service_running);
   const allowRemote = appConfig?.allow_remote_control ?? hostRunning;
+  const activeIncomingController =
+    (hostStatus?.active_client_count ?? 0) > 0
+      ? hostStatus?.active_client ?? null
+      : null;
+  const activeIncomingLabel = activeIncomingController
+    ? activeIncomingController.device_name?.trim()
+      ? `${activeIncomingController.device_name.trim()} (${activeIncomingController.client_ip})`
+      : activeIncomingController.client_ip
+    : null;
   const tsReady = Boolean(
     tailscaleStatus?.installed &&
       tailscaleStatus?.running &&
@@ -339,6 +350,22 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
         </div>
       )}
 
+      {/* Incoming Remote Control Banner (Prevent reverse-loop blackout) */}
+      {(hostStatus?.active_client_count ?? 0) > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-amber-500/25 bg-amber-500/[0.06] px-3.5 py-2 text-xs text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+            <span>
+              本机正被{" "}
+              <strong className="font-semibold">
+                {activeIncomingLabel ?? "远端设备"}
+              </strong>{" "}
+              远控中 · 已自动禁止反向远控主控端，防止双端显示器黑屏死锁
+            </span>
+          </div>
+        </div>
+      )}
+
       {/* Subtle Single-Line This PC Status Strip (no heavy white card) */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-slate-900/[0.03] px-3.5 py-2 dark:bg-white/[0.035]">
         <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -529,6 +556,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
               options={getOptionsForPeer(peer)}
               isCustomized={isPeerCustomized(peer)}
               activeSession={activeSessionByIp.get(peer.tailscale_ip)}
+              controllingThisHost={isPeerControllingThisHost(peer, hostStatus)}
               pinging={Boolean(pingingIps[peer.tailscale_ip])}
               connecting={Boolean(connectingIps[peer.tailscale_ip])}
               disconnecting={Boolean(disconnectingIps[peer.tailscale_ip])}
@@ -557,6 +585,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
               options={getOptionsForPeer(peer)}
               isCustomized={isPeerCustomized(peer)}
               activeSession={activeSessionByIp.get(peer.tailscale_ip)}
+              controllingThisHost={isPeerControllingThisHost(peer, hostStatus)}
               pinging={Boolean(pingingIps[peer.tailscale_ip])}
               connecting={Boolean(connectingIps[peer.tailscale_ip])}
               disconnecting={Boolean(disconnectingIps[peer.tailscale_ip])}

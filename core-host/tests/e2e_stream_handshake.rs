@@ -308,6 +308,7 @@ async fn live_moonlight_common_c_full_pair_rtsp_enet_video_and_input_e2e() {
             audio_configuration: ffi::AUDIO_CONFIGURATION_STEREO,
             rikey,
             rikey_id,
+            origin_hosts: Vec::new(),
         };
         let launch = gs
             .launch_or_resume(&info, &launch_params)

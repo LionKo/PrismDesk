@@ -406,6 +406,7 @@ impl HostEngine {
             host_unique_id: self.identity.unique_id.clone(),
             host_cert_fingerprint: self.identity.fingerprint_sha256.clone(),
             active_client_count: self.sessions.active_client_count(),
+            active_client: self.sessions.active_client_info(),
             privacy_blackout_enabled: settings.privacy_blackout_enabled,
             auto_pair_same_tailnet: self.is_auto_pair_same_tailnet_enabled(),
             strict_privacy_mode: settings.strict_privacy_mode,

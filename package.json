@@ -1,7 +1,7 @@
 {
   "name": "prismdesk",
   "private": true,
-  "version": "0.1.12",
+  "version": "0.1.13",
   "description": "PrismDesk — Open-source (GPL-3.0) unified native Windows 11 remote desktop (embedded streaming client, headless host service, virtual display/audio, and embedded/system Tailscale, Headscale & LAN)",
   "license": "GPL-3.0-only",
   "type": "module",
@@ -10,7 +10,8 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "release:local": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release-local.ps1"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.2.0",

@@ -63,6 +63,14 @@ pub struct NativeConnectRequest {
     pub absolute_mouse: bool,
     pub window_mode: StreamWindowMode,
     pub capture_sys_keys: bool,
+    /// Local host `unique_id` (if PrismDeskService is running locally) used to prevent self-connection
+    /// and advertise this host in `prismdesk_origin_hosts`.
+    pub local_host_unique_id: Option<String>,
+    /// Upstream host `unique_id` values currently controlling this machine (propagated to prevent
+    /// reverse and multi-hop remote-control loops).
+    pub origin_hosts: Vec<String>,
+    /// Optional Win32 `HWND` of the PrismDesk main window so the streaming window opens on the same monitor.
+    pub target_monitor_hwnd: Option<isize>,
 }
 
 impl Default for NativeConnectRequest {
@@ -93,6 +101,9 @@ impl Default for NativeConnectRequest {
             absolute_mouse: true,
             window_mode: StreamWindowMode::Windowed,
             capture_sys_keys: false,
+            local_host_unique_id: None,
+            origin_hosts: Vec::new(),
+            target_monitor_hwnd: None,
         }
     }
 }
@@ -159,6 +170,7 @@ pub struct NativeSessionInfo {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    pub server_unique_id: String,
 }
 
 pub type LogCallback = Arc<dyn Fn(&str, &str) + Send + Sync>;
@@ -671,6 +683,35 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
         gs.https_port = server_info.https_port;
     }
 
+    // 1b. Guard against self-connection and reverse/multi-hop remote-control loops BEFORE /launch!
+    let remote_uid = server_info.unique_id.trim();
+    if !remote_uid.is_empty() {
+        if req
+            .local_host_unique_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|local_uid| !local_uid.is_empty() && local_uid.eq_ignore_ascii_case(remote_uid))
+        {
+            return Err(
+                "禁止远控本机：目标主机与本机为同一台设备，自连会导致显示器黑屏死锁。".to_string(),
+            );
+        }
+        if req
+            .origin_hosts
+            .iter()
+            .any(|upstream| upstream.trim().eq_ignore_ascii_case(remote_uid))
+        {
+            let target_label = if !server_info.hostname.trim().is_empty() {
+                server_info.hostname.trim()
+            } else {
+                req.host_name.as_str()
+            };
+            return Err(format!(
+                "禁止反向/循环远控：目标主机「{target_label}」处于当前远控链路的上游（正在远控本机），反向连接会导致双方显示器黑屏死锁。请先断开现有远控会话。"
+            ));
+        }
+    }
+
     // 2. Resolve target app ID from /applist (propagate auth/TLS errors; fallback id=1 only on parse/missing)
     let app_id = match gs.get_app_list() {
         Ok(apps) => apps
@@ -719,6 +760,21 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
     let rikey_id_bytes: [u8; 4] = random_bytes();
     let rikey_id = u32::from_be_bytes(rikey_id_bytes);
 
+    let mut launch_origin_hosts = req.origin_hosts.clone();
+    if let Some(local_uid) = req
+        .local_host_unique_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !launch_origin_hosts
+            .iter()
+            .any(|id| id.trim().eq_ignore_ascii_case(local_uid))
+        {
+            launch_origin_hosts.push(local_uid.to_string());
+        }
+    }
+
     let launch_params = LaunchParameters {
         app_id,
         width: req.width,
@@ -730,6 +786,7 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
         audio_configuration: ffi::AUDIO_CONFIGURATION_STEREO,
         rikey,
         rikey_id,
+        origin_hosts: launch_origin_hosts,
     };
 
     let launch_resp = gs
@@ -861,6 +918,7 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
             capture_sys_keys: req.capture_sys_keys,
             show_perf_hud: req.show_perf_hud,
             absolute_mouse: req.absolute_mouse,
+            target_monitor_hwnd: req.target_monitor_hwnd,
         },
         forward_input.clone(),
         StreamWindowCallbacks {
@@ -1548,6 +1606,7 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
         width: req.width,
         height: req.height,
         fps: req.fps,
+        server_unique_id: server_info.unique_id.clone(),
     };
 
     if let Ok(mut slot) = active_session_slot().lock() {

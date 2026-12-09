@@ -42,6 +42,28 @@ pub struct HostStreamTelemetry {
     pub idr_requests: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveClientInfo {
+    pub client_ip: String,
+    #[serde(default)]
+    pub device_name: String,
+    #[serde(default)]
+    pub cert_fingerprint: String,
+    /// Ordered list of upstream PrismDesk host `unique_id` values along the remote-control chain
+    /// that initiated this incoming session (used to prevent reverse & multi-hop loops).
+    #[serde(default)]
+    pub origin_hosts: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutgoingSessionInfo {
+    pub target_ip: String,
+    #[serde(default)]
+    pub target_name: String,
+    #[serde(default)]
+    pub target_unique_id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HostStatusSnapshot {
     pub service_running: bool,
@@ -55,6 +77,8 @@ pub struct HostStatusSnapshot {
     pub host_unique_id: String,
     pub host_cert_fingerprint: String,
     pub active_client_count: u32,
+    #[serde(default)]
+    pub active_client: Option<ActiveClientInfo>,
     pub privacy_blackout_enabled: bool,
     #[serde(default = "default_true")]
     pub auto_pair_same_tailnet: bool,
@@ -154,6 +178,12 @@ pub enum IpcRequest {
         exclusive: bool,
     },
     RestorePhysicalDisplays,
+    /// Reports the local PrismDesk client's active outgoing remote-control sessions so the
+    /// host service can reject reverse-loop `/launch` or `/resume` requests before blacking out displays.
+    SetOutgoingSessions {
+        owner_pid: u32,
+        sessions: Vec<OutgoingSessionInfo>,
+    },
     SubscribeEvents,
 }
 
@@ -546,6 +576,13 @@ pub async fn dispatch_ipc_request(
             Ok(st) => IpcEnvelopeResponse::ok(id, IpcResponseData::VirtualDisplay(st)),
             Err(e) => IpcEnvelopeResponse::err(id, e.to_string()),
         },
+        IpcRequest::SetOutgoingSessions {
+            owner_pid,
+            sessions,
+        } => {
+            engine.sessions.set_outgoing_sessions(owner_pid, sessions);
+            IpcEnvelopeResponse::ok(id, IpcResponseData::Bool(true))
+        }
         IpcRequest::SubscribeEvents => {
             IpcEnvelopeResponse::err(id, "SubscribeEvents must be handled at stream level")
         }

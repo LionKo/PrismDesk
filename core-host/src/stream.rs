@@ -5,7 +5,7 @@ use crate::encoder::{EncoderConfig, HostVideoCodec, MftHardwareEncoder, Nv12Scal
 use crate::enet_server::{EnetEvent, EnetServer};
 use crate::fec::{clamp_fec_percentage_for_block, encode_gamestream_rs_parity};
 use crate::input::{InputEvent, MonitorBounds, MouseButton, Win32InputInjector};
-use crate::ipc::HostStreamTelemetry;
+use crate::ipc::{ActiveClientInfo, HostStreamTelemetry, OutgoingSessionInfo};
 use crate::log_ring::HostLogRing;
 use crate::stream_crypto::{
     aes128_gcm_decrypt, aes128_gcm_encrypt, control_legacy_gfe_iv, control_v2_iv,
@@ -16,7 +16,8 @@ use core_opus::{
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use std::net::SocketAddr;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -1483,6 +1484,90 @@ pub struct StreamingSessionManager {
     logs: HostLogRing,
 }
 
+/// Normalizes a peer hostname (e.g. `prismdesk-readytowork.tail123.ts.net.` or `READYTOWORK`)
+/// into a canonical lowercase machine name (`readytowork`) for cross-IP loop detection.
+/// Returns `None` for IP literals or generic placeholder names.
+pub fn normalize_peer_hostname(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if unbracketed.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    let short = trimmed.split('.').next().unwrap_or(trimmed).trim();
+    if short.is_empty() {
+        return None;
+    }
+    let lower = short.to_ascii_lowercase();
+    let stripped = lower
+        .strip_prefix("prismdesk-")
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(&lower);
+    if matches!(
+        stripped,
+        "" | "localhost" | "client" | "host" | "desktop" | "unknown"
+    ) || lower == "prismdesk-client"
+        || lower == "prismdesk-host"
+        || lower.starts_with("moonlight-")
+        || lower.starts_with("peer-")
+    {
+        return None;
+    }
+    Some(stripped.to_string())
+}
+
+/// Returns true when two string IP addresses parse to the exact same non-loopback, non-unspecified IP.
+pub fn non_loopback_ips_match(a: &str, b: &str) -> bool {
+    let parse_ip = |s: &str| -> Option<IpAddr> {
+        let t = s.trim();
+        let unbracketed = t
+            .strip_prefix('[')
+            .and_then(|x| x.strip_suffix(']'))
+            .unwrap_or(t);
+        unbracketed.parse::<IpAddr>().ok()
+    };
+    match (parse_ip(a), parse_ip(b)) {
+        (Some(ip_a), Some(ip_b)) => {
+            !ip_a.is_loopback() && !ip_a.is_unspecified() && ip_a == ip_b
+        }
+        _ => false,
+    }
+}
+
+fn is_owner_pid_alive(pid: u32) -> bool {
+    if pid == 0 || pid == std::process::id() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, STILL_ACTIVE};
+        use windows::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        unsafe {
+            match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                Ok(handle) => {
+                    let mut exit_code = 0u32;
+                    let alive = GetExitCodeProcess(handle, &mut exit_code).is_ok()
+                        && exit_code == STILL_ACTIVE.0 as u32;
+                    let _ = CloseHandle(handle);
+                    alive
+                }
+                Err(err) => err.code() == ERROR_ACCESS_DENIED.to_hresult(),
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
 struct ActiveStreamState {
     session_gen: u64,
     launch_gen: u64,
@@ -1490,6 +1575,8 @@ struct ActiveStreamState {
     launch_watchdog_task: Option<tokio::task::JoinHandle<()>>,
     simulate_enet_error: Arc<AtomicBool>,
     active_config: Option<StreamSessionConfig>,
+    active_client: Option<ActiveClientInfo>,
+    outgoing_sessions: HashMap<u32, Vec<OutgoingSessionInfo>>,
     rtsp_session_id: String,
     client_video_addr: Option<SocketAddr>,
     client_audio_addr: Option<SocketAddr>,
@@ -1528,6 +1615,8 @@ impl StreamingSessionManager {
                 launch_watchdog_task: None,
                 simulate_enet_error: Arc::new(AtomicBool::new(false)),
                 active_config: None,
+                active_client: None,
+                outgoing_sessions: HashMap::new(),
                 rtsp_session_id: "PRISMDESK01".to_string(),
                 client_video_addr: None,
                 client_audio_addr: None,
@@ -1787,6 +1876,7 @@ impl StreamingSessionManager {
         guard.client_audio_addr = None;
         if clear_config {
             guard.active_config = None;
+            guard.active_client = None;
         }
         let mut os_threads = std::mem::take(&mut guard.media_threads);
         if let Some(ctrl) = guard.control_thread.take() {
@@ -1910,6 +2000,97 @@ impl StreamingSessionManager {
         } else {
             0
         }
+    }
+
+    pub fn set_active_client(&self, info: ActiveClientInfo) {
+        let mut guard = self.inner.lock().expect("stream mutex poisoned");
+        guard.active_client = Some(info);
+    }
+
+    pub fn active_client_info(&self) -> Option<ActiveClientInfo> {
+        let guard = self.inner.lock().expect("stream mutex poisoned");
+        if guard.running.load(Ordering::Relaxed) || guard.active_config.is_some() {
+            guard.active_client.clone()
+        } else {
+            None
+        }
+    }
+
+    pub fn set_outgoing_sessions(&self, owner_pid: u32, sessions: Vec<OutgoingSessionInfo>) {
+        let mut guard = self.inner.lock().expect("stream mutex poisoned");
+        guard
+            .outgoing_sessions
+            .retain(|&pid, list| pid == owner_pid || (!list.is_empty() && is_owner_pid_alive(pid)));
+        if sessions.is_empty() {
+            guard.outgoing_sessions.remove(&owner_pid);
+        } else {
+            guard.outgoing_sessions.insert(owner_pid, sessions);
+        }
+    }
+
+    pub fn active_outgoing_sessions(&self) -> Vec<OutgoingSessionInfo> {
+        let mut guard = self.inner.lock().expect("stream mutex poisoned");
+        guard
+            .outgoing_sessions
+            .retain(|&pid, list| !list.is_empty() && is_owner_pid_alive(pid));
+        guard
+            .outgoing_sessions
+            .values()
+            .flat_map(|v| v.iter().cloned())
+            .collect()
+    }
+
+    /// Checks whether accepting an incoming `/launch` or `/resume` from `(client_ip, client_device_name)`
+    /// with `incoming_origin_hosts` would create a self-connection or remote-control loop (e.g. A -> B -> A
+    /// or A -> B -> C -> A), which would black out both machines' physical displays.
+    pub fn check_incoming_loop_conflict(
+        &self,
+        self_unique_id: &str,
+        client_ip: &str,
+        client_device_name: &str,
+        incoming_origin_hosts: &[String],
+    ) -> Option<String> {
+        let self_uid = self_unique_id.trim();
+        if !self_uid.is_empty()
+            && incoming_origin_hosts
+                .iter()
+                .any(|id| id.trim().eq_ignore_ascii_case(self_uid))
+        {
+            let label = if client_device_name.trim().is_empty() {
+                client_ip
+            } else {
+                client_device_name.trim()
+            };
+            return Some(format!(
+                "Loopback remote control blocked: this host is already an upstream controller in the active session chain from {label} ({client_ip}). Disconnect the existing remote session first."
+            ));
+        }
+
+        let outgoing = self.active_outgoing_sessions();
+        let req_norm_name = normalize_peer_hostname(client_device_name);
+        for out in outgoing {
+            let ip_match = non_loopback_ips_match(client_ip, &out.target_ip);
+            let name_match = match (&req_norm_name, normalize_peer_hostname(&out.target_name)) {
+                (Some(a), Some(b)) => a == &b,
+                _ => false,
+            };
+            let uid_match = !out.target_unique_id.trim().is_empty()
+                && incoming_origin_hosts
+                    .iter()
+                    .any(|id| id.trim().eq_ignore_ascii_case(out.target_unique_id.trim()));
+            if ip_match || name_match || uid_match {
+                let target_label = if out.target_name.trim().is_empty() {
+                    out.target_ip.as_str()
+                } else {
+                    out.target_name.trim()
+                };
+                return Some(format!(
+                    "Loopback remote control blocked: this host is currently controlling {target_label} ({}). Reverse remote control would black out both displays.",
+                    out.target_ip
+                ));
+            }
+        }
+        None
     }
 
     pub fn set_client_endpoints(&self, video: Option<SocketAddr>, audio: Option<SocketAddr>) {
@@ -4403,5 +4584,72 @@ mod tests {
             }),
             "stuck Left mouse button must be auto-released on ENet error teardown; got {all_events:?}"
         );
+    }
+
+    #[test]
+    fn normalize_peer_hostname_handles_tailscale_prefix_fqdn_and_placeholders() {
+        assert_eq!(
+            normalize_peer_hostname("prismdesk-readytowork.tail1234.ts.net."),
+            Some("readytowork".to_string())
+        );
+        assert_eq!(
+            normalize_peer_hostname("READYTOWORK"),
+            Some("readytowork".to_string())
+        );
+        assert_eq!(
+            normalize_peer_hostname("prismdesk-knight"),
+            Some("knight".to_string())
+        );
+        assert_eq!(normalize_peer_hostname("100.98.34.107"), None);
+        assert_eq!(normalize_peer_hostname("PrismDesk-Client"), None);
+        assert_eq!(normalize_peer_hostname("Moonlight-100.98.34.107"), None);
+        assert_eq!(normalize_peer_hostname("localhost"), None);
+    }
+
+    #[test]
+    fn check_incoming_loop_conflict_blocks_reverse_and_multihop_cycles() {
+        let mgr = StreamingSessionManager::new(HostLogRing::new(32, None));
+        mgr.set_outgoing_sessions(
+            0,
+            vec![OutgoingSessionInfo {
+                target_ip: "100.98.34.107".to_string(),
+                target_name: "prismdesk-readytowork".to_string(),
+                target_unique_id: "uid-work".to_string(),
+            }],
+        );
+
+        // 1. Direct reverse loop by IP (work -> knight while knight -> work)
+        let by_ip = mgr.check_incoming_loop_conflict("uid-knight", "100.98.34.107", "", &[]);
+        assert!(by_ip.is_some(), "reverse loop by IP must be blocked");
+
+        // 2. Direct reverse loop over a different IP (e.g. LAN) matched by normalized hostname
+        let by_name = mgr.check_incoming_loop_conflict(
+            "uid-knight",
+            "192.168.1.55",
+            "READYTOWORK",
+            &[],
+        );
+        assert!(
+            by_name.is_some(),
+            "reverse loop by normalized hostname (READYTOWORK vs prismdesk-readytowork) must be blocked"
+        );
+
+        // 3. Multi-hop cycle (A -> B -> C -> A) matched via prismdesk_origin_hosts
+        let by_origin = mgr.check_incoming_loop_conflict(
+            "uid-knight",
+            "100.64.0.99",
+            "OTHER-PC",
+            &["uid-knight".to_string(), "uid-work".to_string()],
+        );
+        assert!(by_origin.is_some(), "multi-hop origin chain cycle must be blocked");
+
+        // 4. Unrelated third-party peer with clean origin chain is allowed
+        let unrelated = mgr.check_incoming_loop_conflict(
+            "uid-knight",
+            "100.64.0.88",
+            "LAPTOP-PRO",
+            &["uid-laptop".to_string()],
+        );
+        assert!(unrelated.is_none(), "unrelated client must be allowed");
     }
 }

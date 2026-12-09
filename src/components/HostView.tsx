@@ -209,7 +209,9 @@ export const HostView: React.FC<HostViewProps> = ({
                 <>
                   <span className="text-slate-300 dark:text-slate-600">·</span>
                   <span className="tabular-metric font-medium text-blue-600 dark:text-blue-400">
-                    {hostStatus?.active_client_count} 台连接中
+                    {hostStatus?.active_client?.device_name
+                      ? `正被 ${hostStatus.active_client.device_name} 远控`
+                      : `${hostStatus?.active_client_count} 台连接中`}
                   </span>
                 </>
               )}

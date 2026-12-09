@@ -4,6 +4,23 @@
 
 ---
 
+## [v0.1.13] — 2026-12-09
+
+### 新增与防护
+- **反向远控与多跳回环防死锁保护 (`core-host`, `core-client`, `src-tauri`, `src/App.tsx`, `DevicesView`, `DeviceCard`, `HostView`)**：
+  - 全链路拦截自连、反向远控（A→B 且 B→A）与多跳回环（A→B→C→A）：主控端发起连接前登记活跃传出会话并传播 `prismdesk_origin_hosts` 链路，被控端按归一化主机名、IP 与链路来源校验并在冲突时返回 HTTP 409，彻底避免双端独占虚拟屏导致黑屏死锁。
+  - 设备列表与高级画质抽屉实时标识当前正在远控本机的主控端并禁用反向连接入口。
+- **本地一键高速发版脚本与云端防重复覆盖 (`scripts/release-local.ps1`, `.github/workflows/release.yml`, `package.json`)**：
+  - 新增 `scripts/release-local.ps1`（及 `npm run release:local`），复用本地便携工具链与 Cargo 增量缓存完成单图编译、NSIS 单文件打包（自动携带本地 WHQL 虚拟声卡驱动）并通过 `gh` 原子发布 GitHub Release；云端 Release 工作流自动检测已发布版本并跳过重复构建。
+
+### 修复
+- **修复「原画 1:1」多屏及托盘常驻场景误判 1080p 与画面拉伸发糊 (`core-client/src/window.rs`, `session.rs`, `src-tauri/src/native_client.rs`, `tray.rs`, `src/App.tsx`, `AdvancedSettingsDrawer.tsx`, `lib/tauri.ts`)**：
+  - 显示器探测改为通过 `MonitorFromWindow` + `MONITORINFOEXW` + `EnumDisplaySettingsW(szDevice)` + `GetDpiForMonitor` 读取 PrismDesk 主窗口当前所在显示器的真实物理分辨率、刷新率与 DPI，并让串流窗口直接落在同一块屏幕上实现多屏真 1:1 点对点显示。
+  - 连接阶段在 `match_local_display = true` 时强制实时重探显示器信息，自动修正启动期陈旧快照导致的分辨率、帧率及默认码率偏差，同时保留用户手动自定义的码率与帧率。
+  - 新增 `prismdesk://display-profile-changed` 跨屏/缩放变更事件，并在全局刷新、窗口聚焦、托盘唤醒及打开画质抽屉时实时同步本机显示器信息与画质预设。
+
+---
+
 ## [v0.1.12] — 2026-12-09
 
 ### 界面精简与美学升级

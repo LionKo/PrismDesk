@@ -6,6 +6,7 @@ use crate::files::{
     allocate_unique_target_path, resolve_active_user_transfer_dir, sanitize_upload_filename,
     FileUploadResult, SharedDownloadRegistry, MAX_TRANSFER_FILE_BYTES,
 };
+use crate::ipc::ActiveClientInfo;
 use crate::log_ring::HostLogRing;
 use crate::power::{default_power_executor, PowerAction, PowerExecutor};
 use crate::privacy::{HostPrivacyCoordinator, RemotePrivacyParams};
@@ -1418,7 +1419,15 @@ pub async fn dispatch_gamestream_request_with_power_executor(
                         .to_string(),
                 );
             }
-            handle_launch_or_resume(path == "/resume", query, peer, local_ip, state).await
+            handle_launch_or_resume(
+                path == "/resume",
+                query,
+                peer,
+                local_ip,
+                client_cert_fp,
+                state,
+            )
+            .await
         }
         "/cancel" => {
             if !is_https || !client_paired {
@@ -1724,13 +1733,110 @@ async fn handle_pair_endpoint(
     (200, pair_fail_xml())
 }
 
+fn parse_origin_hosts_param(query: &HashMap<String, String>) -> Vec<String> {
+    let Some(raw) = query.get("prismdesk_origin_hosts") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 128
+            || !trimmed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            continue;
+        }
+        if !out
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+        {
+            out.push(trimmed.to_string());
+            if out.len() >= 16 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+async fn resolve_launch_client_identity(
+    peer: SocketAddr,
+    client_cert_fp: Option<&str>,
+    state: &NvHttpState,
+) -> (String, String) {
+    let paired_rec = client_cert_fp.and_then(|fp| state.pairing.find_by_fingerprint(fp));
+    let net_whois = if peer.ip().is_loopback() {
+        let peer_port = peer.port();
+        tokio::task::spawn_blocking(move || verify_same_tailscale_owner_via_net_ipc_port(peer_port))
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+    } else {
+        None
+    };
+
+    let client_ip = if !peer.ip().is_loopback() {
+        peer.ip().to_string()
+    } else if let Some(ref whois) = net_whois {
+        whois.ip.to_string()
+    } else if let Some(ip) = paired_rec
+        .as_ref()
+        .and_then(|r| r.last_seen_ip.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        ip.to_string()
+    } else {
+        peer.ip().to_string()
+    };
+
+    let device_name = paired_rec
+        .as_ref()
+        .map(|r| r.device_name.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            net_whois
+                .as_ref()
+                .map(|w| w.hostname.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default();
+
+    (client_ip, device_name)
+}
+
 async fn handle_launch_or_resume(
     is_resume: bool,
     query: &HashMap<String, String>,
     peer: SocketAddr,
     local_ip: std::net::IpAddr,
+    client_cert_fp: Option<&str>,
     state: &NvHttpState,
 ) -> (u16, String) {
+    let (resolved_client_ip, resolved_device_name) =
+        resolve_launch_client_identity(peer, client_cert_fp, state).await;
+    let origin_hosts = parse_origin_hosts_param(query);
+    if let Some(reason) = state.sessions.check_incoming_loop_conflict(
+        &state.identity.unique_id,
+        &resolved_client_ip,
+        &resolved_device_name,
+        &origin_hosts,
+    ) {
+        state.logs.warn(
+            "nvhttp",
+            format!(
+                "Blocked {} from '{}' ({}): {reason}",
+                if is_resume { "/resume" } else { "/launch" },
+                resolved_device_name,
+                resolved_client_ip
+            ),
+        );
+        return (409, loop_conflict_error_xml(&reason));
+    }
+
     // Snapshot previous active session config BEFORE stopping it so `/resume` preserves the
     // existing mode/appid/hdr/codec whenever the client omits optional query parameters.
     let prev_cfg = if is_resume {
@@ -1955,6 +2061,12 @@ async fn handle_launch_or_resume(
         ..StreamSessionConfig::default()
     };
     state.sessions.install_session_config(cfg);
+    state.sessions.set_active_client(ActiveClientInfo {
+        client_ip: resolved_client_ip.clone(),
+        device_name: resolved_device_name.clone(),
+        cert_fingerprint: client_cert_fp.unwrap_or_default().to_string(),
+        origin_hosts,
+    });
     // Arm a launch-level abandonment watchdog immediately so if the client fails/drops between
     // `/launch` and `RTSP SETUP`, VDA blackout + host audio mute + local input guard auto-restore
     // instead of permanently locking out the host!
@@ -2143,6 +2255,13 @@ async fn handle_autopair_endpoint(
 fn strict_privacy_error_xml(reason: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?><root status_code="403" status_message="{}"><gamesession>0</gamesession></root>"#,
+        xml_escape(reason)
+    )
+}
+
+fn loop_conflict_error_xml(reason: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><root status_code="409" status_message="{}"><gamesession>0</gamesession></root>"#,
         xml_escape(reason)
     )
 }
@@ -3227,6 +3346,138 @@ mod tests {
         );
 
         sessions.stop_session_async().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn launch_rejects_reverse_loop_and_origin_chain_with_409_and_tracks_active_client() {
+        let tmp = std::env::temp_dir().join(format!(
+            "prismdesk-nvhttp-loopguard-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let identity = HostIdentity::load_or_generate(&tmp.join("certs")).unwrap();
+        let pairing = PairingManager::load_or_create(&tmp).unwrap();
+        let client = HostIdentity::load_or_generate(&tmp.join("client_certs")).unwrap();
+        pairing
+            .auto_pair_client_cert(
+                "client-work",
+                "READYTOWORK",
+                &client.cert_pem,
+                &client.fingerprint_sha256,
+                "100.98.34.107",
+            )
+            .unwrap();
+
+        let logs = HostLogRing::new(64, None);
+        let sessions = StreamingSessionManager::new(logs.clone());
+        sessions.configure_test_hooks(false, false, None);
+
+        let vda = Arc::new(VirtualDisplayManager::new_windows());
+        let privacy = HostPrivacyCoordinator::new_windows(
+            tmp.clone(),
+            crate::cert::HostSettings::default(),
+            vda.clone(),
+            logs.clone(),
+        );
+        let state = NvHttpState {
+            hostname: "KNIGHT".into(),
+            http_port: 47989,
+            https_port: 47984,
+            rtsp_port: 48010,
+            video_port: 47998,
+            control_port: 47999,
+            audio_port: 48000,
+            identity: identity.clone(),
+            pairing,
+            encoder_caps: crate::encoder::probe_host_encoder_capabilities(),
+            vda,
+            privacy,
+            sessions: sessions.clone(),
+            clipboard: HostClipboardManager::new(),
+            downloads: SharedDownloadRegistry::new(),
+            logs,
+            pair_wait_timeout_secs: 5,
+            auto_pair_same_tailnet: Arc::new(AtomicBool::new(true)),
+            tailscale_verifier: default_tailscale_verifier(),
+        };
+
+        let peer: SocketAddr = "100.98.34.107:51234".parse().unwrap();
+        let local_ip: IpAddr = "100.64.0.10".parse().unwrap();
+
+        // 1. Register outgoing session from KNIGHT -> READYTOWORK (100.98.34.107).
+        sessions.set_outgoing_sessions(
+            0,
+            vec![crate::ipc::OutgoingSessionInfo {
+                target_ip: "100.98.34.107".into(),
+                target_name: "prismdesk-readytowork".into(),
+                target_unique_id: "uid-work".into(),
+            }],
+        );
+
+        let mut launch_q = HashMap::new();
+        launch_q.insert("appid".into(), "1".into());
+        launch_q.insert("mode".into(), "1920x1080x60".into());
+
+        // Reverse /launch from READYTOWORK MUST be rejected with HTTP 409 without activating a session!
+        let (code, body) = dispatch_gamestream_request(
+            "/launch",
+            &launch_q,
+            peer,
+            local_ip,
+            true,
+            Some(&client.fingerprint_sha256),
+            Some(&client.cert_der),
+            &state,
+        )
+        .await;
+        assert_eq!(code, 409, "reverse loop must return HTTP 409; body={body}");
+        assert!(body.contains("Loopback remote control blocked"));
+        assert_eq!(sessions.active_client_count(), 0);
+        assert!(sessions.active_client_info().is_none());
+
+        // 2. Clear outgoing sessions, but include KNIGHT's own unique_id in prismdesk_origin_hosts -> STILL 409!
+        sessions.set_outgoing_sessions(0, Vec::new());
+        let mut chain_q = launch_q.clone();
+        chain_q.insert(
+            "prismdesk_origin_hosts".into(),
+            format!("other-uid,{}", identity.unique_id),
+        );
+        let (code2, body2) = dispatch_gamestream_request(
+            "/launch",
+            &chain_q,
+            peer,
+            local_ip,
+            true,
+            Some(&client.fingerprint_sha256),
+            Some(&client.cert_der),
+            &state,
+        )
+        .await;
+        assert_eq!(code2, 409, "origin chain cycle must return HTTP 409; body={body2}");
+        assert_eq!(sessions.active_client_count(), 0);
+
+        // 3. Legitimate launch with non-conflicting origin_hosts succeeds and records active_client!
+        let mut ok_q = launch_q.clone();
+        ok_q.insert("prismdesk_origin_hosts".into(), "uid-work".into());
+        let (code3, _) = dispatch_gamestream_request(
+            "/launch",
+            &ok_q,
+            peer,
+            local_ip,
+            true,
+            Some(&client.fingerprint_sha256),
+            Some(&client.cert_der),
+            &state,
+        )
+        .await;
+        assert_eq!(code3, 200);
+        let active = sessions.active_client_info().expect("active_client recorded");
+        assert_eq!(active.client_ip, "100.98.34.107");
+        assert_eq!(active.device_name, "READYTOWORK");
+        assert_eq!(active.origin_hosts, vec!["uid-work".to_string()]);
+
+        sessions.stop_session_async().await;
+        assert!(sessions.active_client_info().is_none());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

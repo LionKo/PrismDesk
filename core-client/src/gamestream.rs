@@ -212,6 +212,8 @@ pub struct LaunchParameters {
     pub audio_configuration: i32,
     pub rikey: [u8; 16],
     pub rikey_id: u32,
+    /// Upstream PrismDesk host `unique_id` chain forwarded to prevent self/reverse/multi-hop loops.
+    pub origin_hosts: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -314,9 +316,31 @@ pub fn build_launch_or_resume_path(
     let rikey_hex = hex::encode(params.rikey);
     let surround_info = ffi::surround_audio_info_from_config(params.audio_configuration);
     let hdr_flag = if params.hdr { 1 } else { 0 };
+    let mut origin_hosts_clean: Vec<&str> = Vec::new();
+    for id in &params.origin_hosts {
+        let trimmed = id.trim();
+        if !trimmed.is_empty()
+            && trimmed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            && !origin_hosts_clean
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+        {
+            origin_hosts_clean.push(trimmed);
+            if origin_hosts_clean.len() >= 16 {
+                break;
+            }
+        }
+    }
+    let origin_suffix = if origin_hosts_clean.is_empty() {
+        String::new()
+    } else {
+        format!("&prismdesk_origin_hosts={}", origin_hosts_clean.join(","))
+    };
     if resuming {
         format!(
-            "/resume?uniqueid={}&uuid={}&appid={}&mode={}x{}x{}&rikey={}&rikeyid={}&surroundAudioInfo={}&hdrMode={}{}",
+            "/resume?uniqueid={}&uuid={}&appid={}&mode={}x{}x{}&rikey={}&rikeyid={}&surroundAudioInfo={}&hdrMode={}{}{}",
             unique_id,
             uuid,
             params.app_id,
@@ -327,12 +351,13 @@ pub fn build_launch_or_resume_path(
             params.rikey_id,
             surround_info,
             hdr_flag,
+            origin_suffix,
             extra_query
         )
     } else {
         let local_audio = if params.local_audio { 1 } else { 0 };
         format!(
-            "/launch?uniqueid={}&uuid={}&appid={}&mode={}x{}x{}&additionalStates=1&sops=0&rikey={}&rikeyid={}&localAudioPlayMode={}&surroundAudioInfo={}&remoteControllersBitmap=0&gcmap=0&gcpersist=0&hdrMode={}{}",
+            "/launch?uniqueid={}&uuid={}&appid={}&mode={}x{}x{}&additionalStates=1&sops=0&rikey={}&rikeyid={}&localAudioPlayMode={}&surroundAudioInfo={}&remoteControllersBitmap=0&gcmap=0&gcpersist=0&hdrMode={}{}{}",
             unique_id,
             uuid,
             params.app_id,
@@ -344,6 +369,7 @@ pub fn build_launch_or_resume_path(
             local_audio,
             surround_info,
             hdr_flag,
+            origin_suffix,
             extra_query
         )
     }
@@ -659,7 +685,27 @@ impl GameStreamClient {
             extra_query,
         );
 
-        let xml = self.https_get(&path, Duration::from_secs(20))?;
+        let xml = match self.https_get(&path, Duration::from_secs(20)) {
+            Ok(body) => body,
+            Err(GameStreamError::Http { status, message }) => {
+                let status_msg = extract_xml_attr(&message, "status_message")
+                    .map(|s| decode_xml_entities(s.trim()))
+                    .filter(|s| !s.is_empty());
+                let detail = status_msg.unwrap_or_else(|| {
+                    let trimmed = message.trim();
+                    if trimmed.is_empty() {
+                        format!("host rejected stream launch with HTTP {status}")
+                    } else {
+                        trimmed.to_string()
+                    }
+                });
+                return Err(GameStreamError::Http {
+                    status,
+                    message: detail,
+                });
+            }
+            Err(err) => return Err(err),
+        };
         check_xml_status_ok(&xml)?;
 
         let session_url = extract_xml_tag(&xml, "sessionUrl0")
@@ -2373,6 +2419,7 @@ mod tests {
             audio_configuration: ffi::AUDIO_CONFIGURATION_STEREO,
             rikey: [0xAB; 16],
             rikey_id: 42,
+            origin_hosts: Vec::new(),
         };
 
         let resume_path = build_launch_or_resume_path(
@@ -2453,5 +2500,31 @@ mod tests {
             "InvalidData TLS cert error must remain GameStreamError::Tls, got: {mapped_tls:?}"
         );
         assert!(!mapped_tls.is_network_timeout());
+    }
+
+    #[test]
+    fn launch_and_resume_paths_append_sanitized_origin_hosts() {
+        let params = LaunchParameters {
+            app_id: 1,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate_kbps: 20_000,
+            hdr: false,
+            local_audio: false,
+            audio_configuration: ffi::AUDIO_CONFIGURATION_STEREO,
+            rikey: [0x11; 16],
+            rikey_id: 7,
+            origin_hosts: vec![
+                "uid-a".into(),
+                "UID-A".into(), // deduplicated
+                "bad id with spaces".into(), // sanitized out
+                "uid-b_1".into(),
+            ],
+        };
+        let launch = build_launch_or_resume_path(false, "0123", "u1", &params, "");
+        assert!(launch.contains("&prismdesk_origin_hosts=uid-a,uid-b_1"));
+        let resume = build_launch_or_resume_path(true, "0123", "u1", &params, "");
+        assert!(resume.contains("&prismdesk_origin_hosts=uid-a,uid-b_1"));
     }
 }

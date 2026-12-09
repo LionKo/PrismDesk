@@ -34,6 +34,7 @@ interface DeviceCardProps {
   options: StreamLaunchOptions;
   isCustomized: boolean;
   activeSession?: ActiveSession;
+  controllingThisHost?: boolean;
   pinging: boolean;
   connecting: boolean;
   disconnecting: boolean;
@@ -147,6 +148,7 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
   options,
   isCustomized,
   activeSession,
+  controllingThisHost = false,
   pinging,
   connecting,
   disconnecting,
@@ -273,6 +275,18 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
           )}
           <span>{disconnecting ? "断开中…" : "断开"}</span>
         </button>
+      );
+    }
+
+    if (controllingThisHost) {
+      return (
+        <span
+          title="该设备正在远控本机，已禁止反向远控以防止双端显示器黑屏死锁"
+          className={`inline-flex cursor-not-allowed select-none items-center justify-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/[0.08] font-medium text-amber-700 dark:border-amber-500/35 dark:bg-amber-500/15 dark:text-amber-300 ${baseSize}`}
+        >
+          <Lock className="h-3 w-3" />
+          <span>正在远控本机</span>
+        </span>
       );
     }
 

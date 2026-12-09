@@ -602,6 +602,33 @@ pub fn query_peer_link_state_sync(host_ip: &str) -> Option<(ConnectionType, bool
         .map(|p| (p.connection_type, p.active))
 }
 
+/// Fast best-effort collection of this machine's own non-loopback IP addresses
+/// (embedded Tailscale `self_node` IP + primary LAN IP) for self-connection prevention.
+pub fn query_local_known_ips_sync() -> Vec<String> {
+    let mut ips = Vec::new();
+    if is_net_daemon_running() {
+        if let Ok(val) = call_net_ipc("get_status", None) {
+            if let Ok(payload) = serde_json::from_value::<NetDaemonStatusPayload>(val) {
+                if let Some(self_ip) = payload
+                    .self_node
+                    .map(|n| n.tailscale_ip.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    ips.push(self_ip);
+                }
+            }
+        }
+    }
+    let lan_ip = detect_local_lan_ip();
+    if !lan_ip.is_empty()
+        && lan_ip != "127.0.0.1"
+        && !ips.iter().any(|existing| existing.eq_ignore_ascii_case(&lan_ip))
+    {
+        ips.push(lan_ip);
+    }
+    ips
+}
+
 /// Synchronizes host inbound relay state (`tsnet -> 127.0.0.1:core-host`) whenever the embedded
 /// daemon is running and `allow_remote_control` changes.
 pub fn sync_embedded_host_relay_sync(allow_remote: bool, listen_port: u16) {

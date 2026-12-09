@@ -49,6 +49,7 @@ import {
   getUnifiedHostStatus,
   hideToTray,
   installDownloadedUpdate,
+  isPeerControllingThisHost,
   isTauriRuntime,
   listPairedHosts,
   openReleasePage,
@@ -59,6 +60,7 @@ import {
   setHostAutoPairSameTailnet,
   startHostService,
   stopHostService,
+  subscribeDisplayProfileChanged,
   subscribeTrayQuickConnect,
   subscribeUpdateDownloadProgress,
   updateAppConfig,
@@ -504,6 +506,59 @@ export function App() {
     [notify]
   );
 
+  const presetsRef = useRef<QualityPreset[]>([FALLBACK_PRESET]);
+
+  const applyLoadedPresets = useCallback((loadedPresets: QualityPreset[]) => {
+    if (loadedPresets.length === 0) return;
+    const prevNative = presetsRef.current.find((p) => p.id === "native_ultra");
+    const nextNative = loadedPresets.find((p) => p.id === "native_ultra");
+    presetsRef.current = loadedPresets;
+    setPresets(loadedPresets);
+
+    if (!nextNative) return;
+    setPeerOptionsMap((prev) => {
+      let changed = false;
+      const nextMap: Record<string, StreamLaunchOptions> = {};
+      for (const [ip, opts] of Object.entries(prev)) {
+        if (
+          opts.match_local_display &&
+          (opts.width !== nextNative.width || opts.height !== nextNative.height)
+        ) {
+          const syncFps =
+            opts.preset === "native_ultra" &&
+            (!prevNative || opts.fps === prevNative.fps);
+          const syncBitrate =
+            opts.preset === "native_ultra" &&
+            (!prevNative || opts.bitrate_kbps === prevNative.bitrate_kbps);
+          nextMap[ip] = {
+            ...opts,
+            width: nextNative.width,
+            height: nextNative.height,
+            fps: syncFps ? nextNative.fps : opts.fps,
+            bitrate_kbps: syncBitrate
+              ? nextNative.bitrate_kbps
+              : opts.bitrate_kbps,
+          };
+          changed = true;
+        } else {
+          nextMap[ip] = opts;
+        }
+      }
+      return changed ? nextMap : prev;
+    });
+  }, []);
+
+  const refreshDisplayAndPresets = useCallback(async () => {
+    const [profile, loadedPresets] = await Promise.all([
+      getLocalDisplayProfile().catch(() => null),
+      getQualityPresets().catch(() => null),
+    ]);
+    if (profile) setLocalDisplay(profile);
+    if (loadedPresets && loadedPresets.length > 0) {
+      applyLoadedPresets(loadedPresets);
+    }
+  }, [applyLoadedPresets]);
+
   const refreshAll = useCallback(async () => {
     const seq = ++refreshSeqRef.current;
     setIsRefreshing(true);
@@ -515,6 +570,7 @@ export function App() {
         paired,
         diag,
         loadedPresets,
+        loadedDisplay,
         loadedShortcuts,
         sessions,
         host,
@@ -524,6 +580,7 @@ export function App() {
         listPairedHosts().catch(() => null),
         runPreflightDiagnostics().catch(() => null),
         getQualityPresets().catch(() => [FALLBACK_PRESET]),
+        getLocalDisplayProfile().catch(() => null),
         getShortcutCheatsheet().catch(() => [] as ShortcutItem[]),
         getActiveSessions().catch(() => null),
         getUnifiedHostStatus().catch(() => null),
@@ -538,7 +595,8 @@ export function App() {
       setTailscaleStatus(ts);
       if (paired) setPairedHosts(paired);
       if (diag) setPreflightReport(diag);
-      if (loadedPresets.length > 0) setPresets(loadedPresets);
+      if (loadedDisplay) setLocalDisplay(loadedDisplay);
+      if (loadedPresets.length > 0) applyLoadedPresets(loadedPresets);
       setShortcuts(loadedShortcuts);
       if (sessions) setActiveSessions(sessions);
       if (host) setHostStatus(host);
@@ -555,7 +613,7 @@ export function App() {
         setDiagLoading(false);
       }
     }
-  }, [notify]);
+  }, [notify, applyLoadedPresets]);
 
   // Initial load + cleanup
   useEffect(() => {
@@ -563,11 +621,9 @@ export function App() {
     getAppVersionInfo()
       .then((info) => setVersionInfo(info))
       .catch(() => {});
-    getLocalDisplayProfile()
-      .then((profile) => setLocalDisplay(profile))
-      .catch(() => {});
 
     let unlistenProgress: (() => void) | null = null;
+    let unlistenDisplay: (() => void) | null = null;
     let disposed = false;
     subscribeUpdateDownloadProgress((progress) => {
       if (!disposed) {
@@ -583,10 +639,46 @@ export function App() {
       })
       .catch(() => {});
 
+    subscribeDisplayProfileChanged((profile) => {
+      if (disposed) return;
+      setLocalDisplay(profile);
+      getQualityPresets()
+        .then((loadedPresets) => {
+          if (!disposed && loadedPresets.length > 0) {
+            applyLoadedPresets(loadedPresets);
+          }
+        })
+        .catch(() => {});
+    })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlistenDisplay = fn;
+        }
+      })
+      .catch(() => {});
+
+    const onWindowFocus = () => {
+      void refreshDisplayAndPresets();
+    };
+    const onVisibilityChange = () => {
+      if (!document.hidden) {
+        void refreshDisplayAndPresets();
+      }
+    };
+    window.addEventListener("focus", onWindowFocus);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
     return () => {
       disposed = true;
+      window.removeEventListener("focus", onWindowFocus);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       if (unlistenProgress) {
         unlistenProgress();
+      }
+      if (unlistenDisplay) {
+        unlistenDisplay();
       }
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
@@ -595,7 +687,14 @@ export function App() {
         window.clearTimeout(configFlushTimerRef.current);
       }
     };
-  }, [refreshAll]);
+  }, [refreshAll, applyLoadedPresets, refreshDisplayAndPresets]);
+
+  // Re-probe active monitor whenever the user opens the quality drawer
+  useEffect(() => {
+    if (advancedPeerIp) {
+      void refreshDisplayAndPresets();
+    }
+  }, [advancedPeerIp, refreshDisplayAndPresets]);
 
   // Visibility-aware & stream-aware live polling:
   // Throttles heavy host/tailscale subprocess polling while a native stream is active,
@@ -890,6 +989,12 @@ export function App() {
   const handleConnectPeer = useCallback(
     async (peer: TailscalePeer) => {
       const ip = peer.tailscale_ip;
+      if (isPeerControllingThisHost(peer, hostStatus)) {
+        const msg = `禁止反向远控：${peer.hostname} (${ip}) 正在远控本机，反向连接会导致双方显示器黑屏死锁。请先断开现有远控会话。`;
+        setConnectionError({ hostIp: ip, hostName: peer.hostname, message: msg });
+        notify(msg, "error");
+        return;
+      }
       const wasPaired = peer.paired;
       const options = getOptionsForPeer(peer);
       setConnectionError((prev) => (prev?.hostIp === ip ? null : prev));
@@ -918,10 +1023,19 @@ export function App() {
         }
         if (refreshedTs) setTailscaleStatus(refreshedTs);
 
+        if (
+          options.match_local_display &&
+          (session.width !== options.width ||
+            session.height !== options.height ||
+            session.fps !== options.fps)
+        ) {
+          void refreshDisplayAndPresets();
+        }
+
         notify(
           !wasPaired
             ? `已自动配对并连接 ${peer.hostname}`
-            : `已连接 ${peer.hostname}（${options.height}p · ${options.fps}fps）`,
+            : `已连接 ${peer.hostname}（${session.height}p · ${session.fps}fps）`,
           "success"
         );
       } catch (err) {
@@ -940,7 +1054,7 @@ export function App() {
         setConnectingIps((prev) => ({ ...prev, [ip]: false }));
       }
     },
-    [getOptionsForPeer, notify]
+    [getOptionsForPeer, hostStatus, notify, refreshDisplayAndPresets]
   );
 
   const handleConnectPeerRef = useRef(handleConnectPeer);
@@ -1737,6 +1851,9 @@ export function App() {
         options={advancedOptions}
         preset={advancedPreset}
         localDisplay={localDisplay}
+        controllingThisHost={
+          advancedPeer ? isPeerControllingThisHost(advancedPeer, hostStatus) : false
+        }
         onSelectPreset={(presetId) => {
           if (advancedPeer) {
             handleSelectPreset(advancedPeer, presetId);

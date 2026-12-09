@@ -22,6 +22,8 @@ use prismdesk_client::session::{
     self, ClientCodec, NativeConnectRequest, NativeSessionInfo,
 };
 use prismdesk_client::window::StreamWindowMode;
+use prismdesk_host::ipc::{HostStatusSnapshot, OutgoingSessionInfo};
+use prismdesk_host::stream::{non_loopback_ips_match, normalize_peer_hostname};
 use std::collections::HashMap;
 use std::fs;
 use std::net::IpAddr;
@@ -59,6 +61,34 @@ mod win_display {
 
     const ENUM_CURRENT_SETTINGS: u32 = u32::MAX;
     const LOGPIXELSX: i32 = 88;
+    const MONITOR_DEFAULTTOPRIMARY: u32 = 1;
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
+    const MDT_EFFECTIVE_DPI: i32 = 0;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    pub(super) struct MonitorInfoExW {
+        pub cb_size: u32,
+        pub rc_monitor: Rect,
+        pub rc_work: Rect,
+        pub dw_flags: u32,
+        pub sz_device: [u16; 32],
+    }
 
     #[repr(C)]
     pub(super) struct DevModeW {
@@ -101,6 +131,12 @@ mod win_display {
             i_mode_num: u32,
             lp_dev_mode: *mut DevModeW,
         ) -> i32;
+        fn MonitorFromWindow(hwnd: *mut c_void, dw_flags: u32) -> *mut c_void;
+        fn MonitorFromPoint(pt: Point, dw_flags: u32) -> *mut c_void;
+        fn GetMonitorInfoW(hmonitor: *mut c_void, lpmi: *mut MonitorInfoExW) -> i32;
+        fn IsWindow(hwnd: *mut c_void) -> i32;
+        fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+        fn IsIconic(hwnd: *mut c_void) -> i32;
         fn GetDC(hwnd: *mut c_void) -> *mut c_void;
         fn ReleaseDC(hwnd: *mut c_void, hdc: *mut c_void) -> i32;
     }
@@ -110,50 +146,104 @@ mod win_display {
         fn GetDeviceCaps(hdc: *mut c_void, index: i32) -> i32;
     }
 
-    pub fn probe_primary_display() -> LocalDisplayProfile {
-        let mut dm: DevModeW = unsafe { std::mem::zeroed() };
-        dm.dm_size = std::mem::size_of::<DevModeW>() as u16;
-        let ok = unsafe { EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut dm) };
+    #[link(name = "shcore")]
+    extern "system" {
+        fn GetDpiForMonitor(
+            hmonitor: *mut c_void,
+            dpi_type: i32,
+            dpi_x: *mut u32,
+            dpi_y: *mut u32,
+        ) -> i32;
+    }
 
-        let (width, height, refresh_hz, device_name) = if ok != 0 && dm.dm_pels_width >= 640 && dm.dm_pels_height >= 480 {
-            let hz = if dm.dm_display_frequency >= 30 && dm.dm_display_frequency <= 360 {
-                dm.dm_display_frequency
-            } else {
-                60
-            };
-            let name_len = dm
-                .dm_device_name
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(dm.dm_device_name.len());
-            let name = String::from_utf16_lossy(&dm.dm_device_name[..name_len])
-                .trim()
-                .to_string();
-            (
-                dm.dm_pels_width.clamp(640, 7680),
-                dm.dm_pels_height.clamp(480, 4320),
-                hz,
-                if name.is_empty() {
-                    "Primary Display".to_string()
-                } else {
-                    name
-                },
-            )
-        } else {
-            (2560, 1440, 60, "Primary Display".to_string())
+    fn utf16_cstr_to_string(buf: &[u16]) -> String {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..len]).trim().to_string()
+    }
+
+    pub fn probe_display_for_hwnd(hwnd_raw: Option<isize>) -> LocalDisplayProfile {
+        let hmon = unsafe {
+            let from_win = hwnd_raw
+                .filter(|&raw| raw != 0)
+                .map(|raw| raw as *mut c_void)
+                .filter(|&h| IsWindow(h) != 0 && IsWindowVisible(h) != 0 && IsIconic(h) == 0)
+                .map(|h| MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST))
+                .filter(|m| !m.is_null());
+            from_win.unwrap_or_else(|| MonitorFromPoint(Point { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY))
         };
 
-        let dpi_scale_percent = unsafe {
-            let hdc = GetDC(std::ptr::null_mut());
-            if hdc.is_null() {
-                100
-            } else {
-                let dpi = GetDeviceCaps(hdc, LOGPIXELSX);
-                ReleaseDC(std::ptr::null_mut(), hdc);
-                if dpi >= 96 && dpi <= 480 {
-                    ((dpi as u32 * 100) + 48) / 96
+        let mut mi_ex: MonitorInfoExW = unsafe { std::mem::zeroed() };
+        mi_ex.cb_size = std::mem::size_of::<MonitorInfoExW>() as u32;
+        let has_monitor_info =
+            !hmon.is_null() && unsafe { GetMonitorInfoW(hmon, &mut mi_ex) != 0 };
+        let monitor_device = if has_monitor_info {
+            utf16_cstr_to_string(&mi_ex.sz_device)
+        } else {
+            String::new()
+        };
+
+        let mut dm: DevModeW = unsafe { std::mem::zeroed() };
+        dm.dm_size = std::mem::size_of::<DevModeW>() as u16;
+        let mut ok = if has_monitor_info && !monitor_device.is_empty() {
+            unsafe {
+                EnumDisplaySettingsW(mi_ex.sz_device.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm)
+            }
+        } else {
+            0
+        };
+        if ok == 0 || dm.dm_pels_width < 640 || dm.dm_pels_height < 480 {
+            dm = unsafe { std::mem::zeroed() };
+            dm.dm_size = std::mem::size_of::<DevModeW>() as u16;
+            ok = unsafe { EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut dm) };
+        }
+
+        let (width, height, refresh_hz, device_name) =
+            if ok != 0 && dm.dm_pels_width >= 640 && dm.dm_pels_height >= 480 {
+                let hz = if dm.dm_display_frequency >= 30 && dm.dm_display_frequency <= 360 {
+                    dm.dm_display_frequency
                 } else {
+                    60
+                };
+                let dm_name = utf16_cstr_to_string(&dm.dm_device_name);
+                let resolved_name = if !monitor_device.is_empty() {
+                    monitor_device
+                } else if !dm_name.is_empty() {
+                    dm_name
+                } else {
+                    "Primary Display".to_string()
+                };
+                (
+                    dm.dm_pels_width.clamp(640, 7680),
+                    dm.dm_pels_height.clamp(480, 4320),
+                    hz,
+                    resolved_name,
+                )
+            } else {
+                (2560, 1440, 60, "Primary Display".to_string())
+            };
+
+        let dpi_scale_percent = unsafe {
+            let mut dpi_x = 0u32;
+            let mut dpi_y = 0u32;
+            let hr = if !hmon.is_null() {
+                GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y)
+            } else {
+                -1
+            };
+            if hr == 0 && (96..=480).contains(&dpi_x) {
+                ((dpi_x * 100) + 48) / 96
+            } else {
+                let hdc = GetDC(std::ptr::null_mut());
+                if hdc.is_null() {
                     100
+                } else {
+                    let dpi = GetDeviceCaps(hdc, LOGPIXELSX);
+                    ReleaseDC(std::ptr::null_mut(), hdc);
+                    if (96..=480).contains(&dpi) {
+                        ((dpi as u32 * 100) + 48) / 96
+                    } else {
+                        100
+                    }
                 }
             }
         };
@@ -168,13 +258,14 @@ mod win_display {
     }
 }
 
-pub fn probe_local_display_profile() -> LocalDisplayProfile {
+pub fn probe_display_profile_for_hwnd(hwnd_raw: Option<isize>) -> LocalDisplayProfile {
     #[cfg(windows)]
     {
-        win_display::probe_primary_display()
+        win_display::probe_display_for_hwnd(hwnd_raw)
     }
     #[cfg(not(windows))]
     {
+        let _ = hwnd_raw;
         LocalDisplayProfile {
             width: 2560,
             height: 1440,
@@ -183,6 +274,94 @@ pub fn probe_local_display_profile() -> LocalDisplayProfile {
             device_name: "Primary Display".to_string(),
         }
     }
+}
+
+pub fn probe_local_display_profile() -> LocalDisplayProfile {
+    probe_display_profile_for_hwnd(None)
+}
+
+pub fn normalize_native_fps(refresh_hz: u32) -> u32 {
+    if refresh_hz >= 140 {
+        144
+    } else if refresh_hz >= 115 {
+        120
+    } else if refresh_hz >= 85 {
+        90
+    } else {
+        60
+    }
+}
+
+fn webview_window_hwnd_raw(window: &tauri::WebviewWindow) -> Option<isize> {
+    #[cfg(windows)]
+    {
+        window.hwnd().ok().map(|h| h.0 as isize)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        None
+    }
+}
+
+pub(crate) fn resolve_effective_stream_params(
+    options: &StreamLaunchOptions,
+    live_display: Option<&LocalDisplayProfile>,
+) -> (u32, u32, u32, u32) {
+    if options.match_local_display {
+        if let Some(local) = live_display {
+            let eff_width = local.width.clamp(1280, 3840);
+            let eff_height = local.height.clamp(720, 2160);
+            let live_fps = normalize_native_fps(local.refresh_hz);
+            let geometry_changed = options.width != eff_width || options.height != eff_height;
+
+            let eff_fps = if options.fps == 0
+                || (geometry_changed && options.preset == QualityPresetId::NativeUltra)
+            {
+                live_fps
+            } else {
+                options.fps
+            };
+
+            let eff_bitrate = if options.preset == QualityPresetId::NativeUltra
+                && (geometry_changed || options.fps != eff_fps)
+            {
+                let prev_recommended = recommended_bitrate_kbps(
+                    options.width.max(1280),
+                    options.height.max(720),
+                    options.fps.max(60),
+                );
+                if options.bitrate_kbps == 0 || options.bitrate_kbps == prev_recommended {
+                    recommended_bitrate_kbps(eff_width, eff_height, eff_fps)
+                } else {
+                    options.bitrate_kbps
+                }
+            } else {
+                options.bitrate_kbps
+            };
+
+            return (eff_width, eff_height, eff_fps, eff_bitrate);
+        }
+    }
+
+    let eff_width = if options.width == 0 {
+        live_display.map(|d| d.width.clamp(1280, 3840)).unwrap_or(2560)
+    } else {
+        options.width
+    };
+    let eff_height = if options.height == 0 {
+        live_display.map(|d| d.height.clamp(720, 2160)).unwrap_or(1440)
+    } else {
+        options.height
+    };
+    let eff_fps = if options.fps == 0 {
+        live_display
+            .map(|d| normalize_native_fps(d.refresh_hz))
+            .unwrap_or(60)
+    } else {
+        options.fps
+    };
+    (eff_width, eff_height, eff_fps, options.bitrate_kbps)
 }
 
 pub fn recommended_bitrate_kbps(width: u32, height: u32, fps: u32) -> u32 {
@@ -207,8 +386,8 @@ pub fn recommended_bitrate_kbps(width: u32, height: u32, fps: u32) -> u32 {
 }
 
 #[tauri::command]
-pub fn get_local_display_profile() -> Result<LocalDisplayProfile, String> {
-    Ok(probe_local_display_profile())
+pub fn get_local_display_profile(window: tauri::WebviewWindow) -> Result<LocalDisplayProfile, String> {
+    Ok(probe_display_profile_for_hwnd(webview_window_hwnd_raw(&window)))
 }
 
 struct ActivePairingState {
@@ -369,6 +548,14 @@ fn should_run_preconnect_disco_warmup(
 
 fn should_retry_with_autopair(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
+    let is_loop_or_conflict = lower.contains("409")
+        || lower.contains("loopback remote control blocked")
+        || err.contains("禁止反向")
+        || err.contains("禁止远控本机")
+        || err.contains("正在远控本机");
+    if is_loop_or_conflict {
+        return false;
+    }
     let is_unreachable = lower.contains("network/socket error: connect")
         || lower.contains("network/socket error: resolve")
         || lower.contains("connection refused")
@@ -501,14 +688,127 @@ impl Drop for EmbeddedTunnelGuard {
     }
 }
 
-fn spawn_embedded_tunnel_reaper(host_ip: String, expected_gen: u64) {
+fn is_loopback_or_unspecified_target(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    match unbracketed.parse::<IpAddr>() {
+        Ok(ip) => ip.is_loopback() || ip.is_unspecified(),
+        Err(_) => false,
+    }
+}
+
+/// Validates before any network handshake that connecting to `(target_ip, target_name)` will NOT:
+/// 1. Connect to this machine itself (loopback or local Tailscale/LAN IP), OR
+/// 2. Connect back to the machine currently remote-controlling this host (reverse loop -> dual blackout).
+fn check_preconnect_loop_guard(
+    target_ip: &str,
+    target_name: &str,
+    local_ips: &[String],
+    host_snap: Option<&HostStatusSnapshot>,
+) -> Result<(), String> {
+    if is_loopback_or_unspecified_target(target_ip)
+        || local_ips
+            .iter()
+            .any(|self_ip| non_loopback_ips_match(target_ip, self_ip))
+    {
+        return Err(
+            "禁止远控本机：目标地址属于当前设备自身，自连会导致显示器黑屏死锁。".to_string(),
+        );
+    }
+
+    if let Some(snap) = host_snap {
+        if snap.active_client_count > 0 {
+            if let Some(ref active) = snap.active_client {
+                let ip_match = non_loopback_ips_match(target_ip, &active.client_ip);
+                let name_match = match (
+                    normalize_peer_hostname(target_name),
+                    normalize_peer_hostname(&active.device_name),
+                ) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => false,
+                };
+                if ip_match || name_match {
+                    let controller_label = if !active.device_name.trim().is_empty() {
+                        format!("{} ({})", active.device_name.trim(), active.client_ip)
+                    } else {
+                        active.client_ip.clone()
+                    };
+                    return Err(format!(
+                        "禁止反向远控：设备 {controller_label} 正在远控本机，反向连接会导致双方显示器黑屏死锁。请先断开当前远控会话。"
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn collect_active_outgoing_sessions_for_host() -> Vec<OutgoingSessionInfo> {
+    session::list_active_sessions()
+        .into_iter()
+        .map(|s| OutgoingSessionInfo {
+            target_ip: s.host_ip,
+            target_name: s.host_name,
+            target_unique_id: s.server_unique_id,
+        })
+        .collect()
+}
+
+fn sync_active_outgoing_sessions_to_host() {
+    crate::host_ipc::sync_outgoing_sessions_to_host_sync(
+        collect_active_outgoing_sessions_for_host(),
+    );
+}
+
+struct PendingOutgoingSessionGuard {
+    active: bool,
+}
+
+impl PendingOutgoingSessionGuard {
+    fn register_pending(target_ip: &str, target_name: &str) -> Self {
+        let mut sessions = collect_active_outgoing_sessions_for_host();
+        if !sessions
+            .iter()
+            .any(|s| s.target_ip.eq_ignore_ascii_case(target_ip))
+        {
+            sessions.push(OutgoingSessionInfo {
+                target_ip: target_ip.to_string(),
+                target_name: target_name.to_string(),
+                target_unique_id: String::new(),
+            });
+        }
+        crate::host_ipc::sync_outgoing_sessions_to_host_sync(sessions);
+        Self { active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for PendingOutgoingSessionGuard {
+    fn drop(&mut self) {
+        if self.active {
+            sync_active_outgoing_sessions_to_host();
+        }
+    }
+}
+
+fn spawn_session_lifecycle_reaper(host_ip: String, via_embedded_tunnel: bool, expected_gen: u64) {
     let _ = thread::Builder::new()
-        .name("prismdesk-tunnel-reaper".to_string())
+        .name("prismdesk-session-reaper".to_string())
         .spawn(move || {
             loop {
                 thread::sleep(Duration::from_millis(500));
                 if current_tunnel_gen(&host_ip) != expected_gen {
-                    // A newer connection attempt for this host took ownership of the tunnel.
+                    // A newer connection attempt for this host took ownership of lifecycle tracking.
                     break;
                 }
                 if !is_host_session_active(&host_ip) {
@@ -517,7 +817,9 @@ fn spawn_embedded_tunnel_reaper(host_ip: String, expected_gen: u64) {
                         Some(expected_gen),
                         is_host_session_active,
                     ) {
-                        crate::network::close_embedded_tunnel_if_open(&host_ip);
+                        if via_embedded_tunnel {
+                            crate::network::close_embedded_tunnel_if_open(&host_ip);
+                        }
                         if let Ok(mut slot) = session_meta_store().lock() {
                             if slot
                                 .as_ref()
@@ -526,6 +828,7 @@ fn spawn_embedded_tunnel_reaper(host_ip: String, expected_gen: u64) {
                                 *slot = None;
                             }
                         }
+                        sync_active_outgoing_sessions_to_host();
                     }
                     break;
                 }
@@ -723,8 +1026,12 @@ fn to_active_session(info: NativeSessionInfo, preset_override: Option<QualityPre
 }
 
 #[tauri::command]
-pub async fn connect_native_session(options: StreamLaunchOptions) -> Result<ActiveSession, String> {
+pub async fn connect_native_session(
+    window: tauri::WebviewWindow,
+    options: StreamLaunchOptions,
+) -> Result<ActiveSession, String> {
     ensure_client_log_sink();
+    let target_hwnd = webview_window_hwnd_raw(&window);
     let target_ip = options.host_ip.trim().to_string();
     let target_name = if options.host_name.trim().is_empty() {
         target_ip.clone()
@@ -732,7 +1039,7 @@ pub async fn connect_native_session(options: StreamLaunchOptions) -> Result<Acti
         options.host_name.trim().to_string()
     };
 
-    match connect_native_session_inner(options).await {
+    match connect_native_session_inner(options, target_hwnd).await {
         Ok(session) => Ok(session),
         Err(err) => {
             logger::log_entry(
@@ -746,32 +1053,49 @@ pub async fn connect_native_session(options: StreamLaunchOptions) -> Result<Acti
     }
 }
 
-async fn connect_native_session_inner(options: StreamLaunchOptions) -> Result<ActiveSession, String> {
+async fn connect_native_session_inner(
+    options: StreamLaunchOptions,
+    target_hwnd: Option<isize>,
+) -> Result<ActiveSession, String> {
     let host_ip = validate_host(&options.host_ip).map_err(|e| format!("目标地址非法: {e}"))?;
     let app_name = validate_app_name(&options.app_name)?;
-    let local_display = if options.match_local_display && (options.width == 0 || options.height == 0 || options.fps == 0) {
-        Some(probe_local_display_profile())
+    let local_display = if options.match_local_display
+        || options.width == 0
+        || options.height == 0
+        || options.fps == 0
+    {
+        Some(probe_display_profile_for_hwnd(target_hwnd))
     } else {
         None
     };
-    let eff_width = if options.width == 0 {
-        local_display.as_ref().map(|d| d.width).unwrap_or(2560)
-    } else {
-        options.width
-    };
-    let eff_height = if options.height == 0 {
-        local_display.as_ref().map(|d| d.height).unwrap_or(1440)
-    } else {
-        options.height
-    };
-    let eff_fps = if options.fps == 0 {
-        local_display
-            .as_ref()
-            .map(|d| d.refresh_hz.clamp(60, 144))
-            .unwrap_or(60)
-    } else {
-        options.fps
-    };
+    let (eff_width, eff_height, eff_fps, eff_bitrate) =
+        resolve_effective_stream_params(&options, local_display.as_ref());
+    if options.match_local_display
+        && (eff_width != options.width
+            || eff_height != options.height
+            || eff_fps != options.fps
+            || eff_bitrate != options.bitrate_kbps)
+    {
+        if let Some(ref d) = local_display {
+            logger::log_entry(
+                LogLevel::Info,
+                LogComponent::Client,
+                "prismdesk::native_client",
+                format!(
+                    "实时匹配本机显示器 {}: 前端传入 {}x{} @{}fps ({}kbps) -> 修正为 {}x{} @{}fps ({}kbps)",
+                    d.device_name,
+                    options.width,
+                    options.height,
+                    options.fps,
+                    options.bitrate_kbps,
+                    eff_width,
+                    eff_height,
+                    eff_fps,
+                    eff_bitrate
+                ),
+            );
+        }
+    }
     let eff_sharpness = options.sharpness.min(100);
     let color_range_full = options.color_range == ColorRangeMode::Full;
 
@@ -784,8 +1108,8 @@ async fn connect_native_session_inner(options: StreamLaunchOptions) -> Result<Ac
     if !(15..=240).contains(&eff_fps) {
         return Err(format!("帧率超出支持范围: {}fps", eff_fps));
     }
-    if !(500..=150_000).contains(&options.bitrate_kbps) {
-        return Err(format!("码率超出支持范围: {}kbps", options.bitrate_kbps));
+    if !(500..=150_000).contains(&eff_bitrate) {
+        return Err(format!("码率超出支持范围: {}kbps", eff_bitrate));
     }
 
     let identity = ensure_client_identity()?;
@@ -798,6 +1122,35 @@ async fn connect_native_session_inner(options: StreamLaunchOptions) -> Result<Ac
     } else {
         options.host_name.trim().to_string()
     };
+
+    // Pre-connect self & reverse-control loop guard: query local known IPs and local host IPC
+    // snapshot BEFORE opening any network tunnel, autopair, or stream session.
+    let (local_known_ips, local_host_snap) = tokio::task::spawn_blocking(|| {
+        (
+            crate::network::query_local_known_ips_sync(),
+            crate::host_ipc::query_host_status_snapshot_sync(),
+        )
+    })
+    .await
+    .map_err(|e| format!("查询本机远控状态任务异常: {e}"))?;
+
+    check_preconnect_loop_guard(
+        &host_ip,
+        &host_name,
+        &local_known_ips,
+        local_host_snap.as_ref(),
+    )?;
+
+    let local_host_unique_id = local_host_snap
+        .as_ref()
+        .map(|s| s.host_unique_id.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let upstream_origin_hosts = local_host_snap
+        .as_ref()
+        .filter(|s| s.active_client_count > 0)
+        .and_then(|s| s.active_client.as_ref())
+        .map(|c| c.origin_hosts.clone())
+        .unwrap_or_default();
 
     // For idle or DERP-relayed Tailscale peers, trigger a bounded Disco warmup BEFORE
     // autopair or /serverinfo TCP connect so cross-region DERP wakeups and NAT hole-punching
@@ -887,7 +1240,7 @@ async fn connect_native_session_inner(options: StreamLaunchOptions) -> Result<Ac
         width: eff_width,
         height: eff_height,
         fps: eff_fps,
-        bitrate_kbps: options.bitrate_kbps,
+        bitrate_kbps: eff_bitrate,
         codec: map_codec_to_client(options.codec),
         hdr: options.hdr,
         yuv444: options.yuv444,
@@ -900,7 +1253,20 @@ async fn connect_native_session_inner(options: StreamLaunchOptions) -> Result<Ac
         low_latency_mode: options.low_latency_mode,
         show_perf_hud: options.show_perf_hud,
         absolute_mouse: options.absolute_mouse,
+        local_host_unique_id,
+        origin_hosts: upstream_origin_hosts,
+        target_monitor_hwnd: target_hwnd,
     };
+
+    // Register this outgoing target with local PrismDeskService BEFORE /launch so even during
+    // handshake (or if the remote runs an older client), reverse-loop /launch requests are rejected.
+    let reg_ip = host_ip.clone();
+    let reg_name = host_name.clone();
+    let mut pending_outgoing_guard = tokio::task::spawn_blocking(move || {
+        PendingOutgoingSessionGuard::register_pending(&reg_ip, &reg_name)
+    })
+    .await
+    .map_err(|e| format!("登记本机传出会话状态异常: {e}"))?;
 
     logger::log_entry(
         LogLevel::Info,
@@ -913,7 +1279,7 @@ async fn connect_native_session_inner(options: StreamLaunchOptions) -> Result<Ac
             eff_width,
             eff_height,
             eff_fps,
-            options.bitrate_kbps,
+            eff_bitrate,
             options.codec,
             if color_range_full { "full" } else { "limited" },
             eff_sharpness,
@@ -1009,16 +1375,18 @@ async fn connect_native_session_inner(options: StreamLaunchOptions) -> Result<Ac
     };
 
     connect_tunnel_guard.disarm();
-    if endpoint.via_embedded_tunnel {
-        spawn_embedded_tunnel_reaper(host_ip.clone(), connect_gen);
-    }
+    pending_outgoing_guard.disarm();
+    tokio::task::spawn_blocking(sync_active_outgoing_sessions_to_host)
+        .await
+        .ok();
+    spawn_session_lifecycle_reaper(host_ip.clone(), endpoint.via_embedded_tunnel, connect_gen);
 
     if let Ok(mut slot) = session_meta_store().lock() {
         *slot = Some(ActiveSessionMeta {
             host_ip: host_ip.clone(),
             host_name: info.host_name.clone(),
             preset,
-            bitrate_kbps: options.bitrate_kbps,
+            bitrate_kbps: eff_bitrate,
             transport_mode,
             color_range: options.color_range,
             sharpness: eff_sharpness,
@@ -1038,6 +1406,7 @@ pub async fn disconnect_native_session(host_ip: String) -> Result<bool, String> 
     let stopped = tokio::task::spawn_blocking(move || {
         let res = session::disconnect_local_session(&target);
         crate::network::close_embedded_tunnel_if_open(&target_for_tunnel);
+        sync_active_outgoing_sessions_to_host();
         res
     })
     .await
@@ -1228,6 +1597,7 @@ pub fn stop_all_local_sessions_silent() {
             crate::network::close_embedded_tunnel_if_open(&meta.host_ip);
         }
     }
+    sync_active_outgoing_sessions_to_host();
 }
 
 #[tauri::command]
@@ -1484,26 +1854,16 @@ pub fn revoke_paired_host(host_ip: String) -> Result<bool, String> {
     Ok(removed || host_revoked)
 }
 
-#[tauri::command]
-pub fn get_quality_presets() -> Result<Vec<QualityPreset>, String> {
-    let local = probe_local_display_profile();
+pub fn build_quality_presets_for_display(local: &LocalDisplayProfile) -> Vec<QualityPreset> {
     let native_w = local.width.clamp(1280, 3840);
     let native_h = local.height.clamp(720, 2160);
-    let native_fps = if local.refresh_hz >= 140 {
-        144
-    } else if local.refresh_hz >= 115 {
-        120
-    } else if local.refresh_hz >= 85 {
-        90
-    } else {
-        60
-    };
+    let native_fps = normalize_native_fps(local.refresh_hz);
     let native_bitrate = recommended_bitrate_kbps(native_w, native_h, native_fps);
     let esports_w = native_w.min(2560);
     let esports_h = native_h.min(1440);
     let esports_bitrate = recommended_bitrate_kbps(esports_w, esports_h, 144).max(85_000);
 
-    Ok(vec![
+    vec![
         QualityPreset {
             id: QualityPresetId::NativeUltra,
             name: "原画 1:1 匹配本机".to_string(),
@@ -1698,7 +2058,13 @@ pub fn get_quality_presets() -> Result<Vec<QualityPreset>, String> {
             capability_note: "DERP 中继或外出热点首选；如仍遇丢包可在高级参数下调码率至 8–10 Mbps 或切换 H.264。".to_string(),
             is_default: false,
         },
-    ])
+    ]
+}
+
+#[tauri::command]
+pub fn get_quality_presets(window: tauri::WebviewWindow) -> Result<Vec<QualityPreset>, String> {
+    let local = probe_display_profile_for_hwnd(webview_window_hwnd_raw(&window));
+    Ok(build_quality_presets_for_display(&local))
 }
 
 #[tauri::command]
@@ -1743,7 +2109,8 @@ mod tests {
 
     #[test]
     fn presets_enforce_honest_defaults_and_1to1_mouse() {
-        let presets = get_quality_presets().expect("presets");
+        let local = probe_local_display_profile();
+        let presets = build_quality_presets_for_display(&local);
         assert_eq!(presets.len(), 6);
         let default_preset = presets.iter().find(|p| p.is_default).expect("default preset");
         assert_eq!(default_preset.id, QualityPresetId::NativeUltra);
@@ -1776,13 +2143,20 @@ mod tests {
     #[test]
     fn local_display_profile_and_recommended_bitrate_return_sane_geometry() {
         #[cfg(windows)]
-        assert_eq!(
-            std::mem::size_of::<win_display::DevModeW>(),
-            220,
-            "Win32 DEVMODEW struct size must be exactly 220 bytes"
-        );
+        {
+            assert_eq!(
+                std::mem::size_of::<win_display::DevModeW>(),
+                220,
+                "Win32 DEVMODEW struct size must be exactly 220 bytes"
+            );
+            assert_eq!(
+                std::mem::size_of::<win_display::MonitorInfoExW>(),
+                104,
+                "Win32 MONITORINFOEXW struct size must be exactly 104 bytes"
+            );
+        }
 
-        let profile = get_local_display_profile().expect("local display profile");
+        let profile = probe_local_display_profile();
         assert!(profile.width >= 640 && profile.width <= 7680);
         assert!(profile.height >= 480 && profile.height <= 4320);
         assert!(profile.refresh_hz >= 30 && profile.refresh_hz <= 360);
@@ -1794,6 +2168,82 @@ mod tests {
         assert!(recommended_bitrate_kbps(2560, 1440, 120) >= 70_000);
         assert!(recommended_bitrate_kbps(3840, 2160, 60) >= 90_000);
         assert!(recommended_bitrate_kbps(3840, 2160, 144) <= 140_000);
+    }
+
+    #[test]
+    fn resolve_effective_stream_params_reprobes_stale_native_ultra_and_respects_manual_overrides() {
+        let live_2k165 = LocalDisplayProfile {
+            width: 2560,
+            height: 1440,
+            refresh_hz: 165,
+            dpi_scale_percent: 100,
+            device_name: r"\\.\DISPLAY2".to_string(),
+        };
+
+        let mut stale_native = StreamLaunchOptions {
+            host_ip: "100.98.34.107".to_string(),
+            host_name: "READYTOWORK".to_string(),
+            app_name: "Desktop".to_string(),
+            preset: QualityPresetId::NativeUltra,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate_kbps: 30_000,
+            codec: VideoCodec::Hevc,
+            hdr: false,
+            yuv444: false,
+            vsync: false,
+            frame_pacing: false,
+            window_mode: WindowMode::Borderless,
+            absolute_mouse: true,
+            capture_sys_keys: false,
+            color_range: ColorRangeMode::Full,
+            sharpness: 20,
+            low_latency_mode: true,
+            match_local_display: true,
+            show_perf_hud: false,
+        };
+
+        // Stale startup snapshot (1080p@60 30Mbps) must live-upgrade to 2K@144 83Mbps.
+        assert_eq!(
+            resolve_effective_stream_params(&stale_native, Some(&live_2k165)),
+            (2560, 1440, 144, recommended_bitrate_kbps(2560, 1440, 144))
+        );
+
+        // User-customized bitrate on stale NativeUltra must keep custom bitrate while upgrading geometry/fps.
+        stale_native.bitrate_kbps = 22_000;
+        assert_eq!(
+            resolve_effective_stream_params(&stale_native, Some(&live_2k165)),
+            (2560, 1440, 144, 22_000)
+        );
+
+        // NativeUltra already matching live geometry with manual 60fps keeps 60fps and bitrate.
+        let manual_fps = StreamLaunchOptions {
+            width: 2560,
+            height: 1440,
+            fps: 60,
+            bitrate_kbps: 45_000,
+            ..stale_native.clone()
+        };
+        assert_eq!(
+            resolve_effective_stream_params(&manual_fps, Some(&live_2k165)),
+            (2560, 1440, 60, 45_000)
+        );
+
+        // Fixed resolution (match_local_display = false) is never overridden by live display.
+        let fixed_1080p = StreamLaunchOptions {
+            preset: QualityPresetId::Saver1080p,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate_kbps: 16_000,
+            match_local_display: false,
+            ..stale_native
+        };
+        assert_eq!(
+            resolve_effective_stream_params(&fixed_1080p, Some(&live_2k165)),
+            (1920, 1080, 60, 16_000)
+        );
     }
 
     #[test]
@@ -2066,5 +2516,98 @@ mod tests {
             true,
             Some((ConnectionType::Unknown, false))
         ));
+    }
+
+    #[test]
+    fn preconnect_loop_guard_blocks_self_and_active_controller_and_skips_autopair_on_409() {
+        use prismdesk_host::encoder::HostEncoderCapabilities;
+        use prismdesk_host::ipc::{ActiveClientInfo, DEFAULT_PIPE_NAME};
+        use prismdesk_host::vda::VirtualDisplayState;
+
+        let local_ips = vec!["100.64.0.10".to_string(), "192.168.1.20".to_string()];
+        let snap = HostStatusSnapshot {
+            service_running: true,
+            streaming_host_active: true,
+            run_mode: "service".into(),
+            pipe_name: DEFAULT_PIPE_NAME.into(),
+            http_port: 47989,
+            https_port: 47984,
+            rtsp_port: 48010,
+            hostname: "READYTOWORK".into(),
+            host_unique_id: "uid-work".into(),
+            host_cert_fingerprint: "fp-work".into(),
+            active_client_count: 1,
+            active_client: Some(ActiveClientInfo {
+                client_ip: "100.64.0.55".into(),
+                device_name: "KNIGHT".into(),
+                cert_fingerprint: "fp-knight".into(),
+                origin_hosts: vec!["uid-knight".into()],
+            }),
+            privacy_blackout_enabled: true,
+            auto_pair_same_tailnet: true,
+            strict_privacy_mode: true,
+            mute_host_audio: true,
+            mute_prefer_virtual_sink: true,
+            lock_on_disconnect: true,
+            lock_on_disconnect_delay_secs: 0,
+            block_local_input: false,
+            local_input_blocked_active: false,
+            virtual_audio_detected: false,
+            virtual_audio_name: None,
+            audio_privacy_active_mode: "off".into(),
+            client_audio_preserved: true,
+            vda: VirtualDisplayState {
+                sudovda_ok: true,
+                ensure_only_display: true,
+                headless_mode: true,
+                privacy_mode_ready: true,
+                exclusive_active: true,
+                active_mode: Some((2560, 1440, 60)),
+                has_restore_snapshot: true,
+                device_path: None,
+            },
+            encoder_caps: HostEncoderCapabilities {
+                adapter_name: "Test".into(),
+                vendor: "Test".into(),
+                h264_hw: true,
+                hevc_8bit: true,
+                hevc_10bit_hdr: false,
+                hevc_444: false,
+                av1_encode: false,
+                server_codec_mode_support: 1,
+                mft_encoders: Vec::new(),
+                notes: String::new(),
+            },
+            paired_clients: Vec::new(),
+            pending_pair_requests: Vec::new(),
+            stream_telemetry: None,
+        };
+
+        // 1. Self-connection blocked (loopback + self Tailscale IP + self LAN IP)
+        assert!(check_preconnect_loop_guard("127.0.0.1", "self", &local_ips, Some(&snap)).is_err());
+        assert!(check_preconnect_loop_guard("localhost", "self", &local_ips, Some(&snap)).is_err());
+        assert!(check_preconnect_loop_guard("100.64.0.10", "self", &local_ips, Some(&snap)).is_err());
+        assert!(check_preconnect_loop_guard("192.168.1.20", "self", &local_ips, Some(&snap)).is_err());
+
+        // 2. Reverse-control back to KNIGHT blocked by IP AND by normalized hostname
+        assert!(
+            check_preconnect_loop_guard("100.64.0.55", "any-name", &local_ips, Some(&snap)).is_err()
+        );
+        assert!(
+            check_preconnect_loop_guard("192.168.1.99", "prismdesk-knight", &local_ips, Some(&snap))
+                .is_err()
+        );
+
+        // 3. Unrelated peer is allowed
+        assert!(
+            check_preconnect_loop_guard("100.64.0.77", "DEV-BOX", &local_ips, Some(&snap)).is_ok()
+        );
+
+        // 4. HTTP 409 loop-conflict error NEVER retries autopair
+        let conflict_err = "远端主机启动/恢复会话失败: HTTP protocol error (status 409): Loopback remote control blocked";
+        assert_eq!(
+            decide_connect_retry_action(conflict_err, true, false),
+            ConnectFailureAction::Fail
+        );
     }
 }

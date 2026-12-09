@@ -304,6 +304,13 @@ export interface HostPrivacyPolicyPatch {
   block_local_input?: boolean;
 }
 
+export interface ActiveHostClient {
+  client_ip: string;
+  device_name: string;
+  cert_fingerprint: string;
+  origin_hosts: string[];
+}
+
 export interface UnifiedHostStatus {
   service_installed: boolean;
   service_running: boolean;
@@ -329,6 +336,7 @@ export interface UnifiedHostStatus {
   client_audio_preserved: boolean;
   auto_pair_same_tailnet: boolean;
   active_client_count: number;
+  active_client?: ActiveHostClient | null;
   paired_clients: PairedHost[];
   pending_pair_requests: PendingPairRequest[];
   listen_port: number;

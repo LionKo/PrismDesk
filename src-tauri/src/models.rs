@@ -424,6 +424,17 @@ pub struct HostPrivacyPolicyPatch {
     pub block_local_input: Option<bool>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveHostClient {
+    pub client_ip: String,
+    #[serde(default)]
+    pub device_name: String,
+    #[serde(default)]
+    pub cert_fingerprint: String,
+    #[serde(default)]
+    pub origin_hosts: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UnifiedHostStatus {
     pub service_installed: bool,
@@ -462,6 +473,8 @@ pub struct UnifiedHostStatus {
     #[serde(default = "default_true")]
     pub auto_pair_same_tailnet: bool,
     pub active_client_count: u32,
+    #[serde(default)]
+    pub active_client: Option<ActiveHostClient>,
     pub paired_clients: Vec<PairedHost>,
     pub pending_pair_requests: Vec<PendingPairRequest>,
     pub listen_port: u16,

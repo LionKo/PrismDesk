@@ -338,6 +338,15 @@ impl PairingManager {
             .any(|c| c.cert_fingerprint_sha256.eq_ignore_ascii_case(fingerprint_sha256))
     }
 
+    pub fn find_by_fingerprint(&self, fingerprint_sha256: &str) -> Option<PairedClientRecord> {
+        self.paired
+            .lock()
+            .expect("paired mutex poisoned")
+            .iter()
+            .find(|c| c.cert_fingerprint_sha256.eq_ignore_ascii_case(fingerprint_sha256))
+            .cloned()
+    }
+
     pub fn is_client_id_paired(&self, client_id: &str) -> bool {
         self.paired
             .lock()

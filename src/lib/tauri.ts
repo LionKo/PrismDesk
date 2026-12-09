@@ -24,6 +24,7 @@ import type {
   ShortcutItem,
   StreamLaunchOptions,
   StreamTelemetrySnapshot,
+  TailscalePeer,
   TailscaleStatus,
   UnifiedHostStatus,
   UnifiedLogEntry,
@@ -43,6 +44,66 @@ export function isTauriRuntime(): boolean {
     typeof window !== "undefined" &&
     typeof window.__TAURI_INTERNALS__ !== "undefined"
   );
+}
+
+/** Normalizes a peer hostname (e.g. `prismdesk-readytowork.tail123.ts.net.`) for reverse-loop matching. */
+export function normalizePeerHostname(raw: string): string | null {
+  const trimmed = raw.trim().replace(/\.+$/, "");
+  if (!trimmed) return null;
+  const unbracketed =
+    trimmed.startsWith("[") && trimmed.endsWith("]")
+      ? trimmed.slice(1, -1)
+      : trimmed;
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(unbracketed) || unbracketed.includes(":")) {
+    return null;
+  }
+  const short = trimmed.split(".")[0]?.trim().toLowerCase() ?? "";
+  if (!short) return null;
+  const stripped =
+    short.startsWith("prismdesk-") && short.length > "prismdesk-".length
+      ? short.slice("prismdesk-".length)
+      : short;
+  if (
+    !stripped ||
+    stripped === "localhost" ||
+    stripped === "client" ||
+    stripped === "host" ||
+    stripped === "desktop" ||
+    stripped === "unknown" ||
+    short === "prismdesk-client" ||
+    short === "prismdesk-host" ||
+    short.startsWith("moonlight-") ||
+    short.startsWith("peer-")
+  ) {
+    return null;
+  }
+  return stripped;
+}
+
+/** Returns true when `peer` is the active remote controller currently controlling this PC. */
+export function isPeerControllingThisHost(
+  peer: TailscalePeer,
+  hostStatus: UnifiedHostStatus | null
+): boolean {
+  if (!hostStatus || hostStatus.active_client_count <= 0) return false;
+  const active = hostStatus.active_client;
+  if (!active) return false;
+  const peerIp = peer.tailscale_ip.trim().toLowerCase();
+  const activeIp = active.client_ip.trim().toLowerCase();
+  if (
+    peerIp &&
+    activeIp &&
+    activeIp !== "127.0.0.1" &&
+    activeIp !== "::1" &&
+    peerIp === activeIp
+  ) {
+    return true;
+  }
+  const activeNorm = normalizePeerHostname(active.device_name);
+  if (!activeNorm) return false;
+  const peerHostNorm = normalizePeerHostname(peer.hostname);
+  const peerDnsNorm = normalizePeerHostname(peer.dns_name);
+  return peerHostNorm === activeNorm || peerDnsNorm === activeNorm;
 }
 
 const DEMO_CLASH_SNIPPET = `# Clash Verge / Mihomo 只读修复参考片段（PrismDesk 绝不自动修改您的配置）
@@ -1486,6 +1547,23 @@ export async function subscribeTrayQuickConnect(
     (event) => {
       if (typeof event.payload === "string" && event.payload.trim()) {
         handler(event.payload.trim());
+      }
+    }
+  );
+  return unlisten;
+}
+
+export async function subscribeDisplayProfileChanged(
+  handler: (profile: LocalDisplayProfile) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  const unlisten = await listen<LocalDisplayProfile>(
+    "prismdesk://display-profile-changed",
+    (event) => {
+      if (event.payload && typeof event.payload.width === "number") {
+        handler(event.payload);
       }
     }
   );

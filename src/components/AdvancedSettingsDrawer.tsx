@@ -25,6 +25,7 @@ interface AdvancedSettingsDrawerProps {
   options: StreamLaunchOptions | null;
   preset: QualityPreset | null;
   localDisplay: LocalDisplayProfile | null;
+  controllingThisHost?: boolean;
   onSelectPreset: (presetId: QualityPresetId) => void;
   onChange: (next: StreamLaunchOptions) => void;
   onResetToPreset: () => void;
@@ -79,6 +80,7 @@ export const AdvancedSettingsDrawer: React.FC<AdvancedSettingsDrawerProps> = ({
   presets,
   options,
   localDisplay,
+  controllingThisHost = false,
   onSelectPreset,
   onChange,
   onResetToPreset,
@@ -109,12 +111,15 @@ export const AdvancedSettingsDrawer: React.FC<AdvancedSettingsDrawerProps> = ({
 
   const canZeroPinConnect =
     !peer.paired && peer.online && isTailscaleIpAddress(peer.tailscale_ip);
-  const canConnect = peer.online && (peer.paired || canZeroPinConnect);
+  const canConnect =
+    !controllingThisHost && peer.online && (peer.paired || canZeroPinConnect);
   const isRelayedRoute =
     peer.connection_type === "derp" || peer.connection_type === "peer_relay";
 
   const handleMatchLocalDisplay = () => {
     if (!localDisplay) return;
+    const clampedW = Math.min(3840, Math.max(1280, localDisplay.width));
+    const clampedH = Math.min(2160, Math.max(720, localDisplay.height));
     const clampedFps =
       localDisplay.refresh_hz >= 140
         ? 144
@@ -123,11 +128,16 @@ export const AdvancedSettingsDrawer: React.FC<AdvancedSettingsDrawerProps> = ({
           : localDisplay.refresh_hz >= 85
             ? 90
             : 60;
+    const nativePreset = presets.find((p) => p.id === "native_ultra");
     onChange({
       ...options,
-      width: localDisplay.width,
-      height: localDisplay.height,
+      width: clampedW,
+      height: clampedH,
       fps: clampedFps,
+      bitrate_kbps:
+        options.preset === "native_ultra" && nativePreset
+          ? nativePreset.bitrate_kbps
+          : options.bitrate_kbps,
       match_local_display: true,
     });
   };
@@ -248,7 +258,7 @@ export const AdvancedSettingsDrawer: React.FC<AdvancedSettingsDrawerProps> = ({
                 <button
                   type="button"
                   onClick={handleMatchLocalDisplay}
-                  title={`本机 ${localDisplay.width}×${localDisplay.height} @ ${localDisplay.refresh_hz}Hz`}
+                  title={`当前窗口所在显示器 ${localDisplay.width}×${localDisplay.height} @ ${localDisplay.refresh_hz}Hz (${localDisplay.device_name})`}
                   className="rounded-md px-2 py-0.5 text-[11px] font-medium text-blue-600 transition hover:bg-blue-500/10 dark:text-blue-400"
                 >
                   匹配本机
@@ -567,11 +577,13 @@ export const AdvancedSettingsDrawer: React.FC<AdvancedSettingsDrawerProps> = ({
           >
             <Play className="h-3.5 w-3.5 fill-current" />
             <span>
-              {canConnect
-                ? "保存并连接"
-                : !peer.online
-                  ? "设备离线"
-                  : "需先配对"}
+              {controllingThisHost
+                ? "正在远控本机"
+                : canConnect
+                  ? "保存并连接"
+                  : !peer.online
+                    ? "设备离线"
+                    : "需先配对"}
             </span>
           </button>
         </div>

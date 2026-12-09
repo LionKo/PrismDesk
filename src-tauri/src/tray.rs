@@ -3,11 +3,16 @@ use crate::logger;
 use crate::models::{LogComponent, LogLevel};
 #[cfg(windows)]
 use std::sync::{atomic::AtomicBool, Arc};
+use std::sync::{Mutex, OnceLock};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, Runtime, WindowEvent};
 
 pub const TRAY_QUICK_CONNECT_EVENT: &str = "prismdesk://tray-quick-connect";
+pub const DISPLAY_PROFILE_CHANGED_EVENT: &str = "prismdesk://display-profile-changed";
+
+static LAST_DISPLAY_SIGNATURE: OnceLock<Mutex<Option<(u32, u32, u32, u32, String)>>> =
+    OnceLock::new();
 
 const MENU_SHOW_HIDE: &str = "tray_show_hide";
 const MENU_TOGGLE_HOST: &str = "tray_toggle_host";
@@ -608,21 +613,63 @@ fn cleanup_background_processes_on_exit() {
     crate::host_ipc::shutdown_managed_user_service_if_running();
 }
 
-pub fn handle_main_window_event<R: Runtime>(window: &tauri::Window<R>, event: &WindowEvent) {
-    if let WindowEvent::CloseRequested { api, .. } = event {
-        let cfg = config::get_config_snapshot();
-        if cfg.minimize_to_tray_on_close {
-            api.prevent_close();
-            let _ = window.hide();
-            logger::log_entry(
-                LogLevel::Info,
-                LogComponent::App,
-                "prismdesk::tray",
-                "主窗口已最小化至系统托盘继续常驻",
-            );
+fn notify_if_display_profile_changed<R: Runtime>(window: &tauri::Window<R>) {
+    #[cfg(windows)]
+    let hwnd_raw = window.hwnd().ok().map(|h| h.0 as isize);
+    #[cfg(not(windows))]
+    let hwnd_raw: Option<isize> = None;
+
+    let profile = crate::native_client::probe_display_profile_for_hwnd(hwnd_raw);
+    let sig = (
+        profile.width,
+        profile.height,
+        profile.refresh_hz,
+        profile.dpi_scale_percent,
+        profile.device_name.clone(),
+    );
+
+    let changed = {
+        let store = LAST_DISPLAY_SIGNATURE.get_or_init(|| Mutex::new(None));
+        if let Ok(mut guard) = store.lock() {
+            if guard.as_ref() != Some(&sig) {
+                *guard = Some(sig);
+                true
+            } else {
+                false
+            }
         } else {
-            cleanup_background_processes_on_exit();
+            false
         }
+    };
+
+    if changed {
+        let _ = window.emit(DISPLAY_PROFILE_CHANGED_EVENT, &profile);
+    }
+}
+
+pub fn handle_main_window_event<R: Runtime>(window: &tauri::Window<R>, event: &WindowEvent) {
+    match event {
+        WindowEvent::CloseRequested { api, .. } => {
+            let cfg = config::get_config_snapshot();
+            if cfg.minimize_to_tray_on_close {
+                api.prevent_close();
+                let _ = window.hide();
+                logger::log_entry(
+                    LogLevel::Info,
+                    LogComponent::App,
+                    "prismdesk::tray",
+                    "主窗口已最小化至系统托盘继续常驻",
+                );
+            } else {
+                cleanup_background_processes_on_exit();
+            }
+        }
+        WindowEvent::Moved(_)
+        | WindowEvent::ScaleFactorChanged { .. }
+        | WindowEvent::Focused(true) => {
+            notify_if_display_profile_changed(window);
+        }
+        _ => {}
     }
 }
 

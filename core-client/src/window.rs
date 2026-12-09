@@ -52,18 +52,18 @@ use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDR
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetWindow,
-    GetWindowLongPtrW, GetWindowRect, KillTimer, LoadCursorW, MessageBoxW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, GWLP_USERDATA,
-    GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_HWNDPREV, HCURSOR, HWND_TOP, IDC_ARROW, IDC_HAND,
-    IDYES, MA_NOACTIVATE, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MF_CHECKED, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SC_KEYMENU, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
-    TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WM_CAPTURECHANGED,
-    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_MOVE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW,
+    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenu,
+    TranslateMessage, GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_HWNDPREV, HCURSOR,
+    HWND_TOP, IDC_ARROW, IDC_HAND, IDYES, MA_NOACTIVATE, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO,
+    MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SC_KEYMENU, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
+    SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
     WM_WINDOWPOSCHANGED, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WINDOW_EX_STYLE,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
@@ -185,6 +185,9 @@ pub struct StreamWindowConfig {
     pub capture_sys_keys: bool,
     pub show_perf_hud: bool,
     pub absolute_mouse: bool,
+    /// Optional Win32 `HWND` of the launcher/dashboard window; when visible and not minimized,
+    /// the streaming window opens on the same monitor for true 1:1 multi-monitor alignment.
+    pub target_monitor_hwnd: Option<isize>,
 }
 
 pub struct StreamWindowHandle {
@@ -687,7 +690,16 @@ fn run_win32_window_loop(
         let mut work_h = 1040i32;
         let mut work_left = 0i32;
         let mut work_top = 0i32;
-        let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mon = config
+            .target_monitor_hwnd
+            .filter(|&raw| raw != 0)
+            .map(|raw| HWND(raw as *mut _))
+            .filter(|&h| {
+                IsWindow(h).as_bool() && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool()
+            })
+            .map(|h| MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST))
+            .filter(|m| !m.is_invalid())
+            .unwrap_or_else(|| MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY));
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -703,7 +715,7 @@ fn run_win32_window_loop(
             }
         }
 
-        // Measure non-client chrome overhead using per-monitor DPI so client rect is 1:1 physical pixels
+        // Measure non-client chrome overhead using target monitor's DPI so client rect is 1:1 physical pixels
         #[link(name = "user32")]
         extern "system" {
             fn GetDpiForSystem() -> u32;
@@ -715,9 +727,29 @@ fn run_win32_window_loop(
                 dpi: u32,
             ) -> i32;
         }
+        #[link(name = "shcore")]
+        extern "system" {
+            fn GetDpiForMonitor(
+                hmonitor: *mut std::ffi::c_void,
+                dpi_type: i32,
+                dpi_x: *mut u32,
+                dpi_y: *mut u32,
+            ) -> i32;
+        }
         let init_dpi = {
-            let d = GetDpiForSystem();
-            if d >= 48 { d } else { 96 }
+            let mut dpi_x = 0u32;
+            let mut dpi_y = 0u32;
+            let hr = if !mon.is_invalid() {
+                GetDpiForMonitor(mon.0, 0, &mut dpi_x, &mut dpi_y)
+            } else {
+                -1
+            };
+            if hr == 0 && dpi_x >= 48 {
+                dpi_x
+            } else {
+                let d = GetDpiForSystem();
+                if d >= 48 { d } else { 96 }
+            }
         };
         let mut chrome_rc = RECT {
             left: 0,
@@ -2822,6 +2854,7 @@ mod tests {
                 capture_sys_keys: false,
                 show_perf_hud: false,
                 absolute_mouse: true,
+                target_monitor_hwnd: None,
             };
             let handle = spawn_stream_window(cfg, Arc::new(AtomicBool::new(false)), cbs)
                 .expect("spawn_stream_window");

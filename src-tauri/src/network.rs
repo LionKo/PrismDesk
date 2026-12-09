@@ -584,10 +584,11 @@ pub fn is_embedded_tun_active_sync() -> bool {
     query_embedded_tun_active_strict().unwrap_or(false)
 }
 
-/// Fast, non-blocking lookup of a peer's current connection type (`Direct` / `Derp` / etc.)
-/// from the running embedded `prismdesk-net` daemon, used to skip pre-connect Disco warmup
-/// when a direct P2P path is already active.
-pub fn query_peer_connection_type_sync(host_ip: &str) -> Option<ConnectionType> {
+/// Fast, non-blocking lookup of a peer's current `(connection_type, active)` state
+/// from the running embedded `prismdesk-net` daemon.
+/// `active` is `true` only when Tailscale reports recent traffic with the peer (within ~2m),
+/// preventing stale cached `CurAddr` entries from skipping pre-connect Disco NAT warmup.
+pub fn query_peer_link_state_sync(host_ip: &str) -> Option<(ConnectionType, bool)> {
     let target = host_ip.trim();
     if target.is_empty() || !is_net_daemon_running() {
         return None;
@@ -598,7 +599,7 @@ pub fn query_peer_connection_type_sync(host_ip: &str) -> Option<ConnectionType> 
         .peers
         .into_iter()
         .find(|p| p.tailscale_ip.eq_ignore_ascii_case(target))
-        .map(|p| p.connection_type)
+        .map(|p| (p.connection_type, p.active))
 }
 
 /// Synchronizes host inbound relay state (`tsnet -> 127.0.0.1:core-host`) whenever the embedded
@@ -896,6 +897,7 @@ fn query_direct_lan_status_sync(
         tailscale_ip: local_ip,
         os: "windows".to_string(),
         online: true,
+        active: true,
         connection_type: ConnectionType::Direct,
         relay: None,
         tailscale_rtt_ms: Some(0.0),
@@ -914,6 +916,7 @@ fn query_direct_lan_status_sync(
             tailscale_ip: entry.ip.clone(),
             os: "lan".to_string(),
             online: true,
+            active: true,
             connection_type: ConnectionType::Direct,
             relay: None,
             tailscale_rtt_ms: None,
@@ -1102,8 +1105,8 @@ pub fn ping_network_peer_sync(host_ip: &str) -> Result<PingResult, String> {
             })?;
             let output = tailscale::run_command_with_timeout(
                 &cli_path,
-                &["ping", "--c", "1", "--timeout", "2s", &validated],
-                Duration::from_secs(5),
+                &["ping", "--c", "3", "--timeout", "3s", &validated],
+                Duration::from_secs(8),
             )?;
             Ok(tailscale::parse_tailscale_ping_output(
                 &validated,

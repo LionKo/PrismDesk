@@ -372,7 +372,7 @@ impl GameStreamClient {
             https_port,
             identity,
             pinned_server_cert_der,
-            connect_timeout: Duration::from_secs(6),
+            connect_timeout: Duration::from_secs(10),
             io_timeout: Duration::from_secs(12),
         })
     }

@@ -34,6 +34,7 @@ type PeerSnapshot struct {
 	TailscaleIP     string   `json:"tailscale_ip"`
 	OS              string   `json:"os"`
 	Online          bool     `json:"online"`
+	Active          bool     `json:"active"`
 	ConnectionType  string   `json:"connection_type"`
 	Relay           *string  `json:"relay"`
 	TailscaleRTTMs  *float64 `json:"tailscale_rtt_ms"`
@@ -503,8 +504,10 @@ func toPeerSnapshot(p *ipnstate.PeerStatus, fallbackID string, isSelf bool, self
 		osName = "unknown"
 	}
 	online := p.Online
+	active := p.Active
 	if isSelf {
 		online = backendRunning
+		active = online
 	}
 	connType, relay := classifyPeer(p, isSelf, online)
 	var lastSeen *string
@@ -522,6 +525,7 @@ func toPeerSnapshot(p *ipnstate.PeerStatus, fallbackID string, isSelf bool, self
 		TailscaleIP:     ip,
 		OS:              osName,
 		Online:          online,
+		Active:          active,
 		ConnectionType:  connType,
 		Relay:           relay,
 		TailscaleRTTMs:  nil,
@@ -843,7 +847,7 @@ func (d *NetDaemon) PingPeer(ctx context.Context, target string) (PingPeerRespon
 		ctx,
 		ip,
 		3,
-		5*time.Second,
+		7*time.Second,
 		200*time.Millisecond,
 		func(pctx context.Context, target netip.Addr) (*ipnstate.PingResult, error) {
 			return lc.Ping(pctx, target, tailcfg.PingDisco)
@@ -904,8 +908,8 @@ func runMultiProbeDiscoPing(
 			break
 		}
 		perProbe := remaining
-		if attempt < maxProbes-1 && perProbe > 2500*time.Millisecond {
-			perProbe = 2500 * time.Millisecond
+		if attempt < maxProbes-1 && perProbe > 3500*time.Millisecond {
+			perProbe = 3500 * time.Millisecond
 		}
 		pctx, cancel := context.WithTimeout(ctx, perProbe)
 		pr, perr := pingFn(pctx, ip)

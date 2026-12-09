@@ -51,31 +51,34 @@ use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDR
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW,
-    GetWindowRect, KillTimer, LoadCursorW, MessageBoxW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, GWLP_USERDATA, GWL_STYLE, HCURSOR,
-    HWND_TOP,
-    IDC_ARROW, IDC_HAND, IDYES, MA_NOACTIVATE, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO,
-    MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SC_KEYMENU, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+    DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetWindow,
+    GetWindowLongPtrW, GetWindowRect, KillTimer, LoadCursorW, MessageBoxW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, GWLP_USERDATA,
+    GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_HWNDPREV, HCURSOR, HWND_TOP, IDC_ARROW, IDC_HAND,
+    IDYES, MA_NOACTIVATE, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MF_CHECKED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SC_KEYMENU, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
     TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WM_CAPTURECHANGED,
     WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_MOVE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
     WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
     WM_WINDOWPOSCHANGED, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WINDOW_EX_STYLE,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
 
 /// Win32 style constants exported for unit-testable anti-flicker invariants:
 /// - Main streaming window hosts a DXGI Flip-Discard swapchain and MUST NOT set `WS_CLIPCHILDREN`
 ///   or host `WS_CHILD` GDI windows (which fight Flip-Discard / DWM composition).
 /// - HUD overlay is an owned top-level `WS_POPUP` with `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`.
+/// - Fullscreen/windowed transitions on the owner streaming window MUST NOT set `SWP_NOOWNERZORDER`,
+///   otherwise Win32 lifts the owner above its owned `WS_POPUP` HUD and permanently hides the HUD.
 pub const HUD_POPUP_STYLE_BITS: u32 = 0x8000_0000; // WS_POPUP (NOT WS_CHILD 0x4000_0000)
 pub const HUD_POPUP_EX_STYLE_BITS: u32 = 0x0800_0000 | 0x0000_0080; // WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
 pub const STREAM_WINDOWED_STYLE_BITS: u32 = 0x00CF_0000 | 0x1000_0000; // WS_OVERLAPPEDWINDOW | WS_VISIBLE
 pub const STREAM_FULLSCREEN_STYLE_BITS: u32 = 0x8000_0000 | 0x1000_0000; // WS_POPUP | WS_VISIBLE
+pub const STREAM_FULLSCREEN_SWP_FLAGS_BITS: u32 = 0x0020; // SWP_FRAMECHANGED (MUST NOT include SWP_NOOWNERZORDER 0x0200)
 
 /// Context menu command IDs for the HUD `···` / right-click menu.
 #[cfg(windows)]
@@ -797,7 +800,7 @@ fn run_win32_window_loop(
         )
         .unwrap_or_default();
 
-        let mut hud_visible = false;
+        let hud_visible = false;
         if !hud_hwnd.0.is_null() {
             hud_hwnd_raw_slot.store(hud_hwnd.0 as isize, Ordering::Release);
             crate::hud::apply_hud_window_region(
@@ -807,8 +810,6 @@ fn run_win32_window_loop(
                 HudVisualState::Expanded,
                 dpi_scale,
             );
-            let _ = ShowWindow(hud_hwnd, SW_SHOWNOACTIVATE);
-            hud_visible = true;
         }
 
         let mut saved_rect = RECT::default();
@@ -882,6 +883,7 @@ fn run_win32_window_loop(
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(hwnd);
         let _ = InvalidateRect(hwnd, None, false);
+        sync_hud_window(hwnd, &mut *ctx_ptr, true);
         let _ = SetTimer(hwnd, HUD_TIMER_ID, HUD_TIMER_INTERVAL_MS, None);
 
         hwnd_raw_slot.store(hwnd.0 as isize, Ordering::Release);
@@ -925,7 +927,7 @@ unsafe fn toggle_borderless_fullscreen(hwnd: HWND, ctx: &mut WindowContext) {
                 r.top,
                 r.right - r.left,
                 r.bottom - r.top,
-                SWP_FRAMECHANGED | SWP_NOOWNERZORDER,
+                SWP_FRAMECHANGED,
             );
             ctx.is_fullscreen = true;
         }
@@ -943,7 +945,7 @@ unsafe fn toggle_borderless_fullscreen(hwnd: HWND, ctx: &mut WindowContext) {
             r.top,
             (r.right - r.left).max(960),
             (r.bottom - r.top).max(540),
-            SWP_FRAMECHANGED | SWP_NOOWNERZORDER,
+            SWP_FRAMECHANGED,
         );
         ctx.is_fullscreen = false;
     }
@@ -952,6 +954,52 @@ unsafe fn toggle_borderless_fullscreen(hwnd: HWND, ctx: &mut WindowContext) {
         h.is_fullscreen = ctx.is_fullscreen;
     }
     sync_hud_window(hwnd, ctx, true);
+}
+
+/// Returns `true` if the owned `hud` popup currently sits above `parent` in desktop Z-order.
+/// In the steady state `GetWindow(hud, GW_HWNDNEXT)` reaches `parent` on the very first hop.
+#[cfg(windows)]
+unsafe fn is_hud_above_parent(parent: HWND, hud: HWND) -> bool {
+    if parent.0.is_null() || hud.0.is_null() {
+        return false;
+    }
+    let mut cur = hud;
+    for _ in 0..64 {
+        match GetWindow(cur, GW_HWNDNEXT) {
+            Ok(next) if !next.0.is_null() => {
+                if next == parent {
+                    return true;
+                }
+                cur = next;
+            }
+            _ => break,
+        }
+    }
+    false
+}
+
+/// Computes the `hWndInsertAfter` target placing `hud` immediately above `parent` without
+/// jumping over unrelated windows that legitimately cover `parent` or entering `WS_EX_TOPMOST`.
+#[cfg(windows)]
+unsafe fn hud_insert_after_target(parent: HWND, hud: HWND) -> HWND {
+    let mut cur = parent;
+    for _ in 0..16 {
+        match GetWindow(cur, GW_HWNDPREV) {
+            Ok(prev) if !prev.0.is_null() => {
+                if prev == hud {
+                    cur = prev;
+                    continue;
+                }
+                let prev_ex = GetWindowLongPtrW(prev, GWL_EXSTYLE) as u32;
+                if (prev_ex & WS_EX_TOPMOST.0) != 0 {
+                    return HWND_TOP;
+                }
+                return prev;
+            }
+            _ => return HWND_TOP,
+        }
+    }
+    HWND_TOP
 }
 
 /// Synchronizes the owned `WS_POPUP` HUD window screen-space geometry, rounded clipping region,
@@ -1020,17 +1068,30 @@ unsafe fn sync_hud_window(parent: HWND, ctx: &mut WindowContext, force_geometry:
     ctx.last_hud_show_perf = show_perf;
     ctx.last_hud_display_count = display_count;
 
-    if rect_changed {
+    let needs_zorder = !is_hud_above_parent(parent, ctx.hud_hwnd);
+    if rect_changed || needs_zorder {
+        let mut swp_flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+        let insert_after = if needs_zorder {
+            hud_insert_after_target(parent, ctx.hud_hwnd)
+        } else {
+            swp_flags |= SWP_NOZORDER;
+            HWND_TOP
+        };
+        if !rect_changed {
+            swp_flags |= SWP_NOMOVE | SWP_NOSIZE;
+        }
         let _ = SetWindowPos(
             ctx.hud_hwnd,
-            HWND_TOP,
+            insert_after,
             sx,
             sy,
             w,
             h,
-            SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER,
+            swp_flags,
         );
-        ctx.last_hud_screen_rect = screen_rect;
+        if rect_changed {
+            ctx.last_hud_screen_rect = screen_rect;
+        }
     }
     if region_changed {
         crate::hud::apply_hud_window_region(ctx.hud_hwnd, w, h, visual, ctx.dpi_scale);
@@ -2519,6 +2580,8 @@ mod tests {
         const WS_CLIPCHILDREN_BIT: u32 = 0x0200_0000;
         const WS_EX_NOACTIVATE_BIT: u32 = 0x0800_0000;
         const WS_EX_TOOLWINDOW_BIT: u32 = 0x0000_0080;
+        const SWP_FRAMECHANGED_BIT: u32 = 0x0020;
+        const SWP_NOOWNERZORDER_BIT: u32 = 0x0200;
 
         // HUD must be an owned WS_POPUP (never WS_CHILD) so it never fights DXGI Flip-Discard
         assert_ne!(HUD_POPUP_STYLE_BITS & WS_POPUP_BIT, 0);
@@ -2529,6 +2592,11 @@ mod tests {
         // Parent streaming window must not set WS_CLIPCHILDREN (no child windows exist)
         assert_eq!(STREAM_WINDOWED_STYLE_BITS & WS_CLIPCHILDREN_BIT, 0);
         assert_eq!(STREAM_FULLSCREEN_STYLE_BITS & WS_CLIPCHILDREN_BIT, 0);
+
+        // Fullscreen/windowed SetWindowPos on owner window MUST NOT set SWP_NOOWNERZORDER
+        // (which leaves the owned WS_POPUP HUD buried behind the fullscreen streaming window).
+        assert_ne!(STREAM_FULLSCREEN_SWP_FLAGS_BITS & SWP_FRAMECHANGED_BIT, 0);
+        assert_eq!(STREAM_FULLSCREEN_SWP_FLAGS_BITS & SWP_NOOWNERZORDER_BIT, 0);
 
         #[cfg(windows)]
         {
@@ -2542,6 +2610,141 @@ mod tests {
                 (WS_OVERLAPPEDWINDOW | WS_VISIBLE).0
             );
             assert_eq!(STREAM_FULLSCREEN_STYLE_BITS, (WS_POPUP | WS_VISIBLE).0);
+            assert_eq!(STREAM_FULLSCREEN_SWP_FLAGS_BITS, SWP_FRAMECHANGED.0);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn owned_hud_popup_stays_above_stream_window_across_borderless_windowed_and_zorder_changes() {
+        use std::time::Duration;
+        use windows::Win32::Foundation::BOOL;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetClassNameW, GetWindowThreadProcessId, IsWindowVisible,
+        };
+
+        fn class_of(h: HWND) -> String {
+            let mut buf = [0u16; 256];
+            let n = unsafe { GetClassNameW(h, &mut buf) };
+            String::from_utf16_lossy(&buf[..n.max(0) as usize])
+        }
+
+        fn find_zorder_and_hud(stream_hwnd: HWND) -> (Option<usize>, Option<usize>, HWND) {
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(stream_hwnd, Some(&mut pid)) };
+
+            #[derive(Default)]
+            struct Collect {
+                pid: u32,
+                idx: usize,
+                stream_z: Option<usize>,
+                hud_z: Option<usize>,
+                hud_hwnd: isize,
+            }
+
+            unsafe extern "system" fn enum_cb(h: HWND, lp: LPARAM) -> BOOL {
+                let st = &mut *(lp.0 as *mut Collect);
+                let mut p = 0u32;
+                GetWindowThreadProcessId(h, Some(&mut p));
+                if p == st.pid {
+                    let cls = class_of(h);
+                    if cls == "PrismDeskNativeStreamWindow" {
+                        st.stream_z = Some(st.idx);
+                    } else if cls == "PrismDeskNativeHudPill" {
+                        st.hud_z = Some(st.idx);
+                        st.hud_hwnd = h.0 as isize;
+                    }
+                }
+                st.idx += 1;
+                BOOL(1)
+            }
+
+            let mut col = Collect {
+                pid,
+                ..Default::default()
+            };
+            unsafe {
+                let _ = EnumWindows(Some(enum_cb), LPARAM(&mut col as *mut Collect as isize));
+            }
+            (col.stream_z, col.hud_z, HWND(col.hud_hwnd as *mut _))
+        }
+
+        for (label, mode) in [
+            ("borderless", StreamWindowMode::Borderless),
+            ("windowed", StreamWindowMode::Windowed),
+        ] {
+            let cbs = StreamWindowCallbacks {
+                on_resize: Arc::new(|_, _| {}),
+                on_disconnect: Arc::new(|| {}),
+                on_toggle_privacy: Arc::new(|_| {}),
+                on_remote_lock: Arc::new(|| {}),
+                on_remote_shutdown: Arc::new(|| {}),
+                on_remote_sas: Arc::new(|| {}),
+                on_select_display: Arc::new(|_| {}),
+                on_refresh_displays: Arc::new(|| {}),
+                on_upload_files: Arc::new(|_| {}),
+                on_download_copied_files: Arc::new(|| {}),
+                log_fn: Arc::new(|_| {}),
+            };
+            let cfg = StreamWindowConfig {
+                title: format!("HUD Z-Order Test {label}"),
+                host_name: "TestHost".to_string(),
+                codec_label: "HEVC".to_string(),
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                window_mode: mode,
+                capture_sys_keys: false,
+                show_perf_hud: false,
+                absolute_mouse: true,
+            };
+            let handle = spawn_stream_window(cfg, Arc::new(AtomicBool::new(false)), cbs)
+                .expect("spawn_stream_window");
+            thread::sleep(Duration::from_millis(120));
+            let stream_hwnd = HWND(handle.hwnd_raw() as *mut _);
+
+            let (stream_z, hud_z, hud_hwnd) = find_zorder_and_hud(stream_hwnd);
+            assert!(!hud_hwnd.0.is_null(), "[{label}] HUD popup must exist");
+            assert!(
+                unsafe { IsWindowVisible(hud_hwnd).as_bool() },
+                "[{label}] HUD popup must be visible"
+            );
+            assert_eq!(
+                unsafe { GetWindowLongPtrW(hud_hwnd, GWL_EXSTYLE) as u32 } & WS_EX_TOPMOST.0,
+                0,
+                "[{label}] HUD popup must not become globally topmost"
+            );
+            assert!(
+                hud_z.unwrap() < stream_z.unwrap(),
+                "[{label}] HUD z ({hud_z:?}) must stay strictly above stream z ({stream_z:?})"
+            );
+            assert!(
+                unsafe { is_hud_above_parent(stream_hwnd, hud_hwnd) },
+                "[{label}] is_hud_above_parent must be true"
+            );
+
+            // Simulate an external Z-order disruption pushing owner above owned popup;
+            // WM_WINDOWPOSCHANGED -> sync_hud_window must self-heal HUD back above stream.
+            unsafe {
+                let _ = SetWindowPos(
+                    stream_hwnd,
+                    HWND_TOP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER,
+                );
+            }
+            thread::sleep(Duration::from_millis(80));
+            let (stream_z2, hud_z2, _) = find_zorder_and_hud(stream_hwnd);
+            assert!(
+                hud_z2.unwrap() < stream_z2.unwrap(),
+                "[{label}:heal] HUD z ({hud_z2:?}) must self-heal above stream z ({stream_z2:?})"
+            );
+
+            handle.request_close();
+            handle.join();
         }
     }
 }

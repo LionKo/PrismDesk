@@ -356,11 +356,15 @@ fn decide_connect_retry_action(
     ConnectFailureAction::Fail
 }
 
+/// Returns `true` when we should run a bounded Disco warmup probe before opening TCP/mTLS
+/// to a Tailscale peer. Skips ONLY when the peer is already confirmed both `Direct` AND
+/// recently `active` (WireGuard traffic within ~2m), so idle peers with stale cached `CurAddr`
+/// endpoints always wake up DERP / punch NAT before `TcpStream::connect_timeout`.
 fn should_run_preconnect_disco_warmup(
     is_ts_peer: bool,
-    known_conn_type: Option<ConnectionType>,
+    known_link: Option<(ConnectionType, bool)>,
 ) -> bool {
-    is_ts_peer && known_conn_type != Some(ConnectionType::Direct)
+    is_ts_peer && known_link != Some((ConnectionType::Direct, true))
 }
 
 fn should_retry_with_autopair(err: &str) -> bool {
@@ -795,6 +799,42 @@ async fn connect_native_session_inner(options: StreamLaunchOptions) -> Result<Ac
         options.host_name.trim().to_string()
     };
 
+    // For idle or DERP-relayed Tailscale peers, trigger a bounded Disco warmup BEFORE
+    // autopair or /serverinfo TCP connect so cross-region DERP wakeups and NAT hole-punching
+    // complete instead of timing out TCP SYN on stale cached endpoints.
+    // Already-active direct peers (Direct + active=true) skip with zero added latency;
+    // hot peers that do probe return on the first pong in ~5ms.
+    if is_ts_peer {
+        let probe_ip = host_ip.clone();
+        let known_link = tokio::task::spawn_blocking(move || {
+            crate::network::query_peer_link_state_sync(&probe_ip)
+        })
+        .await
+        .ok()
+        .flatten();
+        if should_run_preconnect_disco_warmup(is_ts_peer, known_link) {
+            let warm_ip = host_ip.clone();
+            let warmup_res = tokio::time::timeout(
+                Duration::from_secs(8),
+                tokio::task::spawn_blocking(move || {
+                    crate::network::ping_network_peer_sync(&warm_ip)
+                }),
+            )
+            .await;
+            if let Ok(Ok(Ok(ping))) = warmup_res {
+                logger::log_entry(
+                    LogLevel::Info,
+                    LogComponent::Client,
+                    "prismdesk::native_client",
+                    format!(
+                        "连接前 Tailscale Disco 预热 {} 完成: reachable={}, type={:?}, rtt_ms={:?}",
+                        host_ip, ping.reachable, ping.connection_type, ping.tailscale_rtt_ms
+                    ),
+                );
+            }
+        }
+    }
+
     let mut did_autopair = false;
     if !has_valid_pair && is_ts_peer {
         logger::log_entry(
@@ -833,40 +873,6 @@ async fn connect_native_session_inner(options: StreamLaunchOptions) -> Result<Ac
     } else {
         "direct".to_string()
     };
-
-    // For cold Tailscale peers still on DERP (or unknown), trigger a brief bounded Disco warmup
-    // BEFORE launching high-bitrate video streaming so NAT hole-punching finishes instead of
-    // saturating a high-latency DERP relay with 80+ Mbps UDP traffic.
-    if is_ts_peer {
-        let probe_ip = host_ip.clone();
-        let known_conn_type = tokio::task::spawn_blocking(move || {
-            crate::network::query_peer_connection_type_sync(&probe_ip)
-        })
-        .await
-        .ok()
-        .flatten();
-        if should_run_preconnect_disco_warmup(is_ts_peer, known_conn_type) {
-            let warm_ip = host_ip.clone();
-            let warmup_res = tokio::time::timeout(
-                Duration::from_secs(3),
-                tokio::task::spawn_blocking(move || {
-                    crate::network::ping_network_peer_sync(&warm_ip)
-                }),
-            )
-            .await;
-            if let Ok(Ok(Ok(ping))) = warmup_res {
-                logger::log_entry(
-                    LogLevel::Info,
-                    LogComponent::Client,
-                    "prismdesk::native_client",
-                    format!(
-                        "连接前 Tailscale Disco 预热 {} 完成: reachable={}, type={:?}, rtt_ms={:?}",
-                        host_ip, ping.reachable, ping.connection_type, ping.tailscale_rtt_ms
-                    ),
-                );
-            }
-        }
-    }
 
     let mut req = NativeConnectRequest {
         host_ip: endpoint.transport_host.clone(),
@@ -938,7 +944,7 @@ async fn connect_native_session_inner(options: StreamLaunchOptions) -> Result<Ac
             if is_ts_peer {
                 let warmup_ip = host_ip.clone();
                 let warmup_res = tokio::time::timeout(
-                    Duration::from_secs(3),
+                    Duration::from_secs(8),
                     tokio::task::spawn_blocking(move || {
                         crate::network::ping_network_peer_sync(&warmup_ip)
                     }),
@@ -2031,24 +2037,34 @@ mod tests {
     }
 
     #[test]
-    fn preconnect_disco_warmup_skips_direct_peers_and_warms_cold_tailscale_peers() {
+    fn preconnect_disco_warmup_skips_active_direct_peers_and_warms_idle_or_derp_peers() {
         assert!(!should_run_preconnect_disco_warmup(false, None));
         assert!(!should_run_preconnect_disco_warmup(
             false,
-            Some(ConnectionType::Derp)
+            Some((ConnectionType::Derp, false))
         ));
+        // Only genuinely active direct peers skip pre-connect warmup
         assert!(!should_run_preconnect_disco_warmup(
             true,
-            Some(ConnectionType::Direct)
+            Some((ConnectionType::Direct, true))
+        ));
+        // Idle peers with a stale cached CurAddr (Direct + active=false) MUST still warm up
+        assert!(should_run_preconnect_disco_warmup(
+            true,
+            Some((ConnectionType::Direct, false))
         ));
         assert!(should_run_preconnect_disco_warmup(true, None));
         assert!(should_run_preconnect_disco_warmup(
             true,
-            Some(ConnectionType::Derp)
+            Some((ConnectionType::Derp, true))
         ));
         assert!(should_run_preconnect_disco_warmup(
             true,
-            Some(ConnectionType::Unknown)
+            Some((ConnectionType::Derp, false))
+        ));
+        assert!(should_run_preconnect_disco_warmup(
+            true,
+            Some((ConnectionType::Unknown, false))
         ));
     }
 }

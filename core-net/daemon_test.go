@@ -638,3 +638,26 @@ func TestRunMultiProbeDiscoPingShortCircuitsOnDirect(t *testing.T) {
 		t.Fatalf("expected direct recovery on probe 2, calls=%d res=%+v", calls, res4)
 	}
 }
+
+func TestToPeerSnapshotPropagatesActiveFlagForIdleCachedDirectPeers(t *testing.T) {
+	idleDirect := &ipnstate.PeerStatus{
+		ID:           "peer-idle",
+		HostName:     "prismdesk-knight",
+		TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.106.7.106")},
+		Online:       true,
+		Active:       false,
+		CurAddr:      "14.145.59.124:36919",
+		Relay:        "sin",
+	}
+	snapIdle := toPeerSnapshot(idleDirect, "fallback", false, 1, false)
+	if snapIdle.ConnectionType != "direct" || snapIdle.Active {
+		t.Fatalf("expected idle peer with stale CurAddr to report direct + active=false, got %+v", snapIdle)
+	}
+
+	hotDirect := *idleDirect
+	hotDirect.Active = true
+	snapHot := toPeerSnapshot(&hotDirect, "fallback", false, 1, false)
+	if snapHot.ConnectionType != "direct" || !snapHot.Active {
+		t.Fatalf("expected hot peer to report direct + active=true, got %+v", snapHot)
+	}
+}

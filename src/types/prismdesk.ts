@@ -38,6 +38,7 @@ export interface TailscalePeer {
   tailscale_ip: string;
   os: string;
   online: boolean;
+  active?: boolean;
   connection_type: ConnectionType;
   relay: string | null;
   tailscale_rtt_ms: number | null;

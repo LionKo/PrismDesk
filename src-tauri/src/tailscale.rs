@@ -518,6 +518,10 @@ fn parse_peer_node(
         .get("Online")
         .and_then(|v| v.as_bool())
         .unwrap_or(is_self && backend_running);
+    let active = node
+        .get("Active")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(is_self && online);
 
     let (connection_type, relay) = classify_peer_connection(node, is_self, online);
     let taildrop_capable = is_taildrop_capable(node, is_self, online, self_user_id);
@@ -534,6 +538,7 @@ fn parse_peer_node(
         tailscale_ip,
         os,
         online,
+        active,
         connection_type,
         relay,
         tailscale_rtt_ms: None,

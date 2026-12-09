@@ -1,6 +1,6 @@
 [package]
 name = "prismdesk-host"
-version = "0.1.9"
+version = "0.1.10"
 description = "PrismDesk Unified Headless Host Engine (PrismDeskService) & Integrated SudoVDA Manager"
 authors = ["PrismDesk Contributors"]
 license = "GPL-3.0-only"

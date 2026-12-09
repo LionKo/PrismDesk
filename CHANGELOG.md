@@ -4,6 +4,18 @@
 
 ---
 
+## [v0.1.10] — 2026-12-09
+
+### 修复
+- **修复无边框全屏及全屏切换后顶部悬浮状态栏（HUD）不可见的问题 (`core-client/src/window.rs`)**：
+  - 移除 `toggle_borderless_fullscreen` 中 `SetWindowPos` 的 `SWP_NOOWNERZORDER` 标志，避免主串流窗口在进入或退出无边框全屏时将 owned `WS_POPUP` 状态栏压到窗口背后。
+  - 在 `sync_hud_window` 中新增 `is_hud_above_parent` 与 `hud_insert_after_target` Z-order 自愈逻辑：当状态栏落到主窗口下方时自动恢复至主窗口正上方，同时保持非全局置顶（不遮挡其他前台应用）。
+  - 调整串流窗口初始化顺序，确保完成 `GWLP_USERDATA` 绑定、全屏布局与前景激活后再显示状态栏，并补充 `Borderless` / `Windowed` 实测 Z-order 回归测试。
+- **修复空闲 Tailscale 节点首次远控连接超时与 Disco 预热跳过问题 (`core-net/manager.go`, `core-net/daemon_test.go`, `src-tauri/src/native_client.rs`, `network.rs`, `tailscale.rs`, `models.rs`, `core-client/src/gamestream.rs`, `src/types/prismdesk.ts`)**：
+  - 透传 Tailscale 节点 `active` 活跃状态，仅对同时满足 `Direct` 且 `active=true` 的热节点跳过连接前 Disco 预热；针对存在陈旧缓存 `CurAddr` 的空闲节点提前完成 DERP 唤醒与 NAT 打洞，并将 GameStream TCP 连接与多探针 Disco 超时放宽至更稳健的窗口。
+
+---
+
 ## [v0.1.9] — 2026-12-09
 
 ### 新增

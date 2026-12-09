@@ -65,6 +65,8 @@ pub struct TailscalePeer {
     pub tailscale_ip: String,
     pub os: String,
     pub online: bool,
+    #[serde(default)]
+    pub active: bool,
     pub connection_type: ConnectionType,
     pub relay: Option<String>,
     pub tailscale_rtt_ms: Option<f64>,

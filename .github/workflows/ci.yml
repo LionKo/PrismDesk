@@ -76,7 +76,14 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: core-net/go.mod
+          cache: true
           cache-dependency-path: core-net/go.sum
+
+      - name: Cache signed Wintun DLL (0.14.1)
+        uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/PrismDesk-Toolchain/wintun
+          key: wintun-0.14.1-amd64
 
       - name: Configure gnullvm + LLVM-MinGW build environment
         run: |
@@ -97,6 +104,9 @@ jobs:
 
       - name: Rust build cache
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-gnullvm"
+          cache-targets: true
 
       - name: Run Rust workspace unit & integration tests
         run: |

@@ -15,8 +15,8 @@ permissions:
   contents: write
 
 jobs:
-  build-and-release:
-    name: Build Windows x64 Installer & Publish Release
+  build-core-net:
+    name: Build Embedded Network Engine (Go tsnet)
     runs-on: windows-latest
     defaults:
       run:
@@ -25,20 +25,45 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Resolve release version
-        id: ver
+      - name: Setup Go (for embedded core-net tsnet engine)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: core-net/go.mod
+          cache: true
+          cache-dependency-path: core-net/go.sum
+
+      - name: Cache signed Wintun DLL (0.14.1)
+        uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/PrismDesk-Toolchain/wintun
+          key: wintun-0.14.1-amd64
+
+      - name: Build prismdesk-net.exe and stage signed wintun.dll
         run: |
-          if ("${{ github.ref_type }}" -eq "tag") {
-            $tag = "${{ github.ref_name }}"
-            $version = $tag.TrimStart('v')
-          } else {
-            $version = "${{ inputs.version }}"
-            if ([string]::IsNullOrWhiteSpace($version)) { $version = "0.1.0" }
-            $tag = "v$version"
-          }
-          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          Write-Host "Resolved release tag=$tag version=$version"
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File core-net/build.ps1
+          Get-Item `
+            "core-net/prismdesk-net.exe", `
+            "core-net/wintun.dll" | Format-Table Name, Length
+
+      - name: Upload core-net binaries artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: prismdesk-core-net-binaries
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            core-net/prismdesk-net.exe
+            core-net/wintun.dll
+
+  build-rust:
+    name: Build Frontend & Native Rust Binaries (Windows x64 gnullvm)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -46,8 +71,10 @@ jobs:
           node-version: 22
           cache: npm
 
-      - name: Install frontend dependencies
-        run: npm ci
+      - name: Install frontend dependencies & build Vite bundle
+        run: |
+          npm ci
+          npm run build
 
       - name: Cache portable LLVM-MinGW (ucrt-x86_64)
         id: cache-llvm-mingw
@@ -89,12 +116,6 @@ jobs:
         with:
           toolchain: stable-x86_64-pc-windows-gnullvm
 
-      - name: Setup Go (for embedded core-net tsnet engine)
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: core-net/go.mod
-          cache-dependency-path: core-net/go.sum
-
       - name: Configure gnullvm + LLVM-MinGW build environment
         run: |
           $bin = Join-Path $env:RUNNER_TEMP 'llvm-mingw\bin'
@@ -114,16 +135,79 @@ jobs:
 
       - name: Rust build cache
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "release-gnullvm"
+          cache-targets: true
+          save-if: ${{ github.ref_type == 'tag' || github.ref == 'refs/heads/main' }}
 
-      - name: Build release prismdesk.exe, prismdesk-service.exe, and prismdesk-net.exe
+      - name: Build release prismdesk.exe and prismdesk-service.exe in a single Cargo graph
         run: |
-          npm run tauri build -- --no-bundle
-          cargo build --release -p prismdesk-host --bin prismdesk-service
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File core-net/build.ps1
+          cargo build --release --target x86_64-pc-windows-gnullvm `
+            -p prismdesk -p prismdesk-host `
+            --bin prismdesk --bin prismdesk-service `
+            --features tauri/custom-protocol
           Get-Item `
             "target/x86_64-pc-windows-gnullvm/release/prismdesk.exe", `
             "target/x86_64-pc-windows-gnullvm/release/prismdesk-service.exe", `
-            "core-net/prismdesk-net.exe" | Format-Table Name, Length
+            "target/x86_64-pc-windows-gnullvm/release/WebView2Loader.dll" | Format-Table Name, Length
+
+      - name: Upload Rust binaries artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: prismdesk-rust-binaries
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            target/x86_64-pc-windows-gnullvm/release/prismdesk.exe
+            target/x86_64-pc-windows-gnullvm/release/prismdesk-service.exe
+            target/x86_64-pc-windows-gnullvm/release/WebView2Loader.dll
+
+  package-and-release:
+    name: Package NSIS Installer & Publish Release
+    needs: [build-core-net, build-rust]
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: ver
+        run: |
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $tag = "${{ github.ref_name }}"
+            $version = $tag.TrimStart('v')
+          } else {
+            $version = "${{ inputs.version }}"
+            if ([string]::IsNullOrWhiteSpace($version)) { $version = "0.1.0" }
+            $tag = "v$version"
+          }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Resolved release tag=$tag version=$version"
+
+      - name: Download Rust binaries artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: prismdesk-rust-binaries
+          path: target/x86_64-pc-windows-gnullvm/release
+
+      - name: Download core-net binaries artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: prismdesk-core-net-binaries
+          path: core-net
+
+      - name: Verify downloaded artifacts
+        run: |
+          Get-Item `
+            "target/x86_64-pc-windows-gnullvm/release/prismdesk.exe", `
+            "target/x86_64-pc-windows-gnullvm/release/prismdesk-service.exe", `
+            "target/x86_64-pc-windows-gnullvm/release/WebView2Loader.dll", `
+            "core-net/prismdesk-net.exe", `
+            "core-net/wintun.dll" | Format-Table Name, Length
 
       - name: Install NSIS (makensis)
         run: |

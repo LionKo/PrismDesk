@@ -106,9 +106,15 @@ const HUD_MENU_PERF_HUD: u32 = 4011;
 #[cfg(windows)]
 const HUD_MENU_REFRESH_DISPLAYS: u32 = 4012;
 #[cfg(windows)]
+const HUD_MENU_ADD_VIRTUAL_DISPLAY: u32 = 4013;
+#[cfg(windows)]
 const HUD_MENU_DISPLAY_BASE: u32 = 4100;
 #[cfg(windows)]
 const HUD_MENU_DISPLAY_MAX: u32 = 4132;
+#[cfg(windows)]
+const HUD_MENU_REMOVE_VIRTUAL_BASE: u32 = 4150;
+#[cfg(windows)]
+const HUD_MENU_REMOVE_VIRTUAL_MAX: u32 = 4182;
 
 /// Win32 message IDs not exported in all windows crate versions.
 #[cfg(windows)]
@@ -152,6 +158,8 @@ pub struct StreamWindowCallbacks {
     pub on_remote_sas: Arc<dyn Fn() + Send + Sync>,
     pub on_select_display: Arc<dyn Fn(String) + Send + Sync>,
     pub on_refresh_displays: Arc<dyn Fn() + Send + Sync>,
+    pub on_add_virtual_display: Arc<dyn Fn() + Send + Sync>,
+    pub on_remove_virtual_display: Arc<dyn Fn(String) + Send + Sync>,
     pub on_upload_files: Arc<dyn Fn(Vec<PathBuf>) + Send + Sync>,
     pub on_download_copied_files: Arc<dyn Fn() + Send + Sync>,
     pub log_fn: Arc<dyn Fn(&str) + Send + Sync>,
@@ -329,6 +337,7 @@ impl StreamWindowHandle {
         &self,
         active_output: Option<String>,
         displays: Vec<RemoteDisplayInfo>,
+        can_add_virtual: bool,
     ) {
         let items = build_hud_display_items(active_output.as_deref(), &displays);
         if let Ok(mut slot) = self.remote_displays.lock() {
@@ -336,13 +345,18 @@ impl StreamWindowHandle {
         }
         if let Ok(mut h) = self.hud_state.lock() {
             let prev_empty = h.displays.is_empty();
+            let prev_len = h.displays.len();
             let prev_active = h.active_display().map(|d| d.output_name.clone());
             let next_active = items
                 .iter()
                 .find(|d| d.is_active)
                 .map(|d| d.output_name.clone());
+            h.can_add_virtual = can_add_virtual;
             h.set_displays(items);
-            if prev_empty || (next_active.is_some() && next_active != prev_active) {
+            if prev_empty
+                || h.displays.len() != prev_len
+                || (next_active.is_some() && next_active != prev_active)
+            {
                 let now_ms = self.created_at.elapsed().as_millis() as u64;
                 h.peek_for_feedback(now_ms);
             }
@@ -444,6 +458,7 @@ fn build_hud_display_items(
                 is_virtual: d.is_virtual_display,
                 is_primary: d.is_primary,
                 is_active,
+                is_removable_virtual: d.is_removable_virtual,
             }
         })
         .collect();
@@ -1261,15 +1276,21 @@ unsafe fn show_display_switcher_menu(
     screen_y: i32,
 ) {
     let now_ms = ctx.now_ms();
-    let displays_snapshot = if let Ok(mut s) = ctx.hud.lock() {
+    let (displays_snapshot, can_add_virtual) = if let Ok(mut s) = ctx.hud.lock() {
         s.set_menu_open(true, now_ms);
-        s.displays.clone()
+        (s.displays.clone(), s.can_add_virtual)
     } else {
-        Vec::new()
+        (Vec::new(), false)
     };
 
     sync_hud_window(parent, ctx, false);
     let _ = InvalidateRect(hud_hwnd, None, false);
+
+    let removable_displays: Vec<HudDisplayItem> = displays_snapshot
+        .iter()
+        .filter(|d| d.is_removable_virtual)
+        .cloned()
+        .collect();
 
     let selected_cmd = if let Ok(hmenu) = CreatePopupMenu() {
         for (i, d) in displays_snapshot.iter().take(32).enumerate() {
@@ -1282,6 +1303,32 @@ unsafe fn show_display_switcher_menu(
             );
         }
         if !displays_snapshot.is_empty() {
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+        }
+        if can_add_virtual {
+            let lbl_add = to_wide_null("+ 新增虚拟扩展屏");
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                HUD_MENU_ADD_VIRTUAL_DISPLAY as usize,
+                PCWSTR(lbl_add.as_ptr()),
+            );
+        }
+        for (i, d) in removable_displays.iter().take(32).enumerate() {
+            let lbl_rem = to_wide_null(&format!(
+                "移除虚拟扩展屏 ({} · {}×{})",
+                d.compact_tab_label(displays_snapshot.len()),
+                d.width,
+                d.height
+            ));
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                (HUD_MENU_REMOVE_VIRTUAL_BASE + i as u32) as usize,
+                PCWSTR(lbl_rem.as_ptr()),
+            );
+        }
+        if can_add_virtual || !removable_displays.is_empty() {
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
         }
         let lbl_refresh = to_wide_null("刷新显示器列表");
@@ -1318,6 +1365,27 @@ unsafe fn show_display_switcher_menu(
             let idx = (cmd - HUD_MENU_DISPLAY_BASE) as usize;
             if let Some(d) = displays_snapshot.get(idx) {
                 trigger_display_switch(parent, hud_hwnd, ctx, d);
+            }
+        }
+        HUD_MENU_ADD_VIRTUAL_DISPLAY => {
+            if let Ok(mut s) = ctx.hud.lock() {
+                s.set_action_feedback("新增扩展屏", false, after_ms);
+                s.peek_for_feedback(after_ms);
+            }
+            sync_hud_window(parent, ctx, false);
+            let _ = InvalidateRect(hud_hwnd, None, false);
+            (ctx.callbacks.on_add_virtual_display)();
+        }
+        cmd if (HUD_MENU_REMOVE_VIRTUAL_BASE..HUD_MENU_REMOVE_VIRTUAL_MAX).contains(&cmd) => {
+            let idx = (cmd - HUD_MENU_REMOVE_VIRTUAL_BASE) as usize;
+            if let Some(d) = removable_displays.get(idx) {
+                if let Ok(mut s) = ctx.hud.lock() {
+                    s.set_action_feedback("移除扩展屏", false, after_ms);
+                    s.peek_for_feedback(after_ms);
+                }
+                sync_hud_window(parent, ctx, false);
+                let _ = InvalidateRect(hud_hwnd, None, false);
+                (ctx.callbacks.on_remove_virtual_display)(d.output_name.clone());
             }
         }
         HUD_MENU_REFRESH_DISPLAYS => {
@@ -1658,16 +1726,18 @@ unsafe fn show_hud_context_menu(
     screen_y: i32,
 ) {
     let now_ms = ctx.now_ms();
-    let (is_pinned, capture_sys_keys, show_perf_hud) = if let Ok(mut s) = ctx.hud.lock() {
-        s.set_menu_open(true, now_ms);
-        (
-            s.mode == HudVisibilityMode::Pinned,
-            s.capture_sys_keys,
-            s.show_perf_hud,
-        )
-    } else {
-        (false, ctx.input.capture_sys_keys, false)
-    };
+    let (is_pinned, capture_sys_keys, show_perf_hud, can_add_virtual) =
+        if let Ok(mut s) = ctx.hud.lock() {
+            s.set_menu_open(true, now_ms);
+            (
+                s.mode == HudVisibilityMode::Pinned,
+                s.capture_sys_keys,
+                s.show_perf_hud,
+                s.can_add_virtual,
+            )
+        } else {
+            (false, ctx.input.capture_sys_keys, false, false)
+        };
     let clipboard_on = ctx.clipboard_sync_enabled.load(Ordering::Acquire);
     let local_ime_on = ctx.local_ime_mode;
     let (active_display, displays_snapshot) = ctx
@@ -1675,17 +1745,22 @@ unsafe fn show_hud_context_menu(
         .lock()
         .map(|g| g.clone())
         .unwrap_or_else(|_| (None, Vec::new()));
+    let hud_displays_snapshot = build_hud_display_items(
+        active_display.as_deref(),
+        &displays_snapshot,
+    );
+    let removable_displays: Vec<HudDisplayItem> = hud_displays_snapshot
+        .iter()
+        .filter(|d| d.is_removable_virtual)
+        .cloned()
+        .collect();
 
     sync_hud_window(parent, ctx, false);
     let _ = InvalidateRect(hud_hwnd, None, false);
 
     let selected_cmd = if let Ok(hmenu) = CreatePopupMenu() {
-        // Multi-display submenu (shown when host advertises attached outputs)
-        let hud_displays_snapshot = build_hud_display_items(
-            active_display.as_deref(),
-            &displays_snapshot,
-        );
-        if !hud_displays_snapshot.is_empty() {
+        // Multi-display submenu (shown when host advertises attached outputs or virtual display support)
+        if !hud_displays_snapshot.is_empty() || can_add_virtual {
             if let Ok(sub) = CreatePopupMenu() {
                 for (i, d) in hud_displays_snapshot.iter().take(32).enumerate() {
                     let label = to_wide_null(&d.detailed_menu_label());
@@ -1696,7 +1771,35 @@ unsafe fn show_hud_context_menu(
                         PCWSTR(label.as_ptr()),
                     );
                 }
-                let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
+                if !hud_displays_snapshot.is_empty() {
+                    let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
+                }
+                if can_add_virtual {
+                    let lbl_add = to_wide_null("+ 新增虚拟扩展屏");
+                    let _ = AppendMenuW(
+                        sub,
+                        MF_STRING,
+                        HUD_MENU_ADD_VIRTUAL_DISPLAY as usize,
+                        PCWSTR(lbl_add.as_ptr()),
+                    );
+                }
+                for (i, d) in removable_displays.iter().take(32).enumerate() {
+                    let lbl_rem = to_wide_null(&format!(
+                        "移除虚拟扩展屏 ({} · {}×{})",
+                        d.compact_tab_label(hud_displays_snapshot.len()),
+                        d.width,
+                        d.height
+                    ));
+                    let _ = AppendMenuW(
+                        sub,
+                        MF_STRING,
+                        (HUD_MENU_REMOVE_VIRTUAL_BASE + i as u32) as usize,
+                        PCWSTR(lbl_rem.as_ptr()),
+                    );
+                }
+                if can_add_virtual || !removable_displays.is_empty() {
+                    let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
+                }
                 let lbl_refresh = to_wide_null("刷新显示器列表");
                 let _ = AppendMenuW(
                     sub,
@@ -1820,9 +1923,29 @@ unsafe fn show_hud_context_menu(
     match selected_cmd {
         cmd if (HUD_MENU_DISPLAY_BASE..HUD_MENU_DISPLAY_MAX).contains(&cmd) => {
             let idx = (cmd - HUD_MENU_DISPLAY_BASE) as usize;
-            let hud_items = build_hud_display_items(active_display.as_deref(), &displays_snapshot);
-            if let Some(d) = hud_items.get(idx) {
+            if let Some(d) = hud_displays_snapshot.get(idx) {
                 trigger_display_switch(parent, hud_hwnd, ctx, d);
+            }
+        }
+        HUD_MENU_ADD_VIRTUAL_DISPLAY => {
+            if let Ok(mut s) = ctx.hud.lock() {
+                s.set_action_feedback("新增扩展屏", false, after_ms);
+                s.peek_for_feedback(after_ms);
+            }
+            sync_hud_window(parent, ctx, false);
+            let _ = InvalidateRect(hud_hwnd, None, false);
+            (ctx.callbacks.on_add_virtual_display)();
+        }
+        cmd if (HUD_MENU_REMOVE_VIRTUAL_BASE..HUD_MENU_REMOVE_VIRTUAL_MAX).contains(&cmd) => {
+            let idx = (cmd - HUD_MENU_REMOVE_VIRTUAL_BASE) as usize;
+            if let Some(d) = removable_displays.get(idx) {
+                if let Ok(mut s) = ctx.hud.lock() {
+                    s.set_action_feedback("移除扩展屏", false, after_ms);
+                    s.peek_for_feedback(after_ms);
+                }
+                sync_hud_window(parent, ctx, false);
+                let _ = InvalidateRect(hud_hwnd, None, false);
+                (ctx.callbacks.on_remove_virtual_display)(d.output_name.clone());
             }
         }
         HUD_MENU_REFRESH_DISPLAYS => {
@@ -2682,6 +2805,8 @@ mod tests {
                 on_remote_sas: Arc::new(|| {}),
                 on_select_display: Arc::new(|_| {}),
                 on_refresh_displays: Arc::new(|| {}),
+                on_add_virtual_display: Arc::new(|| {}),
+                on_remove_virtual_display: Arc::new(|_| {}),
                 on_upload_files: Arc::new(|_| {}),
                 on_download_copied_files: Arc::new(|| {}),
                 log_fn: Arc::new(|_| {}),

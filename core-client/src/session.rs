@@ -812,6 +812,23 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
     let refresh_disp_identity = gs.identity.clone();
     let refresh_disp_pinned_cert = req.pinned_server_cert_pem.clone();
 
+    let add_vdisp_in_flight = Arc::new(AtomicBool::new(false));
+    let add_vdisp_host_ip = req.host_ip.clone();
+    let add_vdisp_host_name = req.host_name.clone();
+    let add_vdisp_https_port = gs.https_port;
+    let add_vdisp_identity = gs.identity.clone();
+    let add_vdisp_pinned_cert = req.pinned_server_cert_pem.clone();
+    let add_vdisp_width = req.width;
+    let add_vdisp_height = req.height;
+    let add_vdisp_fps = req.fps;
+
+    let rem_vdisp_in_flight = Arc::new(AtomicBool::new(false));
+    let rem_vdisp_host_ip = req.host_ip.clone();
+    let rem_vdisp_host_name = req.host_name.clone();
+    let rem_vdisp_https_port = gs.https_port;
+    let rem_vdisp_identity = gs.identity.clone();
+    let rem_vdisp_pinned_cert = req.pinned_server_cert_pem.clone();
+
     let upload_in_flight = Arc::new(AtomicBool::new(false));
     let upload_host_ip = req.host_ip.clone();
     let upload_host_name = req.host_name.clone();
@@ -946,6 +963,7 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
                                         sess.window.update_remote_displays(
                                             disp_resp.active_output,
                                             disp_resp.displays,
+                                            disp_resp.can_add_virtual,
                                         );
                                     }
                                 }
@@ -1162,7 +1180,11 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
                                 if let Ok(active) = active_session_slot().lock() {
                                     if let Some(sess) = active.as_ref() {
                                         sess.window
-                                            .update_remote_displays(resp.active_output, resp.displays);
+                                            .update_remote_displays(
+                                                resp.active_output,
+                                                resp.displays,
+                                                resp.can_add_virtual,
+                                            );
                                         sess.window
                                             .show_action_feedback(&switched_label, false);
                                     }
@@ -1210,6 +1232,7 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
                                         sess.window.update_remote_displays(
                                             resp.active_output,
                                             resp.displays,
+                                            resp.can_add_virtual,
                                         );
                                         sess.window.show_action_feedback(
                                             &format!("{count}块屏"),
@@ -1223,6 +1246,124 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
                                 if let Ok(active) = active_session_slot().lock() {
                                     if let Some(sess) = active.as_ref() {
                                         sess.window.show_action_feedback("刷新失败", true);
+                                    }
+                                }
+                            }
+                        }
+                        in_flight.store(false, Ordering::Release);
+                    })
+                    .ok();
+            }),
+            on_add_virtual_display: Arc::new(move || {
+                if add_vdisp_in_flight.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                let in_flight = add_vdisp_in_flight.clone();
+                let host_ip = add_vdisp_host_ip.clone();
+                let host_name = add_vdisp_host_name.clone();
+                let identity = add_vdisp_identity.clone();
+                let pinned_cert = add_vdisp_pinned_cert.clone();
+                let https_port = add_vdisp_https_port;
+
+                thread::Builder::new()
+                    .name("prismdesk-hud-add-virtual-display".to_string())
+                    .spawn(move || {
+                        match crate::gamestream::add_remote_virtual_display(
+                            &host_ip,
+                            https_port,
+                            &identity,
+                            pinned_cert.as_deref(),
+                            add_vdisp_width,
+                            add_vdisp_height,
+                            add_vdisp_fps,
+                        ) {
+                            Ok(resp) => {
+                                let total = resp.displays.len();
+                                emit_log(
+                                    "info",
+                                    format!(
+                                        "已在 {host_name} 新增虚拟扩展屏 {:?}（当前共 {total} 块屏）",
+                                        resp.added_output
+                                    ),
+                                );
+                                if let Ok(active) = active_session_slot().lock() {
+                                    if let Some(sess) = active.as_ref() {
+                                        sess.window.update_remote_displays(
+                                            resp.active_output,
+                                            resp.displays,
+                                            resp.can_add_virtual,
+                                        );
+                                        sess.window.show_action_feedback(
+                                            &format!("已加扩展屏({total}屏)"),
+                                            false,
+                                        );
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                emit_log(
+                                    "warn",
+                                    format!("在 {host_name} 新增虚拟扩展屏失败: {err}"),
+                                );
+                                if let Ok(active) = active_session_slot().lock() {
+                                    if let Some(sess) = active.as_ref() {
+                                        sess.window.show_action_feedback("新增失败", true);
+                                    }
+                                }
+                            }
+                        }
+                        in_flight.store(false, Ordering::Release);
+                    })
+                    .ok();
+            }),
+            on_remove_virtual_display: Arc::new(move |output_name: String| {
+                if rem_vdisp_in_flight.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                let in_flight = rem_vdisp_in_flight.clone();
+                let host_ip = rem_vdisp_host_ip.clone();
+                let host_name = rem_vdisp_host_name.clone();
+                let identity = rem_vdisp_identity.clone();
+                let pinned_cert = rem_vdisp_pinned_cert.clone();
+                let https_port = rem_vdisp_https_port;
+
+                thread::Builder::new()
+                    .name("prismdesk-hud-remove-virtual-display".to_string())
+                    .spawn(move || {
+                        match crate::gamestream::remove_remote_virtual_display(
+                            &host_ip,
+                            https_port,
+                            &identity,
+                            pinned_cert.as_deref(),
+                            Some(&output_name),
+                        ) {
+                            Ok(resp) => {
+                                let total = resp.displays.len();
+                                emit_log(
+                                    "info",
+                                    format!(
+                                        "已在 {host_name} 移除虚拟扩展屏 {output_name}（当前剩余 {total} 块屏）"
+                                    ),
+                                );
+                                if let Ok(active) = active_session_slot().lock() {
+                                    if let Some(sess) = active.as_ref() {
+                                        sess.window.update_remote_displays(
+                                            resp.active_output,
+                                            resp.displays,
+                                            resp.can_add_virtual,
+                                        );
+                                        sess.window.show_action_feedback("已移除扩展屏", false);
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                emit_log(
+                                    "warn",
+                                    format!("在 {host_name} 移除虚拟扩展屏 {output_name} 失败: {err}"),
+                                );
+                                if let Ok(active) = active_session_slot().lock() {
+                                    if let Some(sess) = active.as_ref() {
+                                        sess.window.show_action_feedback("移除失败", true);
                                     }
                                 }
                             }
@@ -1691,7 +1832,11 @@ fn spawn_session_sync_workers(
                         cert.as_deref(),
                     ) {
                         let ready = !resp.displays.is_empty() && resp.active_output.is_some();
-                        win.update_remote_displays(resp.active_output, resp.displays);
+                        win.update_remote_displays(
+                            resp.active_output,
+                            resp.displays,
+                            resp.can_add_virtual,
+                        );
                         if ready {
                             return;
                         }

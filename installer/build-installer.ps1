@@ -75,7 +75,7 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
         }
     }
     if ([string]::IsNullOrWhiteSpace($Version)) {
-        $Version = '0.1.10'
+        $Version = '0.1.11'
     }
 }
 $distDir = Join-Path $installerRoot 'dist'

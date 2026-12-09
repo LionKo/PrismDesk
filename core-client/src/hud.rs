@@ -7,7 +7,7 @@
 //!   hotzone or pull-tab expands the pill; moving away collapses it back after ~1.2s.
 //! - **Pinned**: Keeps the compact floating pill visible until unpinned via the context menu.
 //! - **Minimalist Metric & Core Actions**: Displays only a live latency dot + latency (`6ms`)
-//!   and four ultra-compact controls: `全屏/窗口`, `隐私`, `···` (menu), and `断开`.
+//!   and four ultra-compact controls: `全屏/窗口`, `防窥中/未防窥`, `···` (menu), and `断开`.
 //! - **Context Menu**: Clicking `···` or right-clicking anywhere on the HUD opens a native
 //!   menu for Remote Lock, Remote Shutdown (with native confirmation dialog), Pin toggle,
 //!   System Key capture toggle, and Disconnect.
@@ -70,6 +70,7 @@ pub struct HudDisplayItem {
     pub is_virtual: bool,
     pub is_primary: bool,
     pub is_active: bool,
+    pub is_removable_virtual: bool,
 }
 
 impl HudDisplayItem {
@@ -275,6 +276,8 @@ pub struct HudState {
     pub action_feedback: Option<(String, bool, u64)>,
     /// Live snapshot of remote displays for the inline UU-style display switcher strip.
     pub displays: Vec<HudDisplayItem>,
+    /// True when the remote host supports adding another virtual extended display (SudoVDA ready).
+    pub can_add_virtual: bool,
     collapse_deadline_ms: Option<u64>,
 }
 
@@ -318,6 +321,7 @@ impl HudState {
             privacy_feedback: None,
             action_feedback: None,
             displays: Vec::new(),
+            can_add_virtual: false,
             collapse_deadline_ms: Some(HUD_INITIAL_PEEK_MS),
         }
     }
@@ -428,13 +432,13 @@ impl HudState {
         if let Some((ref label, _)) = self.privacy_feedback {
             label.as_str()
         } else if self.privacy_active {
-            "隐私中"
+            "防窥中"
         } else {
-            "隐私"
+            "未防窥"
         }
     }
 
-    /// Sets a brief status label on the Privacy button (e.g., `"隐私开"`, `"隐私关"`, `"不支持"`, `"失败"`).
+    /// Sets a brief status label on the Privacy button (e.g., `"防窥开"`, `"防窥关"`, `"不支持"`, `"失败"`).
     pub fn set_privacy_feedback(&mut self, label: impl Into<String>, now_ms: u64) {
         self.privacy_feedback = Some((label.into(), now_ms.saturating_add(HUD_FEEDBACK_MS)));
     }
@@ -444,7 +448,7 @@ impl HudState {
         self.privacy_supported = true;
         self.privacy_active = active;
         if show_feedback {
-            self.set_privacy_feedback(if active { "隐私开" } else { "隐私关" }, now_ms);
+            self.set_privacy_feedback(if active { "防窥开" } else { "防窥关" }, now_ms);
         }
     }
 
@@ -1608,18 +1612,18 @@ mod tests {
         state.rtt_ms = Some(8);
         assert!(!state.privacy_active);
         assert!(state.privacy_supported);
-        assert_eq!(state.privacy_button_label(), "隐私");
+        assert_eq!(state.privacy_button_label(), "未防窥");
 
         // Enable privacy with brief badge feedback
         state.hovered = true;
         state.apply_privacy_state(true, true, 1_000);
         assert!(state.privacy_active);
-        assert_eq!(state.privacy_button_label(), "隐私开");
+        assert_eq!(state.privacy_button_label(), "防窥开");
 
         let (_, repaint) = state.tick(1_000 + HUD_FEEDBACK_MS + 1, true);
         assert!(repaint);
         assert!(state.privacy_feedback.is_none());
-        assert_eq!(state.privacy_button_label(), "隐私中");
+        assert_eq!(state.privacy_button_label(), "防窥中");
 
         // Legacy 404 host flips privacy_supported = false and shows "不支持"
         state.mark_privacy_unsupported(true, 5_000);
@@ -1627,7 +1631,7 @@ mod tests {
         assert_eq!(state.privacy_button_label(), "不支持");
         let (_, repaint) = state.tick(5_000 + HUD_FEEDBACK_MS + 1, true);
         assert!(repaint);
-        assert_eq!(state.privacy_button_label(), "隐私");
+        assert_eq!(state.privacy_button_label(), "未防窥");
 
         // Action feedback ("已锁屏") overrides left metric slot briefly then restores "8ms"
         state.set_action_feedback("已锁屏", false, 10_000);
@@ -1733,6 +1737,7 @@ mod tests {
             is_virtual: false,
             is_primary: false,
             is_active: false,
+            is_removable_virtual: false,
         };
         let virt = HudDisplayItem {
             index: 2,
@@ -1745,6 +1750,7 @@ mod tests {
             is_virtual: true,
             is_primary: true,
             is_active: true,
+            is_removable_virtual: false,
         };
 
         assert_eq!(phys.compact_tab_label(1), "物理屏");

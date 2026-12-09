@@ -343,11 +343,58 @@ async fn launch_respects_privacy_blackout_flag_and_strict_privacy_mode_403() {
     let peer: SocketAddr = "127.0.0.1:50000".parse().unwrap();
     let local_ip = "127.0.0.1".parse().unwrap();
 
-    // 1. Default policy: privacy_blackout_enabled == false, appid=2 (virtual display) ->
-    //    must attach virtual display NON-exclusively (exclusive == false)!
+    // 1a. Default Smart Exclusive Virtual Display policy (ensure_only_display=true & headless_mode=true):
+    //     launching Desktop (appid=1) activates ONE sole exclusive virtual display matching client mode!
     let mut q = HashMap::new();
-    q.insert("appid".into(), "2".into());
+    q.insert("appid".into(), "1".into());
     q.insert("mode".into(), "2560x1440x60".into());
+    let (code, body) = dispatch_gamestream_request(
+        "/launch",
+        &q,
+        peer,
+        local_ip,
+        true,
+        Some(&client.fingerprint_sha256),
+        Some(&client.cert_der),
+        &nv_state,
+    )
+    .await;
+    assert_eq!(code, 200, "body={body}");
+    assert_eq!(
+        disp.applied_modes.lock().unwrap().last().copied(),
+        Some((2560, 1440, 60, true))
+    );
+    assert!(engine.vda.state().exclusive_active);
+
+    // 1b. Opting out of ensure_only_display -> appid=1 with physical display present does NOT silently
+    //     append a second virtual display, whereas explicit appid=2 attaches non-exclusively (exclusive=false).
+    engine.vda.restore_physical_displays().unwrap();
+    disp.applied_modes.lock().unwrap().clear();
+    engine.update_privacy_policy(PrivacyPolicyPatch {
+        privacy_blackout_enabled: Some(false),
+        ensure_only_display: Some(false),
+        headless_mode: Some(true),
+        strict_privacy_mode: Some(false),
+        ..Default::default()
+    });
+    let (code, body) = dispatch_gamestream_request(
+        "/launch",
+        &q,
+        peer,
+        local_ip,
+        true,
+        Some(&client.fingerprint_sha256),
+        Some(&client.cert_der),
+        &nv_state,
+    )
+    .await;
+    assert_eq!(code, 200, "body={body}");
+    assert!(
+        disp.applied_modes.lock().unwrap().is_empty(),
+        "must not silently spawn extra virtual display when ensure_only_display=false and physical display exists"
+    );
+
+    q.insert("appid".into(), "2".into());
     let (code, body) = dispatch_gamestream_request(
         "/launch",
         &q,
@@ -366,7 +413,7 @@ async fn launch_respects_privacy_blackout_flag_and_strict_privacy_mode_403() {
     );
     assert!(!engine.vda.state().exclusive_active);
 
-    // 2. Enable privacy_blackout_enabled -> exclusive blackout MUST engage!
+    // 2. Enable privacy_blackout_enabled + ensure_only_display -> exclusive blackout MUST engage!
     engine.update_privacy_policy(PrivacyPolicyPatch {
         privacy_blackout_enabled: Some(true),
         ensure_only_display: Some(true),

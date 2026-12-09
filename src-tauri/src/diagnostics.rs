@@ -694,6 +694,25 @@ fn probe_legacy_streaming_ports() -> LegacyPortConflictAudit {
     parse_legacy_streaming_port_listeners_json(&stdout)
 }
 
+/// Returns `true` when the embedded or system Tailscale engine is still in its post-boot /
+/// post-upgrade initialization window (`Starting` / `NoState` / Wintun service grace window),
+/// so startup preflight does not flash a false-positive red `Error` badge.
+pub fn is_network_starting(ts: &TailscaleStatus) -> bool {
+    let state_starting = matches!(
+        ts.backend_state.as_deref().map(str::trim),
+        Some("Starting") | Some("NoState")
+    );
+    if !ts.running {
+        return state_starting
+            || (ts.embedded_running && ts.error.is_none())
+            || ts
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("正在启动") || e.contains("正在初始化"));
+    }
+    !ts.logged_in && !ts.needs_login && state_starting
+}
+
 fn build_tailscale_diagnostic_items(ts: &TailscaleStatus) -> Vec<DiagnosticItem> {
     let mut items = Vec::new();
 
@@ -707,6 +726,19 @@ fn build_tailscale_diagnostic_items(ts: &TailscaleStatus) -> Vec<DiagnosticItem>
             detail: ts.error.clone().unwrap_or_else(|| {
                 "PrismDesk 以系统级 Tailscale (Wintun 内核态直通) 作为组网底座，请先安装并登录官方 Tailscale 客户端。".to_string()
             }),
+            copyable_snippet: None,
+        });
+        return items;
+    }
+
+    if is_network_starting(ts) {
+        items.push(DiagnosticItem {
+            id: "ts-health".to_string(),
+            category: DiagnosticCategory::Tailscale,
+            title: "组网引擎正在初始化连接…".to_string(),
+            summary: "Wintun 虚拟网卡与 Tailscale 控制面正在握手，就绪后将自动复检".to_string(),
+            severity: DiagnosticSeverity::Info,
+            detail: "升级或刚启动后，内嵌 Wintun 组网引擎需要约 2–5 秒恢复连接，期间并非网络故障；连接就绪后会自动更新体检结果。".to_string(),
             copyable_snippet: None,
         });
         return items;
@@ -1187,6 +1219,51 @@ pub async fn run_preflight_diagnostics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_initializing_network_reports_info_instead_of_false_error() {
+        let starting_ts = TailscaleStatus {
+            installed: true,
+            running: false,
+            logged_in: false,
+            needs_approval: false,
+            unattended_enabled: Some(true),
+            tailnet_name: None,
+            self_node: None,
+            peers: Vec::new(),
+            error: None,
+            active_provider: NetworkProviderMode::EmbeddedTsnet,
+            configured_provider: NetworkProviderMode::EmbeddedTsnet,
+            embedded_available: true,
+            embedded_running: true,
+            system_tailscale_installed: false,
+            system_tailscale_logged_in: false,
+            auth_url: None,
+            account_email: None,
+            control_url: None,
+            host_relay_active: false,
+            tun_active: false,
+            tun_adapter_name: None,
+            tun_capable: true,
+            tun_blocked_reason: None,
+            system_tailscale_service_running: false,
+            backend_state: Some("Starting".to_string()),
+            needs_login: false,
+        };
+        assert!(is_network_starting(&starting_ts));
+        let items = build_tailscale_diagnostic_items(&starting_ts);
+        assert_eq!(items[0].severity, DiagnosticSeverity::Info);
+
+        let stopped_ts = TailscaleStatus {
+            embedded_running: false,
+            backend_state: Some("Stopped".to_string()),
+            error: Some("service stopped".to_string()),
+            ..starting_ts
+        };
+        assert!(!is_network_starting(&stopped_ts));
+        let stopped_items = build_tailscale_diagnostic_items(&stopped_ts);
+        assert_eq!(stopped_items[0].severity, DiagnosticSeverity::Error);
+    }
 
     #[test]
     fn detects_clash_fake_ip_range_accurately() {

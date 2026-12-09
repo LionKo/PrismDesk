@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   Activity,
+  Ban,
   Check,
   ChevronDown,
   Copy,
@@ -78,11 +79,21 @@ function getOsIcon(os: string) {
 }
 
 function getOsLabel(os: string): string {
-  const lower = os.toLowerCase();
+  const lower = os.trim().toLowerCase();
   if (lower.includes("win")) return "Windows";
   if (lower.includes("mac") || lower.includes("darwin")) return "macOS";
+  if (lower.includes("ios")) return "iOS";
+  if (lower.includes("android")) return "Android";
   if (lower.includes("linux")) return "Linux";
+  if (lower.includes("freebsd")) return "FreeBSD";
+  if (lower === "lan") return "局域网";
   return os || "Desktop";
+}
+
+function isRemoteControlSupported(peer: TailscalePeer): boolean {
+  if (peer.paired) return true;
+  const lower = peer.os.trim().toLowerCase();
+  return lower.includes("win") || lower === "lan";
 }
 
 function formatRouteStatus(peer: TailscalePeer): {
@@ -183,10 +194,15 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
   const route = formatRouteStatus(peer);
   const currentPreset =
     presets.find((p) => p.id === options.preset) ?? presets[0];
+  const remoteSupported = isRemoteControlSupported(peer);
   const isConnected = Boolean(activeSession);
   const canZeroPinConnect =
-    !peer.paired && peer.online && isTailscaleIpAddress(peer.tailscale_ip);
-  const canConnect = peer.online && (peer.paired || canZeroPinConnect);
+    remoteSupported &&
+    !peer.paired &&
+    peer.online &&
+    isTailscaleIpAddress(peer.tailscale_ip);
+  const canConnect =
+    remoteSupported && peer.online && (peer.paired || canZeroPinConnect);
 
   const handleCopyIp = async () => {
     try {
@@ -244,6 +260,20 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
         >
           <Loader2 className="h-3.5 w-3.5 animate-spin" />
           <span>正在连接…</span>
+        </button>
+      );
+    }
+
+    if (!remoteSupported) {
+      return (
+        <button
+          type="button"
+          disabled
+          title={`${getOsLabel(peer.os)} 设备暂不支持作为远控被控端`}
+          className={`inline-flex cursor-not-allowed items-center justify-center gap-1.5 rounded-xl bg-slate-100 font-medium text-slate-400 dark:bg-white/[0.05] dark:text-slate-500 ${baseSize}`}
+        >
+          <Ban className="h-3.5 w-3.5" />
+          <span>无法远程</span>
         </button>
       );
     }
@@ -418,7 +448,7 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
 
           <button
             type="button"
-            disabled={!peer.online}
+            disabled={!peer.online || !remoteSupported}
             onClick={() => {
               setMenuOpen(false);
               onOpenRemotePower("shutdown");
@@ -431,7 +461,7 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
 
           <button
             type="button"
-            disabled={!peer.online}
+            disabled={!peer.online || !remoteSupported}
             onClick={() => {
               setMenuOpen(false);
               onOpenRemotePower("reboot");
@@ -444,7 +474,7 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
 
           <button
             type="button"
-            disabled={!peer.online}
+            disabled={!peer.online || !remoteSupported}
             onClick={() => {
               setMenuOpen(false);
               onOpenRemotePower("lock");
@@ -635,6 +665,10 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
           {peer.paired ? (
             <span className="shrink-0 rounded-md bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-400">
               已配对
+            </span>
+          ) : !remoteSupported ? (
+            <span className="shrink-0 rounded-md bg-slate-200/70 px-2 py-0.5 text-[11px] font-medium text-slate-500 dark:bg-white/[0.06] dark:text-slate-400">
+              不支持被控
             </span>
           ) : canZeroPinConnect ? (
             <span className="shrink-0 rounded-md bg-blue-500/10 px-2 py-0.5 text-[11px] font-medium text-blue-700 dark:bg-blue-500/15 dark:text-blue-300">

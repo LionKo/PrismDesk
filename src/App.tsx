@@ -682,6 +682,38 @@ export function App() {
     };
   }, []);
 
+  const prevNetDiagKeyRef = useRef<string | null>(null);
+  const netDiagKey = tailscaleStatus
+    ? `${tailscaleStatus.running}|${tailscaleStatus.logged_in}|${tailscaleStatus.tun_active}|${tailscaleStatus.active_provider}|${tailscaleStatus.backend_state ?? ""}`
+    : null;
+
+  // Automatically re-run read-only preflight diagnostics whenever network readiness transitions
+  // (e.g. embedded Wintun finishes booting 2-4s after an auto-update), clearing stale startup badges.
+  useEffect(() => {
+    if (!netDiagKey) return;
+    const prev = prevNetDiagKeyRef.current;
+    prevNetDiagKeyRef.current = netDiagKey;
+    if (prev !== null && prev !== netDiagKey) {
+      refreshDiagnostics();
+    }
+  }, [netDiagKey, refreshDiagnostics]);
+
+  const preflightOverallRef = useRef<PreflightReport["overall"] | null>(null);
+  preflightOverallRef.current = preflightReport?.overall ?? null;
+
+  // Also refresh diagnostics once when entering the Diagnostics tab if the cached report is still
+  // showing a transient error or initializing state (never loop on preflightReport updates).
+  useEffect(() => {
+    if (
+      activeTab === "diagnostics" &&
+      (!preflightOverallRef.current ||
+        preflightOverallRef.current === "error" ||
+        preflightOverallRef.current === "info")
+    ) {
+      refreshDiagnostics();
+    }
+  }, [activeTab, refreshDiagnostics]);
+
   // Fast-poll Tailscale status every 1.5s while reconnecting on startup/upgrade
   // (BackendState Starting/NoState or service TUN booting) so devices appear immediately.
   const isNetworkReconnecting = Boolean(

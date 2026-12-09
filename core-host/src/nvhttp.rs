@@ -722,11 +722,152 @@ async fn handle_http_connection<S>(
                     }
                 }
                 "/prismdesk/displays" => {
+                    let action = head
+                        .query
+                        .get("action")
+                        .map(|s| s.trim().to_ascii_lowercase());
                     let select_name = head
                         .query
                         .get("output")
                         .or_else(|| head.query.get("select"))
                         .cloned();
+                    let mut added_output: Option<String> = None;
+                    let mut removed_output: Option<String> = None;
+
+                    if matches!(action.as_deref(), Some("add_virtual")) {
+                        let (def_w, def_h, def_fps) = state
+                            .sessions
+                            .active_display_mode()
+                            .unwrap_or((1920, 1080, 60));
+                        let req_w = head
+                            .query
+                            .get("width")
+                            .and_then(|s| s.parse::<u32>().ok())
+                            .unwrap_or(def_w);
+                        let req_h = head
+                            .query
+                            .get("height")
+                            .and_then(|s| s.parse::<u32>().ok())
+                            .unwrap_or(def_h);
+                        let req_fps = head
+                            .query
+                            .get("fps")
+                            .and_then(|s| s.parse::<u32>().ok())
+                            .unwrap_or(def_fps);
+                        let vda = state.vda.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            vda.add_extra_virtual_display(req_w, req_h, req_fps)
+                        })
+                        .await
+                        {
+                            Ok(Ok(out_name)) => {
+                                state.logs.info(
+                                    "vda",
+                                    format!(
+                                        "Remote client ({}) added extra virtual extended display {} ({}x{}@{}Hz)",
+                                        peer.ip(),
+                                        out_name,
+                                        req_w,
+                                        req_h,
+                                        req_fps
+                                    ),
+                                );
+                                added_output = Some(out_name);
+                            }
+                            Ok(Err(e)) => {
+                                state.logs.warn(
+                                    "vda",
+                                    format!(
+                                        "Remote client ({}) add_virtual display failed: {e}",
+                                        peer.ip()
+                                    ),
+                                );
+                                let _ = write_http_response(
+                                    &mut stream,
+                                    400,
+                                    "application/json; charset=utf-8",
+                                    &[],
+                                    &json_error_bytes(&e.to_string()),
+                                    false,
+                                )
+                                .await;
+                                break;
+                            }
+                            Err(e) => {
+                                let _ = write_http_response(
+                                    &mut stream,
+                                    500,
+                                    "application/json; charset=utf-8",
+                                    &[],
+                                    &json_error_bytes(&format!("add_virtual task error: {e}")),
+                                    false,
+                                )
+                                .await;
+                                break;
+                            }
+                        }
+                    } else if matches!(action.as_deref(), Some("remove_virtual")) {
+                        let target = head
+                            .query
+                            .get("output")
+                            .cloned()
+                            .filter(|s| !s.trim().is_empty());
+                        let vda = state.vda.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            vda.remove_extra_virtual_display(target.as_deref())
+                        })
+                        .await
+                        {
+                            Ok(Ok(removed)) => {
+                                if let Some(ref rem_name) = removed {
+                                    state.logs.info(
+                                        "vda",
+                                        format!(
+                                            "Remote client ({}) removed extra virtual extended display {}",
+                                            peer.ip(),
+                                            rem_name
+                                        ),
+                                    );
+                                    if state
+                                        .sessions
+                                        .active_output_name()
+                                        .is_some_and(|a| a.eq_ignore_ascii_case(rem_name))
+                                    {
+                                        let fallback = state.vda.active_virtual_output_name();
+                                        state
+                                            .sessions
+                                            .update_capture_target(fallback.is_some(), fallback);
+                                    }
+                                }
+                                removed_output = removed;
+                            }
+                            Ok(Err(e)) => {
+                                let _ = write_http_response(
+                                    &mut stream,
+                                    400,
+                                    "application/json; charset=utf-8",
+                                    &[],
+                                    &json_error_bytes(&e.to_string()),
+                                    false,
+                                )
+                                .await;
+                                break;
+                            }
+                            Err(e) => {
+                                let _ = write_http_response(
+                                    &mut stream,
+                                    500,
+                                    "application/json; charset=utf-8",
+                                    &[],
+                                    &json_error_bytes(&format!("remove_virtual task error: {e}")),
+                                    false,
+                                )
+                                .await;
+                                break;
+                            }
+                        }
+                    }
+
                     let outputs = tokio::task::spawn_blocking(enumerate_dxgi_outputs)
                         .await
                         .ok()
@@ -746,41 +887,51 @@ async fn handle_http_connection<S>(
                     });
 
                     let mut active_output = state.sessions.active_output_name();
-                    if let Some(target_name) = select_name.filter(|s| !s.trim().is_empty()) {
-                        if let Some(found) = attached
-                            .iter()
-                            .find(|o| o.output_name.eq_ignore_ascii_case(&target_name))
-                        {
-                            state.sessions.update_capture_target(
-                                found.is_virtual_display,
-                                Some(found.output_name.clone()),
-                            );
-                            active_output = Some(found.output_name.clone());
-                            state.logs.info(
-                                "capture",
-                                format!(
-                                    "Remote client ({}) switched active display to {} ({}x{}, virtual={})",
-                                    peer.ip(),
-                                    found.output_name,
-                                    found.width,
-                                    found.height,
-                                    found.is_virtual_display
-                                ),
-                            );
-                        } else {
-                            let _ = write_http_response(
-                                &mut stream,
-                                404,
-                                "application/json; charset=utf-8",
-                                &[],
-                                &json_error_bytes("Requested display output not found"),
-                                false,
-                            )
-                            .await;
-                            break;
+                    if action.is_none() {
+                        if let Some(target_name) = select_name.filter(|s| !s.trim().is_empty()) {
+                            if let Some(found) = attached
+                                .iter()
+                                .find(|o| o.output_name.eq_ignore_ascii_case(&target_name))
+                            {
+                                state.sessions.update_capture_target(
+                                    found.is_virtual_display,
+                                    Some(found.output_name.clone()),
+                                );
+                                active_output = Some(found.output_name.clone());
+                                state.logs.info(
+                                    "capture",
+                                    format!(
+                                        "Remote client ({}) switched active display to {} ({}x{}, virtual={})",
+                                        peer.ip(),
+                                        found.output_name,
+                                        found.width,
+                                        found.height,
+                                        found.is_virtual_display
+                                    ),
+                                );
+                            } else {
+                                let _ = write_http_response(
+                                    &mut stream,
+                                    404,
+                                    "application/json; charset=utf-8",
+                                    &[],
+                                    &json_error_bytes("Requested display output not found"),
+                                    false,
+                                )
+                                .await;
+                                break;
+                            }
                         }
-                    } else if active_output.is_none() {
-                        // Fallback inference when the capture loop hasn't yet reported its active output.
+                    }
+                    if active_output.is_none()
+                        || !attached.iter().any(|o| {
+                            active_output
+                                .as_deref()
+                                .is_some_and(|a| o.output_name.eq_ignore_ascii_case(a))
+                        })
+                    {
+                        // Fallback inference when the capture loop hasn't yet reported its active output
+                        // or the previous output was just removed.
                         let vda_out = state.vda.active_virtual_output_name();
                         let inferred = vda_out
                             .as_deref()
@@ -797,10 +948,18 @@ async fn handle_http_connection<S>(
                         }
                     }
 
+                    let vda_state = state.vda.state();
+                    let extra_virtuals = state.vda.extra_virtual_output_names();
+                    let can_add_virtual = vda_state.sudovda_ok
+                        && extra_virtuals.len() < crate::vda::MAX_EXTRA_VIRTUAL_DISPLAYS;
+
                     let displays_json: Vec<_> = attached
                         .iter()
                         .enumerate()
                         .map(|(idx, o)| {
+                            let is_removable = extra_virtuals
+                                .iter()
+                                .any(|ex| ex.eq_ignore_ascii_case(&o.output_name));
                             serde_json::json!({
                                 "index": idx + 1,
                                 "output_name": o.output_name,
@@ -812,12 +971,16 @@ async fn handle_http_connection<S>(
                                 "top": o.top,
                                 "is_virtual_display": o.is_virtual_display,
                                 "is_primary": o.left == 0 && o.top == 0,
+                                "is_removable_virtual": is_removable,
                             })
                         })
                         .collect();
                     let body = serde_json::json!({
                         "ok": true,
                         "active_output": active_output,
+                        "can_add_virtual": can_add_virtual,
+                        "added_output": added_output,
+                        "removed_output": removed_output,
                         "displays": displays_json,
                     })
                     .to_string()
@@ -1699,30 +1862,56 @@ async fn handle_launch_or_resume(
                 }
             }
         } else if vda_state.sudovda_ok {
-            let primary_smaller_than_requested = vda_report
-                .active_displays
-                .first()
-                .map(|d| d.width < width || d.height < height)
-                .unwrap_or(true);
-            if use_virtual || want_exclusive_blackout || primary_smaller_than_requested {
-                match state.vda.ensure_virtual_display(
-                    width,
-                    height,
-                    fps,
-                    want_exclusive_blackout,
-                ) {
+            // Smart Exclusive Virtual Display (Apollo-style default):
+            // When `ensure_only_display && headless_mode` are enabled, create ONE sole 1:1 virtual
+            // primary display matching the client and temporarily detach physical displays so all
+            // existing windows converge onto the streamed display and DP deep-sleep never disrupts
+            // the session. Users can still add extra virtual extended displays on demand via HUD.
+            // When `ensure_only_display` is disabled, NEVER silently append a second extended
+            // virtual monitor if a physical display is already active — only attach a virtual
+            // display when explicitly requested (`appid=2`) or headless (0 active displays).
+            let smart_exclusive_virtual = vda_state.ensure_only_display && vda_state.headless_mode;
+            let host_is_headless = vda_report.active_displays.is_empty();
+            if smart_exclusive_virtual || want_exclusive_blackout {
+                match state.vda.ensure_virtual_display(width, height, fps, true) {
+                    Ok(st) => {
+                        target_output_name = state.vda.active_virtual_output_name();
+                        effective_use_virtual = true;
+                        state.logs.info(
+                            "vda",
+                            format!(
+                                "Activated smart exclusive SudoVDA virtual display {}x{}@{}Hz (output={}, exclusive={})",
+                                width,
+                                height,
+                                fps,
+                                target_output_name.as_deref().unwrap_or("auto"),
+                                st.exclusive_active
+                            ),
+                        );
+                    }
+                    Err(e) => {
+                        state.logs.warn(
+                            "vda",
+                            format!(
+                                "Smart exclusive SudoVDA activation ({width}x{height}@{fps}) fell back to physical display: {e}"
+                            ),
+                        );
+                    }
+                }
+            } else if use_virtual || host_is_headless {
+                match state.vda.ensure_virtual_display(width, height, fps, false) {
                     Ok(_) => {
                         target_output_name = state.vda.active_virtual_output_name();
                         effective_use_virtual = true;
                         state.logs.info(
                             "vda",
                             format!(
-                                "Activated SudoVDA virtual display {}x{}@{}Hz (output={}, exclusive={})",
+                                "Activated SudoVDA virtual display {}x{}@{}Hz (output={}, exclusive=false, headless={})",
                                 width,
                                 height,
                                 fps,
                                 target_output_name.as_deref().unwrap_or("auto"),
-                                want_exclusive_blackout
+                                host_is_headless
                             ),
                         );
                     }

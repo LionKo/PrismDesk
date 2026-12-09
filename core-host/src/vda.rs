@@ -6,6 +6,8 @@ use thiserror::Error;
 /// `{E5BCC234-1E0C-418A-A0D4-EF8B7501414D}`.
 pub const SUDOVDA_INTERFACE_GUID_STR: &str = "{E5BCC234-1E0C-418A-A0D4-EF8B7501414D}";
 pub const SUDOVDA_HARDWARE_ID: &str = r"root\sudomaker\sudovda";
+/// Maximum user-added extended virtual displays alongside the primary display (up to 4 total).
+pub const MAX_EXTRA_VIRTUAL_DISPLAYS: usize = 3;
 
 #[derive(Debug, Error)]
 pub enum VdaError {
@@ -99,6 +101,25 @@ pub trait DisplayTopologyBackend: Send + Sync {
     fn active_virtual_output_name(&self) -> Option<String> {
         None
     }
+    fn add_extra_virtual_display(
+        &self,
+        width: u32,
+        height: u32,
+        refresh_hz: u32,
+    ) -> Result<String, VdaError> {
+        let _ = (width, height, refresh_hz);
+        Err(VdaError::AdapterUnavailable)
+    }
+    fn remove_extra_virtual_display(
+        &self,
+        output_name: Option<&str>,
+    ) -> Result<Option<String>, VdaError> {
+        let _ = output_name;
+        Ok(None)
+    }
+    fn extra_virtual_output_names(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Real Windows backend using SetupAPI + `QueryDisplayConfig` / `SetDisplayConfig`.
@@ -187,6 +208,50 @@ impl DisplayTopologyBackend for WindowsDisplayBackend {
         #[cfg(not(windows))]
         {
             None
+        }
+    }
+
+    fn add_extra_virtual_display(
+        &self,
+        width: u32,
+        height: u32,
+        refresh_hz: u32,
+    ) -> Result<String, VdaError> {
+        validate_display_mode(width, height, refresh_hz)?;
+        #[cfg(windows)]
+        {
+            windows_impl::add_extra_virtual_display_live(width, height, refresh_hz)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (width, height, refresh_hz);
+            Err(VdaError::AdapterUnavailable)
+        }
+    }
+
+    fn remove_extra_virtual_display(
+        &self,
+        output_name: Option<&str>,
+    ) -> Result<Option<String>, VdaError> {
+        #[cfg(windows)]
+        {
+            windows_impl::remove_extra_virtual_display_live(output_name)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = output_name;
+            Ok(None)
+        }
+    }
+
+    fn extra_virtual_output_names(&self) -> Vec<String> {
+        #[cfg(windows)]
+        {
+            windows_impl::extra_virtual_output_names_live()
+        }
+        #[cfg(not(windows))]
+        {
+            Vec::new()
         }
     }
 }
@@ -282,6 +347,50 @@ impl VirtualDisplayManager {
         self.backend.active_virtual_output_name()
     }
 
+    /// Returns GDI output names (`\\.\DISPLAYxx`) of user-added extra virtual extended displays.
+    pub fn extra_virtual_output_names(&self) -> Vec<String> {
+        self.backend.extra_virtual_output_names()
+    }
+
+    /// Dynamically attaches an additional SudoVDA virtual extended display without re-enabling
+    /// detached physical monitors (up to `MAX_EXTRA_VIRTUAL_DISPLAYS`).
+    pub fn add_extra_virtual_display(
+        &self,
+        width: u32,
+        height: u32,
+        refresh_hz: u32,
+    ) -> Result<String, VdaError> {
+        validate_display_mode(width, height, refresh_hz)?;
+        let report = self.backend.detect_sudovda();
+        if !report.sudovda_detected {
+            return Err(VdaError::AdapterUnavailable);
+        }
+
+        let mut guard = self.inner.lock().expect("vda mutex poisoned");
+        guard.last_detection = report;
+        if guard.saved_snapshot.is_none() {
+            let snapshot = self.backend.snapshot_topology()?;
+            guard.saved_snapshot = Some(snapshot);
+        }
+        if self.backend.extra_virtual_output_names().len() >= MAX_EXTRA_VIRTUAL_DISPLAYS {
+            return Err(VdaError::TopologyError(format!(
+                "已达到虚拟扩展屏上限（最多新增 {MAX_EXTRA_VIRTUAL_DISPLAYS} 块）"
+            )));
+        }
+        self.backend
+            .add_extra_virtual_display(width, height, refresh_hz)
+    }
+
+    /// Removes a specific user-added extra virtual extended display (or the most recently added one
+    /// when `output_name` is `None`). Returns the removed output's GDI name if any was removed.
+    pub fn remove_extra_virtual_display(
+        &self,
+        output_name: Option<&str>,
+    ) -> Result<Option<String>, VdaError> {
+        let _guard = self.inner.lock().expect("vda mutex poisoned");
+        self.backend.remove_extra_virtual_display(output_name)
+    }
+
     /// Snapshots current physical topology and activates virtual display (optionally exclusive).
     pub fn ensure_virtual_display(
         &self,
@@ -299,12 +408,35 @@ impl VirtualDisplayManager {
         let mut guard = self.inner.lock().expect("vda mutex poisoned");
         guard.last_detection = report;
 
+        let effective_exclusive = exclusive && guard.ensure_only_display && guard.headless_mode;
+        // Idempotent fast-path: if the primary virtual display is already active at the exact
+        // requested mode and exclusivity, keep it (and any user-added extra virtual displays) intact.
+        if guard.exclusive_active == effective_exclusive
+            && guard.active_mode == Some((width, height, refresh_hz))
+            && self.backend.active_virtual_output_name().is_some()
+        {
+            let sudovda_ok = guard.last_detection.sudovda_detected;
+            return Ok(VirtualDisplayState {
+                sudovda_ok,
+                ensure_only_display: guard.ensure_only_display,
+                headless_mode: guard.headless_mode,
+                privacy_mode_ready: compute_privacy_mode_ready(
+                    guard.ensure_only_display,
+                    guard.headless_mode,
+                    sudovda_ok,
+                ),
+                exclusive_active: guard.exclusive_active,
+                active_mode: guard.active_mode,
+                has_restore_snapshot: guard.saved_snapshot.is_some(),
+                device_path: guard.last_detection.sudovda_device_path.clone(),
+            });
+        }
+
         if guard.saved_snapshot.is_none() {
             let snapshot = self.backend.snapshot_topology()?;
             guard.saved_snapshot = Some(snapshot);
         }
 
-        let effective_exclusive = exclusive && guard.ensure_only_display && guard.headless_mode;
         if let Err(err) =
             self.backend
                 .apply_virtual_only(width, height, refresh_hz, effective_exclusive)
@@ -474,10 +606,16 @@ mod windows_impl {
         countdown: u32,
     }
 
-    struct ActiveSudoVdaSession {
-        handle_raw: usize,
+    #[derive(Clone)]
+    struct ActiveVirtualMonitor {
+        slot: u8,
         monitor_guid: GUID,
         output_name: String,
+    }
+
+    struct ActiveSudoVdaSession {
+        handle_raw: usize,
+        monitors: Vec<ActiveVirtualMonitor>,
         ping_stop: Arc<AtomicBool>,
         ping_thread: Option<JoinHandle<()>>,
     }
@@ -507,19 +645,42 @@ mod windows_impl {
         [0xA8, 0x1F, 0xF0, 0x7C, 0x8D, 0x41, 0xD3, 0x4F],
     );
 
-    /// Deterministic Monitor GUID owned by PrismDesk for clean creation/removal
-    const PRISMDESK_VDA_MONITOR_GUID: GUID = GUID::from_values(
-        0x5052_4953,
-        0x4D44,
-        0x4553,
-        [0x4B, 0x32, 0x4B, 0x56, 0x44, 0x41, 0x00, 0x01],
-    );
+    /// Deterministic Monitor GUID per virtual display slot (`0` = primary, `1..=3` = extra extended).
+    fn virtual_display_guid_for_slot(slot: u8) -> GUID {
+        GUID::from_values(
+            0x5052_4953,
+            0x4D44,
+            0x4553,
+            [0x4B, 0x32, 0x4B, 0x56, 0x44, 0x41, 0x00, slot.saturating_add(1)],
+        )
+    }
 
     pub fn active_virtual_output_name_live() -> Option<String> {
+        ACTIVE_SUDOVDA.lock().ok().and_then(|slot| {
+            slot.as_ref().and_then(|s| {
+                s.monitors
+                    .iter()
+                    .find(|m| m.slot == 0)
+                    .or_else(|| s.monitors.first())
+                    .map(|m| m.output_name.clone())
+            })
+        })
+    }
+
+    pub fn extra_virtual_output_names_live() -> Vec<String> {
         ACTIVE_SUDOVDA
             .lock()
             .ok()
-            .and_then(|slot| slot.as_ref().map(|s| s.output_name.clone()))
+            .and_then(|slot| {
+                slot.as_ref().map(|s| {
+                    s.monitors
+                        .iter()
+                        .filter(|m| m.slot > 0)
+                        .map(|m| m.output_name.clone())
+                        .collect()
+                })
+            })
+            .unwrap_or_default()
     }
 
     fn probe_device_interface_for_guid(guid: &GUID) -> Option<String> {
@@ -936,6 +1097,21 @@ mod windows_impl {
         }
     }
 
+    unsafe fn remove_single_virtual_monitor(handle: HANDLE, monitor_guid: GUID) {
+        let remove = VirtualDisplayRemoveParams { monitor_guid };
+        let mut bytes_ret = 0u32;
+        let _ = DeviceIoControl(
+            handle,
+            IOCTL_REMOVE_VIRTUAL_DISPLAY,
+            Some(&remove as *const _ as *const _),
+            std::mem::size_of::<VirtualDisplayRemoveParams>() as u32,
+            None,
+            0,
+            Some(&mut bytes_ret),
+            None,
+        );
+    }
+
     fn teardown_active_sudovda_session() {
         let taken = ACTIVE_SUDOVDA.lock().ok().and_then(|mut slot| slot.take());
         let Some(mut sess) = taken else {
@@ -947,23 +1123,284 @@ mod windows_impl {
         }
         unsafe {
             let handle = HANDLE(sess.handle_raw as *mut _);
-            let remove = VirtualDisplayRemoveParams {
-                monitor_guid: sess.monitor_guid,
-            };
-            let mut bytes_ret = 0u32;
-            let _ = DeviceIoControl(
-                handle,
-                IOCTL_REMOVE_VIRTUAL_DISPLAY,
-                Some(&remove as *const _ as *const _),
-                std::mem::size_of::<VirtualDisplayRemoveParams>() as u32,
-                None,
-                0,
-                Some(&mut bytes_ret),
-                None,
-            );
+            // Remove extra extended virtual displays first, then the primary virtual display.
+            for mon in sess.monitors.iter().rev() {
+                remove_single_virtual_monitor(handle, mon.monitor_guid);
+            }
             let _ = CloseHandle(handle);
         }
         std::thread::sleep(Duration::from_millis(250));
+    }
+
+    unsafe fn open_sudovda_session_handle() -> Result<(HANDLE, Arc<AtomicBool>, Option<JoinHandle<()>>), VdaError> {
+        let device_path = probe_device_interface_for_guid(&SUDOVDA_GUID)
+            .ok_or(VdaError::AdapterUnavailable)?;
+        let wide_path: Vec<u16> = device_path
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let handle = CreateFileW(
+            PCWSTR(wide_path.as_ptr()),
+            (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+        .map_err(|e| VdaError::TopologyError(format!("Open SudoVDA device failed: {e}")))?;
+
+        // 1. Verify protocol compatibility (0.2.x)
+        let mut proto = SudoVdaProtocolVersion::default();
+        let mut ret = 0u32;
+        if DeviceIoControl(
+            handle,
+            IOCTL_GET_PROTOCOL_VERSION,
+            None,
+            0,
+            Some(&mut proto as *mut _ as *mut _),
+            std::mem::size_of::<SudoVdaProtocolVersion>() as u32,
+            Some(&mut ret),
+            None,
+        )
+        .is_err()
+            || proto.major != 0
+            || proto.minor < 2
+        {
+            let _ = CloseHandle(handle);
+            return Err(VdaError::TopologyError(format!(
+                "Incompatible SudoVDA protocol version {}.{}.{}",
+                proto.major, proto.minor, proto.incremental
+            )));
+        }
+
+        // 2. Bind SudoVDA render adapter to primary hardware GPU LUID (best-effort)
+        if let Some(gpu_luid) = find_primary_hardware_gpu_luid() {
+            let set_adapter = VirtualDisplaySetRenderAdapterParams {
+                adapter_luid: gpu_luid,
+            };
+            let mut r = 0u32;
+            let _ = DeviceIoControl(
+                handle,
+                IOCTL_SET_RENDER_ADAPTER,
+                Some(&set_adapter as *const _ as *const _),
+                std::mem::size_of::<VirtualDisplaySetRenderAdapterParams>() as u32,
+                None,
+                0,
+                Some(&mut r),
+                None,
+            );
+        }
+
+        // 3. Query watchdog timeout and start keepalive ping thread
+        let mut wd = VirtualDisplayGetWatchdogOut::default();
+        let mut wd_ret = 0u32;
+        let _ = DeviceIoControl(
+            handle,
+            IOCTL_GET_WATCHDOG,
+            None,
+            0,
+            Some(&mut wd as *mut _ as *mut _),
+            std::mem::size_of::<VirtualDisplayGetWatchdogOut>() as u32,
+            Some(&mut wd_ret),
+            None,
+        );
+        let ping_interval_ms = if wd.timeout > 0 {
+            ((wd.timeout as u64) * 1000 / 3).clamp(400, 3000)
+        } else {
+            1000
+        };
+        let ping_stop = Arc::new(AtomicBool::new(false));
+        let ping_stop_bg = ping_stop.clone();
+        let handle_raw = handle.0 as usize;
+        let ping_thread = std::thread::Builder::new()
+            .name("prismdesk-sudovda-ping".to_string())
+            .spawn(move || {
+                let h = HANDLE(handle_raw as *mut _);
+                while !ping_stop_bg.load(Ordering::Acquire) {
+                    let mut br = 0u32;
+                    let _ = DeviceIoControl(
+                        h,
+                        IOCTL_DRIVER_PING,
+                        None,
+                        0,
+                        None,
+                        0,
+                        Some(&mut br),
+                        None,
+                    );
+                    let deadline = Instant::now() + Duration::from_millis(ping_interval_ms);
+                    while Instant::now() < deadline && !ping_stop_bg.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            })
+            .ok();
+
+        Ok((handle, ping_stop, ping_thread))
+    }
+
+    unsafe fn attach_virtual_monitor_on_handle(
+        handle: HANDLE,
+        slot: u8,
+        width: u32,
+        height: u32,
+        refresh_hz: u32,
+    ) -> Result<(ActiveVirtualMonitor, VirtualDisplayAddOut), VdaError> {
+        let monitor_guid = virtual_display_guid_for_slot(slot);
+        let mut dev_name = [0u8; 14];
+        let label_str = if slot == 0 {
+            "PrismDesk2K".to_string()
+        } else {
+            format!("PrismDeskExt{}", slot + 1)
+        };
+        let label_bytes = label_str.as_bytes();
+        let n_lbl = label_bytes.len().min(dev_name.len());
+        dev_name[..n_lbl].copy_from_slice(&label_bytes[..n_lbl]);
+
+        let mut serial = [0u8; 14];
+        let ser_str = format!("PRISMDESK{:03}", slot + 1);
+        let ser_bytes = ser_str.as_bytes();
+        let n_ser = ser_bytes.len().min(serial.len());
+        serial[..n_ser].copy_from_slice(&ser_bytes[..n_ser]);
+
+        let add_params = VirtualDisplayAddParams {
+            width,
+            height,
+            refresh_rate: refresh_hz.max(30),
+            monitor_guid,
+            device_name: dev_name,
+            serial_number: serial,
+        };
+        let mut add_out = VirtualDisplayAddOut::default();
+        let mut add_ret = 0u32;
+        if let Err(e) = DeviceIoControl(
+            handle,
+            IOCTL_ADD_VIRTUAL_DISPLAY,
+            Some(&add_params as *const _ as *const _),
+            std::mem::size_of::<VirtualDisplayAddParams>() as u32,
+            Some(&mut add_out as *mut _ as *mut _),
+            std::mem::size_of::<VirtualDisplayAddOut>() as u32,
+            Some(&mut add_ret),
+            None,
+        ) {
+            return Err(VdaError::TopologyError(format!(
+                "SudoVDA IOCTL_ADD_VIRTUAL_DISPLAY({width}x{height}@{refresh_hz}, slot={slot}) failed: {e}"
+            )));
+        }
+
+        let mut resolved_name = None;
+        let wait_deadline = Instant::now() + Duration::from_millis(3000);
+        while Instant::now() < wait_deadline {
+            if let Some(name) = resolve_added_display_gdi_name(&add_out) {
+                resolved_name = Some(name);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        let Some(output_name) = resolved_name else {
+            remove_single_virtual_monitor(handle, monitor_guid);
+            return Err(VdaError::TopologyError(
+                "Timed out waiting for Windows to attach newly created SudoVDA virtual display"
+                    .to_string(),
+            ));
+        };
+
+        ensure_gdi_display_mode(&output_name, width, height, refresh_hz);
+        Ok((
+            ActiveVirtualMonitor {
+                slot,
+                monitor_guid,
+                output_name,
+            },
+            add_out,
+        ))
+    }
+
+    pub fn add_extra_virtual_display_live(
+        width: u32,
+        height: u32,
+        refresh_hz: u32,
+    ) -> Result<String, VdaError> {
+        unsafe {
+            let mut guard = ACTIVE_SUDOVDA
+                .lock()
+                .map_err(|_| VdaError::TopologyError("ACTIVE_SUDOVDA mutex poisoned".into()))?;
+            if guard.is_none() {
+                let (handle, ping_stop, ping_thread) = open_sudovda_session_handle()?;
+                *guard = Some(ActiveSudoVdaSession {
+                    handle_raw: handle.0 as usize,
+                    monitors: Vec::new(),
+                    ping_stop,
+                    ping_thread,
+                });
+            }
+            let sess = guard.as_mut().expect("session initialized above");
+            let next_slot = (1u8..=(MAX_EXTRA_VIRTUAL_DISPLAYS as u8))
+                .find(|&s| !sess.monitors.iter().any(|m| m.slot == s))
+                .ok_or_else(|| {
+                    VdaError::TopologyError(format!(
+                        "已达到虚拟扩展屏上限（最多新增 {MAX_EXTRA_VIRTUAL_DISPLAYS} 块）"
+                    ))
+                })?;
+
+            let handle = HANDLE(sess.handle_raw as *mut _);
+            match attach_virtual_monitor_on_handle(handle, next_slot, width, height, refresh_hz) {
+                Ok((mon, _add_out)) => {
+                    let output_name = mon.output_name.clone();
+                    sess.monitors.push(mon);
+                    Ok(output_name)
+                }
+                Err(e) => {
+                    if sess.monitors.is_empty() {
+                        drop(guard);
+                        teardown_active_sudovda_session();
+                    }
+                    Err(e)
+                }
+            }
+        }
+    }
+
+    pub fn remove_extra_virtual_display_live(
+        output_name: Option<&str>,
+    ) -> Result<Option<String>, VdaError> {
+        let mut need_teardown_empty = false;
+        let removed_name = {
+            let mut guard = ACTIVE_SUDOVDA
+                .lock()
+                .map_err(|_| VdaError::TopologyError("ACTIVE_SUDOVDA mutex poisoned".into()))?;
+            let Some(sess) = guard.as_mut() else {
+                return Ok(None);
+            };
+            let pos = if let Some(target) = output_name.map(str::trim).filter(|s| !s.is_empty()) {
+                sess.monitors
+                    .iter()
+                    .position(|m| m.slot > 0 && m.output_name.eq_ignore_ascii_case(target))
+            } else {
+                sess.monitors.iter().rposition(|m| m.slot > 0)
+            };
+            let Some(idx) = pos else {
+                return Ok(None);
+            };
+            let mon = sess.monitors.remove(idx);
+            unsafe {
+                let handle = HANDLE(sess.handle_raw as *mut _);
+                remove_single_virtual_monitor(handle, mon.monitor_guid);
+            }
+            if sess.monitors.is_empty() {
+                need_teardown_empty = true;
+            }
+            Some(mon.output_name)
+        };
+
+        if need_teardown_empty {
+            teardown_active_sudovda_session();
+        } else if removed_name.is_some() {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        Ok(removed_name)
     }
 
     pub fn apply_virtual_only_live(
@@ -972,206 +1409,37 @@ mod windows_impl {
         refresh_hz: u32,
         exclusive: bool,
     ) -> Result<(), VdaError> {
-        // Tear down any previous SudoVDA virtual monitor cleanly before creating a fresh one.
+        // Tear down any previous SudoVDA virtual monitors cleanly before creating a fresh primary one.
         teardown_active_sudovda_session();
 
-        let device_path = probe_device_interface_for_guid(&SUDOVDA_GUID)
-            .ok_or(VdaError::AdapterUnavailable)?;
-
         unsafe {
-            let wide_path: Vec<u16> = device_path
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            let handle = CreateFileW(
-                PCWSTR(wide_path.as_ptr()),
-                (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                None,
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
-                None,
-            )
-            .map_err(|e| VdaError::TopologyError(format!("Open SudoVDA device failed: {e}")))?;
-
-            // 1. Verify protocol compatibility (0.2.x)
-            let mut proto = SudoVdaProtocolVersion::default();
-            let mut ret = 0u32;
-            if DeviceIoControl(
-                handle,
-                IOCTL_GET_PROTOCOL_VERSION,
-                None,
-                0,
-                Some(&mut proto as *mut _ as *mut _),
-                std::mem::size_of::<SudoVdaProtocolVersion>() as u32,
-                Some(&mut ret),
-                None,
-            )
-            .is_err()
-                || proto.major != 0
-                || proto.minor < 2
-            {
-                let _ = CloseHandle(handle);
-                return Err(VdaError::TopologyError(format!(
-                    "Incompatible SudoVDA protocol version {}.{}.{}",
-                    proto.major, proto.minor, proto.incremental
-                )));
-            }
-
-            // 2. Bind SudoVDA render adapter to primary hardware GPU LUID (best-effort)
-            if let Some(gpu_luid) = find_primary_hardware_gpu_luid() {
-                let set_adapter = VirtualDisplaySetRenderAdapterParams {
-                    adapter_luid: gpu_luid,
-                };
-                let mut r = 0u32;
-                let _ = DeviceIoControl(
-                    handle,
-                    IOCTL_SET_RENDER_ADAPTER,
-                    Some(&set_adapter as *const _ as *const _),
-                    std::mem::size_of::<VirtualDisplaySetRenderAdapterParams>() as u32,
-                    None,
-                    0,
-                    Some(&mut r),
-                    None,
-                );
-            }
-
-            // 3. Query watchdog timeout and start keepalive ping thread
-            let mut wd = VirtualDisplayGetWatchdogOut::default();
-            let mut wd_ret = 0u32;
-            let _ = DeviceIoControl(
-                handle,
-                IOCTL_GET_WATCHDOG,
-                None,
-                0,
-                Some(&mut wd as *mut _ as *mut _),
-                std::mem::size_of::<VirtualDisplayGetWatchdogOut>() as u32,
-                Some(&mut wd_ret),
-                None,
-            );
-            let ping_interval_ms = if wd.timeout > 0 {
-                ((wd.timeout as u64) * 1000 / 3).clamp(400, 3000)
-            } else {
-                1000
-            };
-            let ping_stop = Arc::new(AtomicBool::new(false));
-            let ping_stop_bg = ping_stop.clone();
-            let handle_raw = handle.0 as usize;
-            let ping_thread = std::thread::Builder::new()
-                .name("prismdesk-sudovda-ping".to_string())
-                .spawn(move || {
-                    let h = HANDLE(handle_raw as *mut _);
-                    while !ping_stop_bg.load(Ordering::Acquire) {
-                        let mut br = 0u32;
-                        let _ = DeviceIoControl(
-                            h,
-                            IOCTL_DRIVER_PING,
-                            None,
-                            0,
-                            None,
-                            0,
-                            Some(&mut br),
-                            None,
-                        );
-                        let deadline = Instant::now() + Duration::from_millis(ping_interval_ms);
-                        while Instant::now() < deadline && !ping_stop_bg.load(Ordering::Acquire) {
-                            std::thread::sleep(Duration::from_millis(100));
-                        }
-                    }
-                })
-                .ok();
-
-            // 4. Add dynamic virtual display with exact requested 2K resolution & refresh rate
-            let mut dev_name = [0u8; 14];
-            let label = b"PrismDesk2K";
-            dev_name[..label.len()].copy_from_slice(label);
-            let mut serial = [0u8; 14];
-            let ser = b"PRISMDESK001";
-            serial[..ser.len()].copy_from_slice(ser);
-
-            let add_params = VirtualDisplayAddParams {
-                width,
-                height,
-                refresh_rate: refresh_hz.max(30),
-                monitor_guid: PRISMDESK_VDA_MONITOR_GUID,
-                device_name: dev_name,
-                serial_number: serial,
-            };
-            let mut add_out = VirtualDisplayAddOut::default();
-            let mut add_ret = 0u32;
-            if let Err(e) = DeviceIoControl(
-                handle,
-                IOCTL_ADD_VIRTUAL_DISPLAY,
-                Some(&add_params as *const _ as *const _),
-                std::mem::size_of::<VirtualDisplayAddParams>() as u32,
-                Some(&mut add_out as *mut _ as *mut _),
-                std::mem::size_of::<VirtualDisplayAddOut>() as u32,
-                Some(&mut add_ret),
-                None,
+            let (handle, ping_stop, ping_thread) = open_sudovda_session_handle()?;
+            let (mon, add_out) = match attach_virtual_monitor_on_handle(
+                handle, 0, width, height, refresh_hz,
             ) {
-                ping_stop.store(true, Ordering::Release);
-                if let Some(th) = ping_thread {
-                    let _ = th.join();
+                Ok(res) => res,
+                Err(e) => {
+                    ping_stop.store(true, Ordering::Release);
+                    if let Some(th) = ping_thread {
+                        let _ = th.join();
+                    }
+                    let _ = CloseHandle(handle);
+                    return Err(e);
                 }
-                let _ = CloseHandle(handle);
-                return Err(VdaError::TopologyError(format!(
-                    "SudoVDA IOCTL_ADD_VIRTUAL_DISPLAY({width}x{height}@{refresh_hz}) failed: {e}"
-                )));
-            }
-
-            // 5. Wait for Windows Display Manager to attach the newly created virtual monitor
-            let mut resolved_name = None;
-            let wait_deadline = Instant::now() + Duration::from_millis(3000);
-            while Instant::now() < wait_deadline {
-                if let Some(name) = resolve_added_display_gdi_name(&add_out) {
-                    resolved_name = Some(name);
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-
-            let Some(output_name) = resolved_name else {
-                // Clean up virtual display if Windows didn't attach it in time
-                ping_stop.store(true, Ordering::Release);
-                if let Some(th) = ping_thread {
-                    let _ = th.join();
-                }
-                let remove = VirtualDisplayRemoveParams {
-                    monitor_guid: PRISMDESK_VDA_MONITOR_GUID,
-                };
-                let mut r = 0u32;
-                let _ = DeviceIoControl(
-                    handle,
-                    IOCTL_REMOVE_VIRTUAL_DISPLAY,
-                    Some(&remove as *const _ as *const _),
-                    std::mem::size_of::<VirtualDisplayRemoveParams>() as u32,
-                    None,
-                    0,
-                    Some(&mut r),
-                    None,
-                );
-                let _ = CloseHandle(handle);
-                return Err(VdaError::TopologyError(
-                    "Timed out waiting for Windows to attach newly created SudoVDA virtual display"
-                        .to_string(),
-                ));
             };
+            let output_name = mon.output_name.clone();
 
             if let Ok(mut slot) = ACTIVE_SUDOVDA.lock() {
                 *slot = Some(ActiveSudoVdaSession {
-                    handle_raw,
-                    monitor_guid: PRISMDESK_VDA_MONITOR_GUID,
-                    output_name: output_name.clone(),
+                    handle_raw: handle.0 as usize,
+                    monitors: vec![mon],
                     ping_stop,
                     ping_thread,
                 });
             }
 
-            // 6. Enforce requested resolution on the newly attached virtual display
-            ensure_gdi_display_mode(&output_name, width, height, refresh_hz);
-
-            // 7. Promote the newly created 2K virtual display to Primary at (0, 0) so Windows moves
-            // ALL desktop icons, taskbar, and open windows onto the streamed 2K display.
+            // Promote the newly created virtual display to Primary at (0, 0) so Windows moves
+            // ALL desktop icons, taskbar, and open windows onto the streamed display.
             // (Windows SetDisplayConfig requires the primary/sole source mode to sit at (0, 0).)
             if exclusive {
                 let (paths, mut modes) = query_raw_active_config().map_err(|e| {
@@ -1303,8 +1571,10 @@ mod tests {
     struct MockDisplayBackend {
         sudovda_present: AtomicBool,
         fail_apply: AtomicBool,
+        apply_calls: AtomicUsize,
         restore_calls: AtomicUsize,
         extend_calls: AtomicUsize,
+        extras: Mutex<Vec<String>>,
     }
 
     impl MockDisplayBackend {
@@ -1312,8 +1582,10 @@ mod tests {
             Self {
                 sudovda_present: AtomicBool::new(sudovda_present),
                 fail_apply: AtomicBool::new(false),
+                apply_calls: AtomicUsize::new(0),
                 restore_calls: AtomicUsize::new(0),
                 extend_calls: AtomicUsize::new(0),
+                extras: Mutex::new(Vec::new()),
             }
         }
     }
@@ -1355,11 +1627,13 @@ mod tests {
             if self.fail_apply.load(Ordering::SeqCst) {
                 return Err(VdaError::TopologyError("simulated apply error".into()));
             }
+            self.apply_calls.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
 
         fn restore_topology(&self, _snapshot: &DisplayTopologySnapshot) -> Result<(), VdaError> {
             self.restore_calls.fetch_add(1, Ordering::SeqCst);
+            self.extras.lock().unwrap().clear();
             Ok(())
         }
 
@@ -1367,6 +1641,72 @@ mod tests {
             self.extend_calls.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
+
+        fn active_virtual_output_name(&self) -> Option<String> {
+            (self.apply_calls.load(Ordering::SeqCst) > 0).then(|| r"\\.\DISPLAY99".to_string())
+        }
+
+        fn add_extra_virtual_display(
+            &self,
+            _width: u32,
+            _height: u32,
+            _refresh_hz: u32,
+        ) -> Result<String, VdaError> {
+            let mut ex = self.extras.lock().unwrap();
+            let name = format!(r"\\.\DISPLAY{}", 100 + ex.len());
+            ex.push(name.clone());
+            Ok(name)
+        }
+
+        fn remove_extra_virtual_display(
+            &self,
+            output_name: Option<&str>,
+        ) -> Result<Option<String>, VdaError> {
+            let mut ex = self.extras.lock().unwrap();
+            if let Some(target) = output_name {
+                if let Some(pos) = ex.iter().position(|n| n.eq_ignore_ascii_case(target)) {
+                    return Ok(Some(ex.remove(pos)));
+                }
+                return Ok(None);
+            }
+            Ok(ex.pop())
+        }
+
+        fn extra_virtual_output_names(&self) -> Vec<String> {
+            self.extras.lock().unwrap().clone()
+        }
+    }
+
+    #[test]
+    fn multi_virtual_display_add_remove_cap_and_idempotent_re_ensure() {
+        let backend = Arc::new(MockDisplayBackend::new(true));
+        let mgr = VirtualDisplayManager::new(backend.clone());
+
+        mgr.ensure_virtual_display(2560, 1440, 60, true).unwrap();
+        assert_eq!(backend.apply_calls.load(Ordering::SeqCst), 1);
+
+        // Idempotent re-ensure with identical mode & exclusivity must not recreate or wipe extras
+        let d2 = mgr.add_extra_virtual_display(2560, 1440, 60).unwrap();
+        assert_eq!(d2, r"\\.\DISPLAY100");
+        mgr.ensure_virtual_display(2560, 1440, 60, true).unwrap();
+        assert_eq!(backend.apply_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mgr.extra_virtual_output_names(), vec![r"\\.\DISPLAY100"]);
+
+        // Add up to MAX_EXTRA_VIRTUAL_DISPLAYS (3), 4th must be rejected
+        let d3 = mgr.add_extra_virtual_display(1920, 1080, 60).unwrap();
+        let d4 = mgr.add_extra_virtual_display(1920, 1080, 60).unwrap();
+        assert_eq!(mgr.extra_virtual_output_names(), vec![d2.clone(), d3.clone(), d4.clone()]);
+        assert!(mgr.add_extra_virtual_display(1920, 1080, 60).is_err());
+
+        // Remove specific extra and last extra
+        assert_eq!(mgr.remove_extra_virtual_display(Some(&d3)).unwrap(), Some(d3));
+        assert_eq!(mgr.extra_virtual_output_names(), vec![d2.clone(), d4.clone()]);
+        assert_eq!(mgr.remove_extra_virtual_display(None).unwrap(), Some(d4));
+        assert_eq!(mgr.extra_virtual_output_names(), vec![d2]);
+
+        // Restoring physical displays tears down remaining extras too
+        mgr.restore_physical_displays().unwrap();
+        assert!(mgr.extra_virtual_output_names().is_empty());
     }
 
     #[test]

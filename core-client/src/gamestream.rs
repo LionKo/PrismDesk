@@ -1549,11 +1549,19 @@ pub struct RemoteDisplayInfo {
     pub top: i32,
     pub is_virtual_display: bool,
     pub is_primary: bool,
+    #[serde(default)]
+    pub is_removable_virtual: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteDisplaysResponse {
     pub active_output: Option<String>,
+    #[serde(default)]
+    pub can_add_virtual: bool,
+    #[serde(default)]
+    pub added_output: Option<String>,
+    #[serde(default)]
+    pub removed_output: Option<String>,
     pub displays: Vec<RemoteDisplayInfo>,
 }
 
@@ -1875,6 +1883,73 @@ pub fn select_remote_display(
     )?;
     let path = format!("/prismdesk/displays?output={}", url_encode(output_name));
     let resp = sess.request_binary("POST", &path, &[], &[], Duration::from_secs(8))?;
+    if !(200..300).contains(&resp.status) {
+        return Err(GameStreamError::Http {
+            status: resp.status,
+            message: String::from_utf8_lossy(&resp.body).into_owned(),
+        });
+    }
+    serde_json::from_slice(&resp.body)
+        .map_err(|e| GameStreamError::Protocol(format!("parse /prismdesk/displays JSON: {e}")))
+}
+
+/// Dynamically adds an extra SudoVDA virtual extended display on the remote host
+/// (`POST /prismdesk/displays?action=add_virtual&width=...&height=...&fps=...`).
+pub fn add_remote_virtual_display(
+    host_ip: &str,
+    https_port: u16,
+    identity: &ClientIdentity,
+    pinned_server_cert_pem: Option<&str>,
+    width: u32,
+    height: u32,
+    fps: u32,
+) -> Result<RemoteDisplaysResponse, GameStreamError> {
+    let mut sess = PersistentMtlsSession::new(
+        host_ip,
+        https_port,
+        identity.clone(),
+        pinned_server_cert_pem,
+    )?;
+    let path = format!(
+        "/prismdesk/displays?action=add_virtual&width={}&height={}&fps={}",
+        width.max(800),
+        height.max(600),
+        fps.clamp(30, 240)
+    );
+    let resp = sess.request_binary("POST", &path, &[], &[], Duration::from_secs(12))?;
+    if !(200..300).contains(&resp.status) {
+        return Err(GameStreamError::Http {
+            status: resp.status,
+            message: String::from_utf8_lossy(&resp.body).into_owned(),
+        });
+    }
+    serde_json::from_slice(&resp.body)
+        .map_err(|e| GameStreamError::Protocol(format!("parse /prismdesk/displays JSON: {e}")))
+}
+
+/// Removes a user-added extra SudoVDA virtual extended display on the remote host
+/// (`POST /prismdesk/displays?action=remove_virtual[&output=...]`).
+pub fn remove_remote_virtual_display(
+    host_ip: &str,
+    https_port: u16,
+    identity: &ClientIdentity,
+    pinned_server_cert_pem: Option<&str>,
+    output_name: Option<&str>,
+) -> Result<RemoteDisplaysResponse, GameStreamError> {
+    let mut sess = PersistentMtlsSession::new(
+        host_ip,
+        https_port,
+        identity.clone(),
+        pinned_server_cert_pem,
+    )?;
+    let path = match output_name.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => format!(
+            "/prismdesk/displays?action=remove_virtual&output={}",
+            url_encode(name)
+        ),
+        None => "/prismdesk/displays?action=remove_virtual".to_string(),
+    };
+    let resp = sess.request_binary("POST", &path, &[], &[], Duration::from_secs(10))?;
     if !(200..300).contains(&resp.status) {
         return Err(GameStreamError::Http {
             status: resp.status,

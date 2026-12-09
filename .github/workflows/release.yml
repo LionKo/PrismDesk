@@ -146,9 +146,10 @@ jobs:
         with:
           tag_name: ${{ steps.ver.outputs.tag }}
           name: PrismDesk ${{ steps.ver.outputs.tag }}
+          body_path: installer/dist/release-notes.md
           draft: false
           prerelease: false
-          generate_release_notes: true
+          generate_release_notes: false
           files: |
             installer/dist/PrismDesk-Setup-${{ steps.ver.outputs.version }}-x64.exe
             installer/dist/SHA256SUMS.txt

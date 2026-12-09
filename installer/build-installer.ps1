@@ -212,6 +212,50 @@ function Find-SignedVirtualAudioPayload {
     }
 }
 
+function Get-ChangelogSectionForVersion {
+    param(
+        [string]$ChangelogPath,
+        [string]$Version
+    )
+    if ([string]::IsNullOrWhiteSpace($ChangelogPath) -or [string]::IsNullOrWhiteSpace($Version)) {
+        return ''
+    }
+    if (-not (Test-Path -LiteralPath $ChangelogPath -PathType Leaf)) {
+        return ''
+    }
+    $normVer = $Version.Trim().TrimStart('v', 'V')
+    if ([string]::IsNullOrWhiteSpace($normVer)) {
+        return ''
+    }
+    $escapedVer = [Regex]::Escape($normVer)
+    $headingPattern = "^##\s+\[v?$escapedVer\]"
+    $lines = [System.IO.File]::ReadAllLines($ChangelogPath, [System.Text.Encoding]::UTF8)
+    $capturing = $false
+    $collected = New-Object System.Collections.Generic.List[string]
+
+    foreach ($line in $lines) {
+        if (-not $capturing) {
+            if ($line -imatch $headingPattern) {
+                $capturing = $true
+            }
+            continue
+        }
+        if ($line -match '^##\s+\[' -or $line.Trim() -eq '---') {
+            break
+        }
+        $collected.Add($line)
+    }
+
+    while ($collected.Count -gt 0 -and [string]::IsNullOrWhiteSpace($collected[0])) {
+        $collected.RemoveAt(0)
+    }
+    while ($collected.Count -gt 0 -and [string]::IsNullOrWhiteSpace($collected[$collected.Count - 1])) {
+        $collected.RemoveAt($collected.Count - 1)
+    }
+
+    return ($collected -join "`n").Trim()
+}
+
 $makeNsisPath = Find-MakeNsis
 $signToolPath = Find-SignTool
 $npmCmd = Get-Command 'npm.cmd' -ErrorAction SilentlyContinue
@@ -225,6 +269,8 @@ $iconHash = $Version
 if (Test-Path -LiteralPath $iconSrc -PathType Leaf) {
     $iconHash = (Get-FileHash -LiteralPath $iconSrc -Algorithm SHA256).Hash.ToLowerInvariant().Substring(0, 8)
 }
+$changelogPath = Join-Path $repoRoot 'CHANGELOG.md'
+$releaseNotes = Get-ChangelogSectionForVersion -ChangelogPath $changelogPath -Version $Version
 
 $expectedSizeNote = if ($WebView2Mode -eq 'Offline') {
     'Offline WebView2 Standalone adds ~127 MB (total unified installer ~145-165 MB).'
@@ -238,6 +284,8 @@ if ($isDryRun) {
         architecture          = 'unified_4in1_single_product'
         version               = $Version
         icon_hash             = $iconHash
+        release_notes_found   = (-not [string]::IsNullOrWhiteSpace($releaseNotes))
+        release_notes_chars   = $releaseNotes.Length
         webview2_mode         = $WebView2Mode
         size_transparency     = $expectedSizeNote
         repo_root             = $repoRoot
@@ -489,11 +537,20 @@ $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 $exeItem = Get-Item -LiteralPath $outputExe
 $tagName = "v$Version"
+$releaseNotesFile = Join-Path $distDir 'release-notes.md'
+$releaseNotesBody = if ([string]::IsNullOrWhiteSpace($releaseNotes)) {
+    "PrismDesk $tagName"
+} else {
+    $releaseNotes
+}
+[System.IO.File]::WriteAllText($releaseNotesFile, ($releaseNotesBody + "`n"), $utf8NoBom)
+
 $latestManifest = [ordered]@{
     version        = $Version
     tag            = $tagName
     published_at   = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
     release_name   = "PrismDesk $tagName"
+    release_notes  = $releaseNotes
     release_url    = "https://github.com/$ReleaseRepo/releases/tag/$tagName"
     installer_name = $exeLeaf
     installer_url  = "https://github.com/$ReleaseRepo/releases/download/$tagName/$exeLeaf"
@@ -506,4 +563,5 @@ $latestManifestJson = ($latestManifest | ConvertTo-Json -Depth 4) + "`n"
 $exeSizeMb = [Math]::Round($exeItem.Length / 1MB, 2)
 Write-Host "Build complete: $outputExe ($exeSizeMb MB)" -ForegroundColor Green
 Write-Host "SHA-256: $installerHash"
-Write-Host "Update manifest: $(Join-Path $distDir 'latest.json')"
+Write-Host "Update manifest: $(Join-Path $distDir 'latest.json') (release_notes=$($releaseNotes.Length) chars)"
+Write-Host "Release notes  : $releaseNotesFile"

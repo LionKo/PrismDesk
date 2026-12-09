@@ -431,9 +431,11 @@ try {
         $j9.architecture -eq 'unified_4in1_single_product' -and
         ($null -ne $j9.virtual_audio_payload) -and
         $j9.icon_hash -eq $expectedIconHash -and
+        $j9.release_notes_found -eq $true -and
+        $j9.release_notes_chars -gt 20 -and
         $stepsJoined -match ("/DICON_HASH=" + [Regex]::Escape($expectedIconHash))
     )
-    Add-TestResult -Name 'DryRun: build-installer.ps1' -Passed $ok9 -Detail "exit=$($r9.ExitCode), arch=$($j9.architecture), iconHash=$($j9.icon_hash), audioPayloadFound=$($j9.virtual_audio_payload.found), source=$($j9.virtual_audio_payload.source)"
+    Add-TestResult -Name 'DryRun: build-installer.ps1' -Passed $ok9 -Detail "exit=$($r9.ExitCode), arch=$($j9.architecture), iconHash=$($j9.icon_hash), releaseNotesChars=$($j9.release_notes_chars), audioPayloadFound=$($j9.virtual_audio_payload.found), source=$($j9.virtual_audio_payload.source)"
 
     # 4j. install-virtual-audio.ps1 -DryRun (Managed mode with mock ROOT\SteamStreamingSpeakers INF in payload\)
     $mockAudioDir = Join-Path $tempTestDir 'driver-audio'

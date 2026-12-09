@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use thiserror::Error;
 
 /// Sentinel `dwExtraInfo` tag stamped onto every `SendInput` keyboard and mouse event injected
@@ -12,7 +13,7 @@ pub enum InputError {
     SendInputFailed { sent: u32, expected: u32 },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MouseButton {
     Left,
     Middle,
@@ -153,18 +154,106 @@ pub fn is_extended_vk(vk: u16) -> bool {
     )
 }
 
-/// Real Win32 `SendInput` keyboard & 1:1 absolute/relative mouse injector with active desktop tracking.
+/// Real Win32 `SendInput` keyboard & 1:1 absolute/relative mouse injector with active desktop
+/// tracking and held key/button bookkeeping so abnormal disconnects never leave stuck modifiers.
 #[derive(Debug, Default, Clone)]
 pub struct Win32InputInjector {
     #[cfg(windows)]
     last_desktop_name: Option<String>,
     #[cfg(windows)]
     last_desktop_check: Option<std::time::Instant>,
+    held_keys: HashSet<u16>,
+    held_buttons: HashSet<MouseButton>,
 }
 
 impl Win32InputInjector {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Updates pressed key/mouse-button tracking for teardown stuck-input release.
+    pub fn record_event_state(&mut self, event: InputEvent) {
+        match event {
+            InputEvent::Key {
+                vk_code,
+                pressed: true,
+            } => {
+                self.held_keys.insert(vk_code);
+            }
+            InputEvent::Key {
+                vk_code,
+                pressed: false,
+            } => {
+                self.held_keys.remove(&vk_code);
+            }
+            InputEvent::MouseButton {
+                button,
+                pressed: true,
+            } => {
+                self.held_buttons.insert(button);
+            }
+            InputEvent::MouseButton {
+                button,
+                pressed: false,
+            } => {
+                self.held_buttons.remove(&button);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn held_key_count(&self) -> usize {
+        self.held_keys.len()
+    }
+
+    pub fn held_button_count(&self) -> usize {
+        self.held_buttons.len()
+    }
+
+    /// Drains all currently held keys and mouse buttons into synthetic release events
+    /// (in deterministic order) without injecting OS input.
+    pub fn take_release_events(&mut self) -> Vec<InputEvent> {
+        let mut events = Vec::with_capacity(self.held_buttons.len() + self.held_keys.len());
+        for button in [
+            MouseButton::Left,
+            MouseButton::Middle,
+            MouseButton::Right,
+            MouseButton::X1,
+            MouseButton::X2,
+        ] {
+            if self.held_buttons.remove(&button) {
+                events.push(InputEvent::MouseButton {
+                    button,
+                    pressed: false,
+                });
+            }
+        }
+        let mut keys: Vec<u16> = self.held_keys.drain().collect();
+        keys.sort_unstable();
+        for vk_code in keys {
+            events.push(InputEvent::Key {
+                vk_code,
+                pressed: false,
+            });
+        }
+        events
+    }
+
+    /// Releases every currently held key and mouse button via Win32 `SendInput` (best-effort)
+    /// and returns the synthesized release events.
+    pub fn release_all_held(&mut self) -> Vec<InputEvent> {
+        let releases = self.take_release_events();
+        if releases.is_empty() {
+            return releases;
+        }
+        #[cfg(windows)]
+        {
+            self.sync_input_desktop(true);
+            for &ev in &releases {
+                let _ = windows_impl::inject_win32(ev, None);
+            }
+        }
+        releases
     }
 
     /// Proactively attaches the current thread to the active Win32 input desktop
@@ -203,6 +292,7 @@ impl Win32InputInjector {
         monitor_bounds: Option<MonitorBounds>,
         desktop_switched: bool,
     ) -> Result<(), InputError> {
+        self.record_event_state(event);
         #[cfg(windows)]
         {
             self.sync_input_desktop(desktop_switched);
@@ -622,6 +712,65 @@ mod tests {
         assert!(is_extended_vk(0x2C)); // PrintScreen
         assert!(is_extended_vk(0x03)); // Cancel
         assert!(!is_extended_vk(0x41)); // 'A'
+    }
+
+    #[test]
+    fn tracks_held_keys_and_buttons_and_synthesizes_release_events_on_teardown() {
+        let mut injector = Win32InputInjector::new();
+        injector.record_event_state(InputEvent::Key {
+            vk_code: 0xA2, // LControl
+            pressed: true,
+        });
+        injector.record_event_state(InputEvent::Key {
+            vk_code: 0x41, // 'A'
+            pressed: true,
+        });
+        injector.record_event_state(InputEvent::Key {
+            vk_code: 0x41, // released before disconnect
+            pressed: false,
+        });
+        injector.record_event_state(InputEvent::Key {
+            vk_code: 0x5B, // LWin
+            pressed: true,
+        });
+        injector.record_event_state(InputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed: true,
+        });
+        injector.record_event_state(InputEvent::MouseButton {
+            button: MouseButton::Right,
+            pressed: true,
+        });
+        injector.record_event_state(InputEvent::MouseButton {
+            button: MouseButton::Right,
+            pressed: false,
+        });
+
+        assert_eq!(injector.held_key_count(), 2);
+        assert_eq!(injector.held_button_count(), 1);
+
+        let releases = injector.take_release_events();
+        assert_eq!(
+            releases,
+            vec![
+                InputEvent::MouseButton {
+                    button: MouseButton::Left,
+                    pressed: false,
+                },
+                InputEvent::Key {
+                    vk_code: 0x5B,
+                    pressed: false,
+                },
+                InputEvent::Key {
+                    vk_code: 0xA2,
+                    pressed: false,
+                },
+            ]
+        );
+        assert_eq!(injector.held_key_count(), 0);
+        assert_eq!(injector.held_button_count(), 0);
+        // Second call is a clean no-op
+        assert!(injector.take_release_events().is_empty());
     }
 
     #[cfg(windows)]

@@ -644,17 +644,26 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
     );
 
     // 1. Fetch /serverinfo: prefer HTTPS when a server cert is pinned so TLS/cert errors
-    // propagate accurately (enabling auto-pair retry); update gs.https_port from host response.
+    // propagate accurately (enabling auto-pair retry) while network timeouts surface cleanly
+    // as network errors without triggering bogus TLS/cert diagnostics or double-waiting on HTTP.
     let server_info = match gs.get_server_info_https() {
         Ok(info) => info,
         Err(https_err) => {
             if matches!(https_err, GameStreamError::Tls(_))
                 && req.pinned_server_cert_pem.is_some()
             {
-                return Err(format!("查询目标主机 /serverinfo 失败: {https_err}"));
+                return Err(format!(
+                    "查询目标主机 /serverinfo 失败 (TLS 校验异常): {https_err}"
+                ));
             }
-            gs.get_server_info_http()
-                .map_err(|e| format!("查询目标主机 /serverinfo 失败: {e} (HTTPS: {https_err})"))?
+            if https_err.is_network_timeout() && req.pinned_server_cert_pem.is_some() {
+                return Err(format!(
+                    "查询目标主机 /serverinfo 失败 (网络超时): {https_err}"
+                ));
+            }
+            gs.get_server_info_http().map_err(|e| {
+                format!("查询目标主机 /serverinfo 失败 (网络连接异常): {e} (HTTPS: {https_err})")
+            })?
         }
     };
     // Only adopt server-advertised https_port when caller used default ports (not a dynamic local tunnel).
@@ -797,6 +806,12 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
     let disp_identity = gs.identity.clone();
     let disp_pinned_cert = req.pinned_server_cert_pem.clone();
 
+    let refresh_disp_in_flight = Arc::new(AtomicBool::new(false));
+    let refresh_disp_host_ip = req.host_ip.clone();
+    let refresh_disp_https_port = gs.https_port;
+    let refresh_disp_identity = gs.identity.clone();
+    let refresh_disp_pinned_cert = req.pinned_server_cert_pem.clone();
+
     let upload_in_flight = Arc::new(AtomicBool::new(false));
     let upload_host_ip = req.host_ip.clone();
     let upload_host_name = req.host_name.clone();
@@ -914,6 +929,26 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
                         if let Ok(active) = active_session_slot().lock() {
                             if let Some(sess) = active.as_ref() {
                                 sess.window.notify_privacy_toggle_result(active_opt, supported);
+                            }
+                        }
+                        // Privacy blackout adds/removes physical monitors on the host via SetDisplayConfig;
+                        // refresh /prismdesk/displays after a short settle delay so HUD display tabs stay accurate.
+                        if active_opt.is_some() {
+                            thread::sleep(Duration::from_millis(450));
+                            if let Ok(disp_resp) = crate::gamestream::list_remote_displays(
+                                &host_ip,
+                                https_port,
+                                &identity,
+                                pinned_cert.as_deref(),
+                            ) {
+                                if let Ok(active) = active_session_slot().lock() {
+                                    if let Some(sess) = active.as_ref() {
+                                        sess.window.update_remote_displays(
+                                            disp_resp.active_output,
+                                            disp_resp.displays,
+                                        );
+                                    }
+                                }
                             }
                         }
                         in_flight.store(false, Ordering::Release);
@@ -1094,18 +1129,42 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
                             &output_name,
                         ) {
                             Ok(resp) => {
+                                let total = resp.displays.len();
+                                let switched_label = resp
+                                    .active_output
+                                    .as_deref()
+                                    .and_then(|act| {
+                                        resp.displays
+                                            .iter()
+                                            .find(|d| d.output_name.eq_ignore_ascii_case(act))
+                                    })
+                                    .map(|d| {
+                                        if total <= 1 {
+                                            if d.is_virtual_display {
+                                                "虚拟屏".to_string()
+                                            } else {
+                                                "物理屏".to_string()
+                                            }
+                                        } else if d.is_virtual_display {
+                                            format!("虚拟{}", d.index)
+                                        } else {
+                                            format!("物理{}", d.index)
+                                        }
+                                    })
+                                    .unwrap_or_else(|| "已切屏".to_string());
                                 emit_log(
                                     "info",
                                     format!(
-                                        "已切换远端 {} ({}) 采集显示器为 {}",
-                                        host_name, host_ip, output_name
+                                        "已切换远端 {} ({}) 采集显示器为 {} ({})",
+                                        host_name, host_ip, output_name, switched_label
                                     ),
                                 );
                                 if let Ok(active) = active_session_slot().lock() {
                                     if let Some(sess) = active.as_ref() {
                                         sess.window
                                             .update_remote_displays(resp.active_output, resp.displays);
-                                        sess.window.show_action_feedback("已切屏", false);
+                                        sess.window
+                                            .show_action_feedback(&switched_label, false);
                                     }
                                 }
                             }
@@ -1117,6 +1176,53 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
                                 if let Ok(active) = active_session_slot().lock() {
                                     if let Some(sess) = active.as_ref() {
                                         sess.window.show_action_feedback("切屏失败", true);
+                                    }
+                                }
+                            }
+                        }
+                        in_flight.store(false, Ordering::Release);
+                    })
+                    .ok();
+            }),
+            on_refresh_displays: Arc::new(move || {
+                if refresh_disp_in_flight.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                let in_flight = refresh_disp_in_flight.clone();
+                let host_ip = refresh_disp_host_ip.clone();
+                let identity = refresh_disp_identity.clone();
+                let pinned_cert = refresh_disp_pinned_cert.clone();
+                let https_port = refresh_disp_https_port;
+
+                thread::Builder::new()
+                    .name("prismdesk-hud-refresh-displays".to_string())
+                    .spawn(move || {
+                        match crate::gamestream::list_remote_displays(
+                            &host_ip,
+                            https_port,
+                            &identity,
+                            pinned_cert.as_deref(),
+                        ) {
+                            Ok(resp) => {
+                                let count = resp.displays.len();
+                                if let Ok(active) = active_session_slot().lock() {
+                                    if let Some(sess) = active.as_ref() {
+                                        sess.window.update_remote_displays(
+                                            resp.active_output,
+                                            resp.displays,
+                                        );
+                                        sess.window.show_action_feedback(
+                                            &format!("{count}块屏"),
+                                            false,
+                                        );
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                emit_log("warn", format!("刷新远端显示器列表失败: {err}"));
+                                if let Ok(active) = active_session_slot().lock() {
+                                    if let Some(sess) = active.as_ref() {
+                                        sess.window.show_action_feedback("刷新失败", true);
                                     }
                                 }
                             }
@@ -1436,16 +1542,23 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
                 LIMELIGHT_CONNECTED.store(false, Ordering::Release);
                 GLOBAL_STREAM_ACTIVE.store(false, Ordering::Release);
                 forward_input.store(false, Ordering::Release);
-                // Mark stopping=true before closing window so WM_CLOSE does NOT invoke a duplicate stop
-                stopping_for_conn.store(true, Ordering::Release);
-                let stage_detail = last_stage_failure_slot()
-                    .lock()
-                    .ok()
-                    .and_then(|g| *g)
-                    .map(|(st, code)| format!("{} (code={})", ffi::stage_name(st), code))
-                    .unwrap_or_else(|| format!("error_code={rc}"));
-                let err_msg = format!("建立原生串流通道失败：{stage_detail}");
-                emit_log("error", format!("{err_msg}，已清理本地串流窗口"));
+                // Detect if the user already closed/disconnected the stream window during handshake
+                // (which calls LiInterruptConnection() and makes moonlight-common-c fail with code=-1).
+                let cancelled_by_user = stopping_for_conn.swap(true, Ordering::AcqRel);
+                let err_msg = if cancelled_by_user {
+                    emit_log("info", "握手期间已手动取消连接，已清理本地串流窗口");
+                    "已取消建立串流连接".to_string()
+                } else {
+                    let stage_detail = last_stage_failure_slot()
+                        .lock()
+                        .ok()
+                        .and_then(|g| *g)
+                        .map(|(st, code)| format!("{} (code={})", ffi::stage_name(st), code))
+                        .unwrap_or_else(|| format!("error_code={rc}"));
+                    let msg = format!("建立原生串流通道失败：{stage_detail}");
+                    emit_log("error", format!("{msg}，已清理本地串流窗口"));
+                    msg
+                };
                 if let Ok(mut active) = active_session_slot().lock() {
                     *active = None;
                 }
@@ -1565,17 +1678,24 @@ fn spawn_session_sync_workers(
         thread::Builder::new()
             .name("prismdesk-displays-query".to_string())
             .spawn(move || {
-                thread::sleep(Duration::from_millis(250));
-                if win.is_closed() || stop.load(Ordering::Acquire) {
-                    return;
-                }
-                if let Ok(resp) = crate::gamestream::list_remote_displays(
-                    &ip,
-                    https_port,
-                    &id,
-                    cert.as_deref(),
-                ) {
-                    win.update_remote_displays(resp.active_output, resp.displays);
+                // Query shortly after connect, plus one follow-up if the host was still settling SudoVDA.
+                for delay_ms in [250u64, 1_000u64] {
+                    thread::sleep(Duration::from_millis(delay_ms));
+                    if win.is_closed() || stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if let Ok(resp) = crate::gamestream::list_remote_displays(
+                        &ip,
+                        https_port,
+                        &id,
+                        cert.as_deref(),
+                    ) {
+                        let ready = !resp.displays.is_empty() && resp.active_output.is_some();
+                        win.update_remote_displays(resp.active_output, resp.displays);
+                        if ready {
+                            return;
+                        }
+                    }
                 }
             })
             .ok();

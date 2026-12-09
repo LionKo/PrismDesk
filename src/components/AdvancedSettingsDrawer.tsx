@@ -559,7 +559,7 @@ export const AdvancedSettingsDrawer: React.FC<AdvancedSettingsDrawerProps> = ({
             />
             <ToggleRow
               label="V-Sync 垂直同步"
-              subtitle="默认关闭（启用 ALLOW_TEARING 零等待呈现）以最低延迟；仅在画面撕裂明显时开启"
+              subtitle="默认关闭（启用三缓冲 Flip-Discard 无撕裂即时翻页 Present(0, 0)），兼具最低延迟与零频闪；仅在需要严格锁刷新率时开启"
               checked={options.vsync}
               onChange={(v) => update("vsync", v)}
             />

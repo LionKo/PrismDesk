@@ -839,31 +839,19 @@ func (d *NetDaemon) PingPeer(ctx context.Context, target string) (PingPeerRespon
 		}
 	}
 
-	pctx, cancel := context.WithTimeout(ctx, 4*time.Second)
-	defer cancel()
-	pr, perr := lc.Ping(pctx, ip, tailcfg.PingDisco)
-	if perr != nil {
-		msg := perr.Error()
-		return PingPeerResponse{
-			HostIP:         ip.String(),
-			Reachable:      false,
-			ConnectionType: "unknown",
-			RawOutput:      msg,
-			Error:          &msg,
-		}, nil
-	}
+	return runMultiProbeDiscoPing(
+		ctx,
+		ip,
+		3,
+		5*time.Second,
+		200*time.Millisecond,
+		func(pctx context.Context, target netip.Addr) (*ipnstate.PingResult, error) {
+			return lc.Ping(pctx, target, tailcfg.PingDisco)
+		},
+	), nil
+}
 
-	if pr.Err != "" {
-		msg := pr.Err
-		return PingPeerResponse{
-			HostIP:         ip.String(),
-			Reachable:      false,
-			ConnectionType: "unknown",
-			RawOutput:      msg,
-			Error:          &msg,
-		}, nil
-	}
-
+func pingResultFromTailcfg(ip netip.Addr, pr *ipnstate.PingResult) PingPeerResponse {
 	rttMs := float64(int(pr.LatencySeconds*100000+0.5)) / 100.0
 	connType := "unknown"
 	var relay *string
@@ -889,7 +877,101 @@ func (d *NetDaemon) PingPeer(ctx context.Context, target string) (PingPeerRespon
 		ConnectionType: connType,
 		Relay:          relay,
 		RawOutput:      fmt.Sprintf("pong from %s via %s in %.2fms", ip, rawVia, rttMs),
-	}, nil
+	}
+}
+
+// runMultiProbeDiscoPing sends up to maxProbes Disco pings within totalBudget, returning
+// immediately as soon as a direct path is established (matching `tailscale ping` so cold peers
+// punch through NAT instead of stopping on the first DERP-relayed probe).
+func runMultiProbeDiscoPing(
+	ctx context.Context,
+	ip netip.Addr,
+	maxProbes int,
+	totalBudget time.Duration,
+	probeDelay time.Duration,
+	pingFn func(context.Context, netip.Addr) (*ipnstate.PingResult, error),
+) PingPeerResponse {
+	if maxProbes <= 0 {
+		maxProbes = 1
+	}
+	deadline := time.Now().Add(totalBudget)
+	var bestReachable *PingPeerResponse
+	var lastErrMsg string
+
+	for attempt := 0; attempt < maxProbes; attempt++ {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			break
+		}
+		perProbe := remaining
+		if attempt < maxProbes-1 && perProbe > 2500*time.Millisecond {
+			perProbe = 2500 * time.Millisecond
+		}
+		pctx, cancel := context.WithTimeout(ctx, perProbe)
+		pr, perr := pingFn(pctx, ip)
+		cancel()
+
+		if perr != nil {
+			lastErrMsg = perr.Error()
+		} else if pr == nil {
+			lastErrMsg = "empty ping result"
+		} else if pr.Err != "" {
+			lastErrMsg = pr.Err
+		} else {
+			res := pingResultFromTailcfg(ip, pr)
+			if res.ConnectionType == "direct" {
+				return res
+			}
+			if bestReachable == nil ||
+				(res.TailscaleRTTMs != nil &&
+					(bestReachable.TailscaleRTTMs == nil || *res.TailscaleRTTMs <= *bestReachable.TailscaleRTTMs)) {
+				copied := res
+				bestReachable = &copied
+			}
+		}
+
+		if attempt+1 < maxProbes {
+			remAfter := time.Until(deadline)
+			if remAfter <= 0 {
+				break
+			}
+			wait := probeDelay
+			if wait > remAfter {
+				wait = remAfter
+			}
+			if wait > 0 {
+				select {
+				case <-ctx.Done():
+					if bestReachable != nil {
+						return *bestReachable
+					}
+					msg := ctx.Err().Error()
+					return PingPeerResponse{
+						HostIP:         ip.String(),
+						Reachable:      false,
+						ConnectionType: "unknown",
+						RawOutput:      msg,
+						Error:          &msg,
+					}
+				case <-time.After(wait):
+				}
+			}
+		}
+	}
+
+	if bestReachable != nil {
+		return *bestReachable
+	}
+	if lastErrMsg == "" {
+		lastErrMsg = "ping timed out"
+	}
+	return PingPeerResponse{
+		HostIP:         ip.String(),
+		Reachable:      false,
+		ConnectionType: "unknown",
+		RawOutput:      lastErrMsg,
+		Error:          &lastErrMsg,
+	}
 }
 
 func (d *NetDaemon) allocateLoopbackIPLocked(peerIP string) (string, error) {

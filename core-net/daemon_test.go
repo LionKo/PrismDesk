@@ -9,12 +9,22 @@ import (
 	"io"
 	"net"
 	"net/http/httptest"
+	"net/netip"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/tailscale/go-winio"
+	"tailscale.com/control/controlclient"
+	"tailscale.com/ipn"
+	"tailscale.com/ipn/ipnlocal"
+	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/ipn/store"
+	"tailscale.com/tsd"
 	"tailscale.com/tstest/integration"
 	"tailscale.com/tstest/integration/testcontrol"
+	"tailscale.com/types/logid"
+	"tailscale.com/wgengine"
 	"tailscale.com/wgengine/router"
 )
 
@@ -242,5 +252,389 @@ func TestNetDaemonNamedPipeTunnelAndWhoIsLocalPort(t *testing.T) {
 func TestOSRouterHookRegistered(t *testing.T) {
 	if !router.HookNewUserspaceRouter.IsSet() {
 		t.Fatalf("router.HookNewUserspaceRouter is not registered; blank import _ \"tailscale.com/wgengine/router/osrouter\" is required for Wintun OS-level TUN mode")
+	}
+}
+
+func startTestWintunLocalBackend(
+	t *testing.T,
+	stateDir string,
+	controlURL string,
+	hostname string,
+	loginFlags controlclient.LoginFlags,
+	prefs *ipn.Prefs,
+) (*ipnlocal.LocalBackend, func()) {
+	t.Helper()
+	quietLogf := func(string, ...any) {}
+
+	sys := tsd.NewSystem()
+	eng, err := wgengine.NewFakeUserspaceEngine(
+		quietLogf,
+		sys.Set,
+		sys.ControlKnobs(),
+		sys.HealthTracker.Get(),
+		sys.UserMetricsRegistry(),
+		sys.Bus.Get(),
+	)
+	if err != nil {
+		sys.Bus.Get().Close()
+		t.Fatalf("NewFakeUserspaceEngine: %v", err)
+	}
+	sys.Set(eng)
+	sys.HealthTracker.Get().SetMetricsRegistry(sys.UserMetricsRegistry())
+
+	statePath := filepath.Join(stateDir, "tailscaled.state")
+	st, err := store.New(quietLogf, statePath)
+	if err != nil {
+		eng.Close()
+		sys.Bus.Get().Close()
+		t.Fatalf("store.New(%s): %v", statePath, err)
+	}
+	sys.Set(st)
+
+	if w, ok := sys.Tun.GetOK(); ok {
+		w.Start()
+	}
+
+	var logID logid.PublicID
+	lb, err := ipnlocal.NewLocalBackend(quietLogf, logID, sys, loginFlags)
+	if err != nil {
+		eng.Close()
+		sys.Bus.Get().Close()
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	lb.SetVarRoot(stateDir)
+
+	if prefs == nil {
+		prefs = buildWintunInitialPrefs(WintunEngineConfig{
+			Hostname:   hostname,
+			StateDir:   stateDir,
+			ControlURL: controlURL,
+		})
+	}
+	if err := lb.Start(ipn.Options{UpdatePrefs: prefs}); err != nil {
+		lb.Shutdown()
+		eng.Close()
+		sys.Bus.Get().Close()
+		t.Fatalf("lb.Start: %v", err)
+	}
+
+	cleanup := func() {
+		lb.Shutdown()
+		eng.Close()
+		sys.Bus.Get().Close()
+	}
+	return lb, cleanup
+}
+
+func waitLocalBackendRunning(t *testing.T, lb *ipnlocal.LocalBackend, timeout time.Duration) (string, string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		st := lb.Status()
+		if st != nil && st.BackendState == "Running" && st.Self != nil && len(st.Self.TailscaleIPs) > 0 {
+			return string(st.Self.ID), preferredIP(st.Self.TailscaleIPs)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	st := lb.Status()
+	state := "<nil>"
+	if st != nil {
+		state = st.BackendState
+	}
+	t.Fatalf("LocalBackend did not reach Running within %v (state=%s)", timeout, state)
+	return "", ""
+}
+
+func TestWintunLocalBackendWindowsRestartPreservesLoginState(t *testing.T) {
+	// Verify our Wintun engine uses LocalBackendStartKeyOSNeutral + ForceDaemon=true
+	if wintunLocalBackendLoginFlags()&controlclient.LocalBackendStartKeyOSNeutral == 0 {
+		t.Fatalf("wintunLocalBackendLoginFlags must include LocalBackendStartKeyOSNeutral")
+	}
+
+	quietLogf := func(string, ...any) {}
+	derpMap := integration.RunDERPAndSTUN(t, quietLogf, "127.0.0.1")
+	control := &testcontrol.Server{
+		DERPMap:          derpMap,
+		Logf:             quietLogf,
+		AllNodesSameUser: true,
+	}
+	controlHTTP := httptest.NewServer(control)
+	defer controlHTTP.Close()
+
+	stateDir := t.TempDir()
+
+	// 1. First boot & interactive login (simulates initial login before version update)
+	lb1, close1 := startTestWintunLocalBackend(
+		t,
+		stateDir,
+		controlHTTP.URL,
+		"prismdesk-wintun-persist",
+		wintunLocalBackendLoginFlags(),
+		nil,
+	)
+	if err := lb1.StartLoginInteractive(context.Background()); err != nil {
+		close1()
+		t.Fatalf("StartLoginInteractive: %v", err)
+	}
+	nodeID1, ip1 := waitLocalBackendRunning(t, lb1, 20*time.Second)
+	t.Logf("[Persist] Initial login online: nodeID=%s ip=%s", nodeID1, ip1)
+
+	// 2. Full shutdown (simulates PrismDeskService stop + binary upgrade)
+	close1()
+
+	// 3. Cold restart on the exact same stateDir with ZERO StartLoginInteractive call
+	lb2, close2 := startTestWintunLocalBackend(
+		t,
+		stateDir,
+		controlHTTP.URL,
+		"prismdesk-wintun-persist",
+		wintunLocalBackendLoginFlags(),
+		nil,
+	)
+	defer close2()
+
+	nodeID2, ip2 := waitLocalBackendRunning(t, lb2, 20*time.Second)
+	if nodeID2 != nodeID1 || ip2 != ip1 {
+		t.Fatalf("expected persisted identity after restart (%s / %s), got (%s / %s)", nodeID1, ip1, nodeID2, ip2)
+	}
+	st2 := lb2.Status()
+	if st2.BackendState == "NeedsLogin" || st2.AuthURL != "" {
+		t.Fatalf("restarted Wintun backend unexpectedly requested login: state=%s authURL=%q", st2.BackendState, st2.AuthURL)
+	}
+	t.Logf("[Persist] Cold restart preserved identity: nodeID=%s ip=%s", nodeID2, ip2)
+}
+
+func TestWintunLegacyV018StateRecoveryOnUpgrade(t *testing.T) {
+	// Simulates a user who logged in on v0.1.8 (where tun_engine.go omitted
+	// LocalBackendStartKeyOSNeutral and left ForceDaemon=false, writing _current-profile
+	// while clearing server-mode-start-key) and then upgrades to the fixed build.
+	quietLogf := func(string, ...any) {}
+	derpMap := integration.RunDERPAndSTUN(t, quietLogf, "127.0.0.1")
+	control := &testcontrol.Server{
+		DERPMap:          derpMap,
+		Logf:             quietLogf,
+		AllNodesSameUser: true,
+	}
+	controlHTTP := httptest.NewServer(control)
+	defer controlHTTP.Close()
+
+	stateDir := t.TempDir()
+
+	legacyPrefs := ipn.NewPrefs()
+	legacyPrefs.Hostname = "prismdesk-v018-upgrade"
+	legacyPrefs.WantRunning = true
+	legacyPrefs.ForceDaemon = false
+	legacyPrefs.ControlURL = controlHTTP.URL
+	legacyPrefs.CorpDNS = true
+	legacyPrefs.RouteAll = true
+
+	// 1. Seed state file using legacy v0.1.8 flags (LoginDefault without OS-neutral flag)
+	lbLegacy, closeLegacy := startTestWintunLocalBackend(
+		t,
+		stateDir,
+		controlHTTP.URL,
+		"prismdesk-v018-upgrade",
+		controlclient.LoginDefault,
+		legacyPrefs,
+	)
+	if err := lbLegacy.StartLoginInteractive(context.Background()); err != nil {
+		closeLegacy()
+		t.Fatalf("legacy StartLoginInteractive: %v", err)
+	}
+	nodeID1, ip1 := waitLocalBackendRunning(t, lbLegacy, 20*time.Second)
+	closeLegacy()
+
+	// 2. Upgrade to fixed build: must recover existing v0.1.8 login automatically without re-auth!
+	lbFixed, closeFixed := startTestWintunLocalBackend(
+		t,
+		stateDir,
+		controlHTTP.URL,
+		"prismdesk-v018-upgrade",
+		wintunLocalBackendLoginFlags(),
+		nil,
+	)
+	defer closeFixed()
+
+	nodeID2, ip2 := waitLocalBackendRunning(t, lbFixed, 20*time.Second)
+	if nodeID2 != nodeID1 || ip2 != ip1 {
+		t.Fatalf("upgrade from v0.1.8 failed to preserve node identity: want (%s / %s), got (%s / %s)", nodeID1, ip1, nodeID2, ip2)
+	}
+	t.Logf("[Upgrade Recovery] Seamlessly recovered v0.1.8 state: nodeID=%s ip=%s", nodeID2, ip2)
+}
+
+func TestTsnetUserspaceRestartPreservesLoginState(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	quietLogf := func(string, ...any) {}
+	derpMap := integration.RunDERPAndSTUN(t, quietLogf, "127.0.0.1")
+	control := &testcontrol.Server{
+		DERPMap:          derpMap,
+		Logf:             quietLogf,
+		AllNodesSameUser: true,
+	}
+	controlHTTP := httptest.NewServer(control)
+	defer controlHTTP.Close()
+
+	stateDir := t.TempDir()
+
+	// 1. First NetDaemon instance logs in
+	pipe1 := fmt.Sprintf(`\\.\pipe\PrismDeskNetPersist1-%d`, time.Now().UnixNano())
+	d1 := NewNetDaemon(stateDir, "prismdesk-tsnet-persist", false, cancel)
+	ln1, err := listenControlPipe(pipe1)
+	if err != nil {
+		t.Fatalf("listen pipe1: %v", err)
+	}
+	ctx1, cancel1 := context.WithCancel(ctx)
+	go func() { _ = ServeIpcListener(ctx1, ln1, d1) }()
+
+	if resp := ipcCallPipe(t, pipe1, "start_login", StartLoginParams{
+		ControlURL:  controlHTTP.URL,
+		OpenBrowser: false,
+	}); !resp.Ok {
+		cancel1()
+		d1.Close()
+		t.Fatalf("start_login failed: %+v", resp)
+	}
+
+	var ip1 string
+	for i := 0; i < 60; i++ {
+		resp := ipcCallPipe(t, pipe1, "get_status", nil)
+		b, _ := json.Marshal(resp.Data)
+		var st DaemonStatus
+		_ = json.Unmarshal(b, &st)
+		if st.LoggedIn && st.SelfNode != nil && st.SelfNode.TailscaleIP != "" {
+			ip1 = st.SelfNode.TailscaleIP
+			break
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	if ip1 == "" {
+		cancel1()
+		d1.Close()
+		t.Fatalf("initial tsnet daemon did not reach LoggedIn")
+	}
+
+	// Shut down first instance cleanly (simulates upgrade & restart)
+	cancel1()
+	_ = ln1.Close()
+	d1.Close()
+
+	// 2. Cold restart new NetDaemon on the same stateDir with autostart (EnsureStarted, NO start_login)
+	pipe2 := fmt.Sprintf(`\\.\pipe\PrismDeskNetPersist2-%d`, time.Now().UnixNano())
+	d2 := NewNetDaemon(stateDir, "prismdesk-tsnet-persist", false, cancel)
+	defer d2.Close()
+	if err := d2.EnsureStarted(controlHTTP.URL, "", "prismdesk-tsnet-persist"); err != nil {
+		t.Fatalf("d2.EnsureStarted: %v", err)
+	}
+	ln2, err := listenControlPipe(pipe2)
+	if err != nil {
+		t.Fatalf("listen pipe2: %v", err)
+	}
+	ctx2, cancel2 := context.WithCancel(ctx)
+	defer cancel2()
+	go func() { _ = ServeIpcListener(ctx2, ln2, d2) }()
+
+	var ip2 string
+	for i := 0; i < 60; i++ {
+		resp := ipcCallPipe(t, pipe2, "get_status", nil)
+		b, _ := json.Marshal(resp.Data)
+		var st DaemonStatus
+		_ = json.Unmarshal(b, &st)
+		if st.NeedsLogin {
+			t.Fatalf("restarted tsnet daemon unexpectedly entered NeedsLogin: %+v", st)
+		}
+		if st.LoggedIn && st.SelfNode != nil && st.SelfNode.TailscaleIP != "" {
+			ip2 = st.SelfNode.TailscaleIP
+			break
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	if ip2 != ip1 {
+		t.Fatalf("expected tsnet IP %s after restart, got %s", ip1, ip2)
+	}
+	t.Logf("[tsnet Persist] Restart preserved Tailscale IP: %s", ip2)
+}
+
+func TestRunMultiProbeDiscoPingShortCircuitsOnDirect(t *testing.T) {
+	peerIP := netip.MustParseAddr("100.98.34.107")
+
+	// Case 1: Cold peer starts on DERP (2353ms), second probe punches through to Direct (4.17ms)
+	calls := 0
+	res := runMultiProbeDiscoPing(
+		context.Background(),
+		peerIP,
+		3,
+		2*time.Second,
+		5*time.Millisecond,
+		func(_ context.Context, _ netip.Addr) (*ipnstate.PingResult, error) {
+			calls++
+			if calls == 1 {
+				return &ipnstate.PingResult{DERPRegionCode: "sfo", LatencySeconds: 2.35319}, nil
+			}
+			return &ipnstate.PingResult{Endpoint: "14.145.65.25:4489", LatencySeconds: 0.00417}, nil
+		},
+	)
+	if calls != 2 {
+		t.Fatalf("expected short-circuit after 2 probes on direct upgrade, got %d", calls)
+	}
+	if !res.Reachable || res.ConnectionType != "direct" || res.TailscaleRTTMs == nil || *res.TailscaleRTTMs > 5.0 {
+		t.Fatalf("expected direct 4.17ms result, got %+v", res)
+	}
+
+	// Case 2: Already direct on probe 1 -> stops immediately after 1 probe
+	calls = 0
+	res2 := runMultiProbeDiscoPing(
+		context.Background(),
+		peerIP,
+		3,
+		2*time.Second,
+		5*time.Millisecond,
+		func(_ context.Context, _ netip.Addr) (*ipnstate.PingResult, error) {
+			calls++
+			return &ipnstate.PingResult{Endpoint: "14.145.65.25:4489", LatencySeconds: 0.0035}, nil
+		},
+	)
+	if calls != 1 || res2.ConnectionType != "direct" {
+		t.Fatalf("expected immediate 1-probe direct return, calls=%d res=%+v", calls, res2)
+	}
+
+	// Case 3: All 3 probes remain DERP -> returns lowest-RTT DERP result
+	calls = 0
+	latencies := []float64{2.35, 0.45, 0.62}
+	res3 := runMultiProbeDiscoPing(
+		context.Background(),
+		peerIP,
+		3,
+		2*time.Second,
+		5*time.Millisecond,
+		func(_ context.Context, _ netip.Addr) (*ipnstate.PingResult, error) {
+			lat := latencies[calls]
+			calls++
+			return &ipnstate.PingResult{DERPRegionCode: "sfo", LatencySeconds: lat}, nil
+		},
+	)
+	if calls != 3 || !res3.Reachable || res3.ConnectionType != "derp" || res3.TailscaleRTTMs == nil || *res3.TailscaleRTTMs != 450.0 {
+		t.Fatalf("expected best DERP 450ms across 3 probes, calls=%d res=%+v", calls, res3)
+	}
+
+	// Case 4: Probe 1 fails with timeout, probe 2 succeeds direct -> recovers cleanly
+	calls = 0
+	res4 := runMultiProbeDiscoPing(
+		context.Background(),
+		peerIP,
+		3,
+		2*time.Second,
+		5*time.Millisecond,
+		func(_ context.Context, _ netip.Addr) (*ipnstate.PingResult, error) {
+			calls++
+			if calls == 1 {
+				return nil, context.DeadlineExceeded
+			}
+			return &ipnstate.PingResult{Endpoint: "14.145.65.25:4489", LatencySeconds: 0.005}, nil
+		},
+	)
+	if calls != 2 || !res4.Reachable || res4.ConnectionType != "direct" {
+		t.Fatalf("expected direct recovery on probe 2, calls=%d res=%+v", calls, res4)
 	}
 }

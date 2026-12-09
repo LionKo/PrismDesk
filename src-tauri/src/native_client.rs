@@ -7,9 +7,10 @@
 use crate::config;
 use crate::logger;
 use crate::models::{
-    ActiveSession, AppRole, ColorRangeMode, LocalDisplayProfile, LogComponent, LogLevel,
-    PairedHost, PairingSession, PairingStage, QualityPreset, QualityPresetId, RemotePowerResult,
-    ShortcutItem, StreamLaunchOptions, StreamTelemetrySnapshot, VideoCodec, WindowMode,
+    ActiveSession, AppRole, ColorRangeMode, ConnectionType, LocalDisplayProfile, LogComponent,
+    LogLevel, PairedHost, PairingSession, PairingStage, QualityPreset, QualityPresetId,
+    RemotePowerResult, ShortcutItem, StreamLaunchOptions, StreamTelemetrySnapshot, VideoCodec,
+    WindowMode,
 };
 use chrono::Utc;
 use prismdesk_client::certs::{generate_pairing_pin, parse_pem_certificate, ClientIdentity};
@@ -21,10 +22,11 @@ use prismdesk_client::session::{
     self, ClientCodec, NativeConnectRequest, NativeSessionInfo,
 };
 use prismdesk_client::window::StreamWindowMode;
+use std::collections::HashMap;
 use std::fs;
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::thread;
 use std::time::Duration;
@@ -32,6 +34,8 @@ use std::time::Duration;
 static LOG_SINK_INIT: Once = Once::new();
 static ACTIVE_PAIRING: OnceLock<Mutex<Option<ActivePairingState>>> = OnceLock::new();
 static ACTIVE_SESSION_META: OnceLock<Mutex<Option<ActiveSessionMeta>>> = OnceLock::new();
+static TUNNEL_GEN_SEQ: AtomicU64 = AtomicU64::new(1);
+static TUNNEL_HOST_GEN: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
 
 #[derive(Debug, Clone)]
 struct ActiveSessionMeta {
@@ -299,12 +303,79 @@ fn normalize_cert_fingerprint(raw: &str) -> String {
     format!("SHA256:{}", stripped.to_ascii_uppercase())
 }
 
+fn is_transient_network_timeout(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    let is_auth_or_cert = lower.contains("invalidcertificate")
+        || lower.contains("certificate")
+        || lower.contains("unpaired")
+        || lower.contains("not paired")
+        || lower.contains("status 401")
+        || lower.contains("status 403")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden");
+    if is_auth_or_cert {
+        return false;
+    }
+    let is_hard_refused = lower.contains("connection refused")
+        || lower.contains("os error 10061")
+        || lower.contains("os error 10065")
+        || lower.contains("os error 10051");
+    if is_hard_refused {
+        return false;
+    }
+
+    lower.contains("os error 10060")
+        || lower.contains("os error 10054")
+        || lower.contains("timed out")
+        || lower.contains("timedout")
+        || lower.contains("wouldblock")
+        || lower.contains("connection reset")
+        || err.contains("超时")
+        || err.contains("没有正确答复")
+        || err.contains("连接尝试失败")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnectFailureAction {
+    WarmupRetry,
+    AutopairRetry,
+    Fail,
+}
+
+fn decide_connect_retry_action(
+    err: &str,
+    is_ts_peer: bool,
+    did_autopair: bool,
+) -> ConnectFailureAction {
+    if is_transient_network_timeout(err) {
+        return ConnectFailureAction::WarmupRetry;
+    }
+    if !did_autopair && is_ts_peer && should_retry_with_autopair(err) {
+        return ConnectFailureAction::AutopairRetry;
+    }
+    ConnectFailureAction::Fail
+}
+
+fn should_run_preconnect_disco_warmup(
+    is_ts_peer: bool,
+    known_conn_type: Option<ConnectionType>,
+) -> bool {
+    is_ts_peer && known_conn_type != Some(ConnectionType::Direct)
+}
+
 fn should_retry_with_autopair(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
     let is_unreachable = lower.contains("network/socket error: connect")
         || lower.contains("network/socket error: resolve")
         || lower.contains("connection refused")
-        || lower.contains("timed out");
+        || lower.contains("timed out")
+        || lower.contains("os error 10060")
+        || lower.contains("os error 10061")
+        || lower.contains("os error 10065")
+        || lower.contains("os error 10051")
+        || err.contains("连接尝试失败")
+        || err.contains("没有正确答复")
+        || err.contains("超时");
     if is_unreachable {
         return false;
     }
@@ -319,12 +390,152 @@ fn should_retry_with_autopair(err: &str) -> bool {
         || lower.contains("查询目标主机 /applist 失败")
 }
 
+fn tunnel_host_gen_map() -> &'static Mutex<HashMap<String, u64>> {
+    TUNNEL_HOST_GEN.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn normalize_tunnel_host_key(host_ip: &str) -> String {
+    host_ip.trim().to_ascii_lowercase()
+}
+
+fn bump_tunnel_gen(host_ip: &str) -> u64 {
+    let next = TUNNEL_GEN_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+    if let Ok(mut map) = tunnel_host_gen_map().lock() {
+        map.insert(normalize_tunnel_host_key(host_ip), next);
+    }
+    next
+}
+
+fn current_tunnel_gen(host_ip: &str) -> u64 {
+    tunnel_host_gen_map()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&normalize_tunnel_host_key(host_ip)).copied())
+        .unwrap_or(0)
+}
+
+fn is_host_session_active(host_ip: &str) -> bool {
+    session::list_active_sessions()
+        .iter()
+        .any(|s| s.host_ip.eq_ignore_ascii_case(host_ip))
+}
+
+fn should_close_embedded_tunnel(
+    host_ip: &str,
+    expected_gen: Option<u64>,
+    is_active_session: fn(&str) -> bool,
+) -> bool {
+    if is_active_session(host_ip) {
+        return false;
+    }
+    if let Some(expected) = expected_gen {
+        if current_tunnel_gen(host_ip) != expected {
+            return false;
+        }
+    }
+    true
+}
+
+struct EmbeddedTunnelGuard {
+    host_ip: String,
+    active: bool,
+    expected_gen: Option<u64>,
+    is_active_session: fn(&str) -> bool,
+    on_close: fn(&str),
+}
+
+impl EmbeddedTunnelGuard {
+    fn new(host_ip: String, via_embedded_tunnel: bool) -> Self {
+        let gen = current_tunnel_gen(&host_ip);
+        Self::with_hooks(
+            host_ip,
+            via_embedded_tunnel,
+            Some(gen),
+            is_host_session_active,
+            crate::network::close_embedded_tunnel_if_open,
+        )
+    }
+
+    fn new_for_gen(host_ip: String, via_embedded_tunnel: bool, expected_gen: u64) -> Self {
+        Self::with_hooks(
+            host_ip,
+            via_embedded_tunnel,
+            Some(expected_gen),
+            is_host_session_active,
+            crate::network::close_embedded_tunnel_if_open,
+        )
+    }
+
+    fn with_hooks(
+        host_ip: String,
+        via_embedded_tunnel: bool,
+        expected_gen: Option<u64>,
+        is_active_session: fn(&str) -> bool,
+        on_close: fn(&str),
+    ) -> Self {
+        Self {
+            host_ip,
+            active: via_embedded_tunnel,
+            expected_gen,
+            is_active_session,
+            on_close,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for EmbeddedTunnelGuard {
+    fn drop(&mut self) {
+        if self.active
+            && should_close_embedded_tunnel(&self.host_ip, self.expected_gen, self.is_active_session)
+        {
+            (self.on_close)(&self.host_ip);
+        }
+    }
+}
+
+fn spawn_embedded_tunnel_reaper(host_ip: String, expected_gen: u64) {
+    let _ = thread::Builder::new()
+        .name("prismdesk-tunnel-reaper".to_string())
+        .spawn(move || {
+            loop {
+                thread::sleep(Duration::from_millis(500));
+                if current_tunnel_gen(&host_ip) != expected_gen {
+                    // A newer connection attempt for this host took ownership of the tunnel.
+                    break;
+                }
+                if !is_host_session_active(&host_ip) {
+                    if should_close_embedded_tunnel(
+                        &host_ip,
+                        Some(expected_gen),
+                        is_host_session_active,
+                    ) {
+                        crate::network::close_embedded_tunnel_if_open(&host_ip);
+                        if let Ok(mut slot) = session_meta_store().lock() {
+                            if slot
+                                .as_ref()
+                                .is_some_and(|m| m.host_ip.eq_ignore_ascii_case(&host_ip))
+                            {
+                                *slot = None;
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        });
+}
+
 fn attempt_tailscale_autopair(
     host_ip: &str,
     fallback_host_name: &str,
     identity: ClientIdentity,
 ) -> Result<(String, String), String> {
     let ep = crate::network::resolve_transport_endpoint_sync(host_ip)?;
+    let mut tunnel_guard = EmbeddedTunnelGuard::new(host_ip.to_string(), ep.via_embedded_tunnel);
     let mut client = GameStreamClient::new(
         &ep.transport_host,
         ep.http_port,
@@ -374,6 +585,7 @@ fn attempt_tailscale_autopair(
                 ),
             );
 
+            tunnel_guard.disarm();
             Ok((result.server_cert_pem, resolved_host_name))
         }
         Err(err) => {
@@ -509,7 +721,28 @@ fn to_active_session(info: NativeSessionInfo, preset_override: Option<QualityPre
 #[tauri::command]
 pub async fn connect_native_session(options: StreamLaunchOptions) -> Result<ActiveSession, String> {
     ensure_client_log_sink();
+    let target_ip = options.host_ip.trim().to_string();
+    let target_name = if options.host_name.trim().is_empty() {
+        target_ip.clone()
+    } else {
+        options.host_name.trim().to_string()
+    };
 
+    match connect_native_session_inner(options).await {
+        Ok(session) => Ok(session),
+        Err(err) => {
+            logger::log_entry(
+                LogLevel::Error,
+                LogComponent::Client,
+                "prismdesk::native_client",
+                format!("连接 {} ({}) 失败: {}", target_name, target_ip, err),
+            );
+            Err(err)
+        }
+    }
+}
+
+async fn connect_native_session_inner(options: StreamLaunchOptions) -> Result<ActiveSession, String> {
     let host_ip = validate_host(&options.host_ip).map_err(|e| format!("目标地址非法: {e}"))?;
     let app_name = validate_app_name(&options.app_name)?;
     let local_display = if options.match_local_display && (options.width == 0 || options.height == 0 || options.fps == 0) {
@@ -585,18 +818,55 @@ pub async fn connect_native_session(options: StreamLaunchOptions) -> Result<Acti
         did_autopair = true;
     }
 
+    let connect_gen = bump_tunnel_gen(&host_ip);
     let ep_host_ip = host_ip.clone();
     let endpoint = tokio::task::spawn_blocking(move || {
         crate::network::resolve_transport_endpoint_sync(&ep_host_ip)
     })
     .await
     .map_err(|e| format!("解析网络隧道任务异常: {e}"))??;
+    let mut connect_tunnel_guard =
+        EmbeddedTunnelGuard::new_for_gen(host_ip.clone(), endpoint.via_embedded_tunnel, connect_gen);
 
     let transport_mode = if endpoint.via_embedded_tunnel {
         "embedded_tunnel".to_string()
     } else {
         "direct".to_string()
     };
+
+    // For cold Tailscale peers still on DERP (or unknown), trigger a brief bounded Disco warmup
+    // BEFORE launching high-bitrate video streaming so NAT hole-punching finishes instead of
+    // saturating a high-latency DERP relay with 80+ Mbps UDP traffic.
+    if is_ts_peer {
+        let probe_ip = host_ip.clone();
+        let known_conn_type = tokio::task::spawn_blocking(move || {
+            crate::network::query_peer_connection_type_sync(&probe_ip)
+        })
+        .await
+        .ok()
+        .flatten();
+        if should_run_preconnect_disco_warmup(is_ts_peer, known_conn_type) {
+            let warm_ip = host_ip.clone();
+            let warmup_res = tokio::time::timeout(
+                Duration::from_secs(3),
+                tokio::task::spawn_blocking(move || {
+                    crate::network::ping_network_peer_sync(&warm_ip)
+                }),
+            )
+            .await;
+            if let Ok(Ok(Ok(ping))) = warmup_res {
+                logger::log_entry(
+                    LogLevel::Info,
+                    LogComponent::Client,
+                    "prismdesk::native_client",
+                    format!(
+                        "连接前 Tailscale Disco 预热 {} 完成: reachable={}, type={:?}, rtt_ms={:?}",
+                        host_ip, ping.reachable, ping.connection_type, ping.tailscale_rtt_ms
+                    ),
+                );
+            }
+        }
+    }
 
     let mut req = NativeConnectRequest {
         host_ip: endpoint.transport_host.clone(),
@@ -648,14 +918,56 @@ pub async fn connect_native_session(options: StreamLaunchOptions) -> Result<Acti
 
     let preset = options.preset;
     let first_req = req.clone();
-    let first_attempt = tokio::task::spawn_blocking(move || session::start_native_session(first_req))
+    let mut attempt = tokio::task::spawn_blocking(move || session::start_native_session(first_req))
         .await
         .map_err(|e| format!("启动串流任务异常: {e}"))?;
 
-    let info = match first_attempt {
+    if let Err(ref first_err) = attempt {
+        if decide_connect_retry_action(first_err, is_ts_peer, did_autopair)
+            == ConnectFailureAction::WarmupRetry
+        {
+            logger::log_entry(
+                LogLevel::Warn,
+                LogComponent::Client,
+                "prismdesk::native_client",
+                format!(
+                    "初次连接 {} ({}) 遇到网络/DERP 握手超时（{}），正在预热链路并自动重试一次...",
+                    host_name, host_ip, first_err
+                ),
+            );
+            if is_ts_peer {
+                let warmup_ip = host_ip.clone();
+                let warmup_res = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    tokio::task::spawn_blocking(move || {
+                        crate::network::ping_network_peer_sync(&warmup_ip)
+                    }),
+                )
+                .await;
+                if let Ok(Ok(Ok(ping))) = warmup_res {
+                    logger::log_entry(
+                        LogLevel::Info,
+                        LogComponent::Client,
+                        "prismdesk::native_client",
+                        format!(
+                            "Tailscale 预热探测 {} 完成: reachable={}, type={:?}, rtt_ms={:?}",
+                            host_ip, ping.reachable, ping.connection_type, ping.tailscale_rtt_ms
+                        ),
+                    );
+                }
+            }
+            let retry_req = req.clone();
+            attempt = tokio::task::spawn_blocking(move || session::start_native_session(retry_req))
+                .await
+                .map_err(|e| format!("重试启动串流任务异常: {e}"))?;
+        }
+    }
+
+    let info = match attempt {
         Ok(session_info) => session_info,
         Err(first_err)
-            if !did_autopair && is_ts_peer && should_retry_with_autopair(&first_err) =>
+            if decide_connect_retry_action(&first_err, is_ts_peer, did_autopair)
+                == ConnectFailureAction::AutopairRetry =>
         {
             logger::log_entry(
                 LogLevel::Warn,
@@ -689,6 +1001,11 @@ pub async fn connect_native_session(options: StreamLaunchOptions) -> Result<Acti
         }
         Err(first_err) => return Err(first_err),
     };
+
+    connect_tunnel_guard.disarm();
+    if endpoint.via_embedded_tunnel {
+        spawn_embedded_tunnel_reaper(host_ip.clone(), connect_gen);
+    }
 
     if let Ok(mut slot) = session_meta_store().lock() {
         *slot = Some(ActiveSessionMeta {
@@ -849,6 +1166,7 @@ pub async fn remote_power_action(
     let req_action = canonical_action.to_string();
     let resp = tokio::task::spawn_blocking(move || {
         let ep = crate::network::resolve_transport_endpoint_sync(&req_ip)?;
+        let _tunnel_guard = EmbeddedTunnelGuard::new(req_ip.clone(), ep.via_embedded_tunnel);
         let client = GameStreamClient::new(
             &ep.transport_host,
             ep.http_port,
@@ -891,7 +1209,19 @@ pub async fn remote_power_action(
 
 /// Internal cleanup hook called by `tray.rs` when quitting PrismDesk cleanly.
 pub fn stop_all_local_sessions_silent() {
+    let active_hosts: Vec<String> = session::list_active_sessions()
+        .into_iter()
+        .map(|s| s.host_ip)
+        .collect();
     session::stop_all_local_sessions();
+    for ip in active_hosts {
+        crate::network::close_embedded_tunnel_if_open(&ip);
+    }
+    if let Ok(mut slot) = session_meta_store().lock() {
+        if let Some(meta) = slot.take() {
+            crate::network::close_embedded_tunnel_if_open(&meta.host_ip);
+        }
+    }
 }
 
 #[tauri::command]
@@ -971,6 +1301,7 @@ pub async fn start_native_pairing(
                     return;
                 }
             };
+            let _tunnel_guard = EmbeddedTunnelGuard::new(bg_ip.clone(), ep.via_embedded_tunnel);
 
             let mut client = match GameStreamClient::new(
                 &ep.transport_host,
@@ -1392,6 +1723,11 @@ pub fn get_shortcut_cheatsheet() -> Result<Vec<ShortcutItem>, String> {
             action: "切换实时性能监控 HUD".to_string(),
             description: "在顶部悬浮条实时显示 RTT / 解码耗时 / 帧率 / 码率 / 队列深度，便于验证低延迟与流畅度。".to_string(),
         },
+        ShortcutItem {
+            keys: "Ctrl + Alt + Shift + N".to_string(),
+            action: "快速切换下一块显示器".to_string(),
+            description: "在远端物理屏与虚拟屏之间循环切换；也支持 Ctrl+Alt+Shift+1~4 直接跳转，或在顶部 HUD 栏一键点击切换。".to_string(),
+        },
     ])
 }
 
@@ -1457,10 +1793,11 @@ mod tests {
     #[test]
     fn shortcuts_cover_all_five_chord_actions_including_privacy_and_hud() {
         let items = get_shortcut_cheatsheet().expect("shortcuts");
-        assert_eq!(items.len(), 5);
+        assert_eq!(items.len(), 6);
         assert!(items.iter().all(|s| s.keys.starts_with("Ctrl + Alt + Shift + ")));
         assert!(items.iter().any(|s| s.keys == "Ctrl + Alt + Shift + P"));
         assert!(items.iter().any(|s| s.keys == "Ctrl + Alt + Shift + D"));
+        assert!(items.iter().any(|s| s.keys == "Ctrl + Alt + Shift + N"));
         assert!(!items.iter().any(|s| s.keys == "Ctrl + Alt + Shift + M"));
         assert!(!items.iter().any(|s| s.keys == "Ctrl + Alt + Shift + S"));
     }
@@ -1489,6 +1826,9 @@ mod tests {
         ));
         assert!(!should_retry_with_autopair(
             "查询目标主机 /serverinfo 失败: network/socket error: connect 100.64.0.20:47989: connection refused"
+        ));
+        assert!(!should_retry_with_autopair(
+            "查询目标主机 /serverinfo 失败: TLS error: HTTPS write: 由于连接方在一段时间后没有正确答复或连接的主机没有反应，连接尝试失败。 (os error 10060)"
         ));
     }
 
@@ -1559,5 +1899,156 @@ mod tests {
         assert!(json.contains("\"accepted\":true"));
         assert!(json.contains("\"delay_secs\":5"));
         assert!(json.contains("\"message\":"));
+    }
+
+    #[test]
+    fn embedded_tunnel_guard_closes_on_drop_unless_disarmed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CLOSE_COUNT: AtomicUsize = AtomicUsize::new(0);
+        fn mock_close(_ip: &str) {
+            CLOSE_COUNT.fetch_add(1, Ordering::SeqCst);
+        }
+        fn never_active(_ip: &str) -> bool {
+            false
+        }
+        fn always_active(_ip: &str) -> bool {
+            true
+        }
+        CLOSE_COUNT.store(0, Ordering::SeqCst);
+
+        let host = "100.64.0.10";
+        let gen1 = bump_tunnel_gen(host);
+
+        // Matching generation + no active session -> closes on drop
+        {
+            let _guard = EmbeddedTunnelGuard::with_hooks(
+                host.into(),
+                true,
+                Some(gen1),
+                never_active,
+                mock_close,
+            );
+        }
+        assert_eq!(CLOSE_COUNT.load(Ordering::SeqCst), 1);
+
+        // Disarmed -> never closes
+        {
+            let mut guard = EmbeddedTunnelGuard::with_hooks(
+                host.into(),
+                true,
+                Some(gen1),
+                never_active,
+                mock_close,
+            );
+            guard.disarm();
+        }
+        assert_eq!(CLOSE_COUNT.load(Ordering::SeqCst), 1);
+
+        // Non-tunnel endpoint -> never closes
+        {
+            let _guard = EmbeddedTunnelGuard::with_hooks(
+                host.into(),
+                false,
+                Some(gen1),
+                never_active,
+                mock_close,
+            );
+        }
+        assert_eq!(CLOSE_COUNT.load(Ordering::SeqCst), 1);
+
+        // Active streaming session on same host (e.g. remote_power_action while streaming) -> skips close
+        {
+            let _guard = EmbeddedTunnelGuard::with_hooks(
+                host.into(),
+                true,
+                Some(gen1),
+                always_active,
+                mock_close,
+            );
+        }
+        assert_eq!(CLOSE_COUNT.load(Ordering::SeqCst), 1);
+
+        // Stale generation (rapid reconnect bumped tunnel gen before old reaper/guard dropped) -> skips close
+        {
+            let _stale_guard = EmbeddedTunnelGuard::with_hooks(
+                host.into(),
+                true,
+                Some(gen1),
+                never_active,
+                mock_close,
+            );
+            let gen2 = bump_tunnel_gen(host);
+            assert!(gen2 > gen1);
+            assert!(!should_close_embedded_tunnel(host, Some(gen1), never_active));
+            assert!(should_close_embedded_tunnel(host, Some(gen2), never_active));
+        }
+        assert_eq!(CLOSE_COUNT.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn transient_network_timeout_and_connect_retry_decision_are_accurate() {
+        let cold_derp_timeout = "查询目标主机 /serverinfo 失败: TLS error: HTTPS write: 由于连接方在一段时间后没有正确答复或连接的主机没有反应，连接尝试失败。 (os error 10060)";
+        assert!(is_transient_network_timeout(cold_derp_timeout));
+        assert!(!should_retry_with_autopair(cold_derp_timeout));
+        assert_eq!(
+            decide_connect_retry_action(cold_derp_timeout, true, false),
+            ConnectFailureAction::WarmupRetry
+        );
+
+        let net_timeout = "查询目标主机 /serverinfo 失败: network/socket error: HTTPS read timed out";
+        assert!(is_transient_network_timeout(net_timeout));
+        assert_eq!(
+            decide_connect_retry_action(net_timeout, true, true),
+            ConnectFailureAction::WarmupRetry
+        );
+
+        let cert_err = "远端主机启动/恢复会话失败: TLS error: InvalidCertificate";
+        assert!(!is_transient_network_timeout(cert_err));
+        assert_eq!(
+            decide_connect_retry_action(cert_err, true, false),
+            ConnectFailureAction::AutopairRetry
+        );
+        assert_eq!(
+            decide_connect_retry_action(cert_err, true, true),
+            ConnectFailureAction::Fail
+        );
+
+        let forbidden_err =
+            "远端主机启动/恢复会话失败: HTTP protocol error (status 403): Client certificate not paired";
+        assert!(!is_transient_network_timeout(forbidden_err));
+        assert_eq!(
+            decide_connect_retry_action(forbidden_err, true, false),
+            ConnectFailureAction::AutopairRetry
+        );
+
+        let refused_err =
+            "查询目标主机 /serverinfo 失败: network/socket error: connect 100.64.0.20:47989: connection refused (os error 10061)";
+        assert!(!is_transient_network_timeout(refused_err));
+        assert_eq!(
+            decide_connect_retry_action(refused_err, true, false),
+            ConnectFailureAction::Fail
+        );
+    }
+
+    #[test]
+    fn preconnect_disco_warmup_skips_direct_peers_and_warms_cold_tailscale_peers() {
+        assert!(!should_run_preconnect_disco_warmup(false, None));
+        assert!(!should_run_preconnect_disco_warmup(
+            false,
+            Some(ConnectionType::Derp)
+        ));
+        assert!(!should_run_preconnect_disco_warmup(
+            true,
+            Some(ConnectionType::Direct)
+        ));
+        assert!(should_run_preconnect_disco_warmup(true, None));
+        assert!(should_run_preconnect_disco_warmup(
+            true,
+            Some(ConnectionType::Derp)
+        ));
+        assert!(should_run_preconnect_disco_warmup(
+            true,
+            Some(ConnectionType::Unknown)
+        ));
     }
 }

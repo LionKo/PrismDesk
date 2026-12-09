@@ -44,6 +44,10 @@ pub fn run() {
             // Embedded network daemon auto-start: if user has saved embedded tsnet/headscale
             // credentials or explicitly selected embedded mode, start prismdesk-net in background
             // and sync host relay state without blocking UI startup.
+            // IMPORTANT: When Wintun OS-level TUN mode is configured (`embedded_tun_mode` or
+            // `%ProgramData%\PrismDesk\net-tun.json`), `PrismDeskService` owns `prismdesk-net --tun`
+            // with `%ProgramData%\PrismDesk\tsnet-state` — NEVER race it by spawning a user-space
+            // daemon on `%LOCALAPPDATA%`.
             {
                 let net_cfg = cfg.clone();
                 let _ = std::thread::Builder::new()
@@ -55,6 +59,24 @@ pub fn run() {
                         } else {
                             None
                         };
+                        let service_tun_configured = crate::network::is_service_tun_configured_sync();
+                        if !crate::network::should_spawn_userspace_net_daemon(
+                            &net_cfg,
+                            service_tun_configured,
+                        ) {
+                            // Give PrismDeskService a brief window to bring up prismdesk-net --tun IPC
+                            // right after an in-place upgrade or Windows boot; if still absent,
+                            // proactively ask PrismDeskService to (re)start prismdesk-net --tun.
+                            if !crate::network::wait_for_service_tun_ipc_sync(
+                                std::time::Duration::from_secs(2),
+                            ) {
+                                let _ = crate::network::ensure_service_tun_running_via_host_sync(
+                                    control_url,
+                                    true,
+                                );
+                            }
+                            return;
+                        }
                         let should_boot = matches!(
                             net_cfg.network_provider,
                             NetworkProviderMode::EmbeddedTsnet | NetworkProviderMode::Headscale

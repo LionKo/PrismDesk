@@ -35,8 +35,12 @@ RequestExecutionLevel admin
   !define PRODUCT_NAME "PrismDesk"
 !endif
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "0.1.8"
+  !define PRODUCT_VERSION "0.1.9"
 !endif
+!ifndef ICON_HASH
+  !define ICON_HASH "${PRODUCT_VERSION}"
+!endif
+!define APP_ICON_FILENAME "prismdesk-${ICON_HASH}.ico"
 !ifndef PRODUCT_PUBLISHER
   !define PRODUCT_PUBLISHER "PrismDesk Open Source Contributors"
 !endif
@@ -105,7 +109,8 @@ Page custom OptionsPageCreate OptionsPageLeave
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 
-!define MUI_FINISHPAGE_RUN "$INSTDIR\PrismDesk.exe"
+!define MUI_FINISHPAGE_RUN
+!define MUI_FINISHPAGE_RUN_FUNCTION "LaunchPrismDeskDeElevated"
 !define MUI_FINISHPAGE_RUN_TEXT "启动 ${PRODUCT_NAME}"
 !insertmacro MUI_PAGE_FINISH
 
@@ -315,21 +320,56 @@ Function OptionsPageLeave
 FunctionEnd
 
 ; ----------------------------------------------------------------------------
+; Locked-File-Safe Binary Deployment Macro
+; Prevents NSIS /S silent mode from silently skipping an overwritten .exe if
+; Windows Defender, kernel image teardown, or a lingering handle momentarily
+; holds a sharing lock: renames the old image aside (.old), writes the fresh
+; binary cleanly, and deletes (or /REBOOTOK schedules delete of) the .old copy.
+; ----------------------------------------------------------------------------
+!macro DeployLockedSafeExe STAGING_FILE DEST_NAME
+  Delete "$INSTDIR\${DEST_NAME}.old"
+  ClearErrors
+  File "${STAGING_FILE}"
+  ${If} ${Errors}
+    DetailPrint "检测到 ${DEST_NAME} 仍被短暂占用，正在执行安全重命名覆盖..."
+    ClearErrors
+    Rename "$INSTDIR\${DEST_NAME}" "$INSTDIR\${DEST_NAME}.old"
+    ClearErrors
+    File "${STAGING_FILE}"
+    Delete "$INSTDIR\${DEST_NAME}.old"
+    IfFileExists "$INSTDIR\${DEST_NAME}.old" 0 +2
+      Delete /REBOOTOK "$INSTDIR\${DEST_NAME}.old"
+  ${EndIf}
+!macroend
+
+; ----------------------------------------------------------------------------
 ; Main Install Section
 ; ----------------------------------------------------------------------------
 Section "PrismDesk Unified Core" SEC_CORE
   SetOutPath "$INSTDIR"
 
-  ; 0. Wait briefly for any running PrismDesk.exe / prismdesk-net.exe to exit gracefully before overwriting binaries
+  ; 0. Stop PrismDeskService cleanly FIRST (so service-hosted prismdesk-net --tun flushes state
+  ;    and exits cleanly) and poll until BOTH SCM service & all Session 0/1 PrismDeskService.exe
+  ;    processes exit, with taskkill /F /T fallback and explicit file-lock unlock wait.
+  DetailPrint "正在停止旧版后台宿主服务 (${SERVICE_NAME}) 并等待 Session 0/1 进程完全退出..."
+  nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$svc=Get-Service -Name ${SERVICE_NAME} -ErrorAction SilentlyContinue; if($$svc -and $$svc.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Stopped){ try{ Stop-Service -Name ${SERVICE_NAME} -NoWait -ErrorAction SilentlyContinue }catch{}; & sc.exe stop ${SERVICE_NAME} | Out-Null }; $$dl=(Get-Date).AddSeconds(15); while((Get-Date) -lt $$dl){ $$s=Get-Service -Name ${SERVICE_NAME} -ErrorAction SilentlyContinue; $$sa=($$null -ne $$s -and $$s.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Stopped); $$p=Get-Process -Name PrismDeskService,prismdesk-service -ErrorAction SilentlyContinue; if(-not $$sa -and -not $$p){ break }; Start-Sleep -Milliseconds 250 }"'
+  Pop $1
+  nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$rem=Get-Process -Name PrismDeskService,prismdesk-service -ErrorAction SilentlyContinue; if($$rem){ & taskkill.exe /F /IM PrismDeskService.exe /T | Out-Null; $$rem | Stop-Process -Force -ErrorAction SilentlyContinue }; $$dl=(Get-Date).AddSeconds(6); $$exe=\"$INSTDIR\PrismDeskService.exe\"; while((Get-Date) -lt $$dl){ $$p=Get-Process -Name PrismDeskService,prismdesk-service -ErrorAction SilentlyContinue; if(-not $$p){ if(-not (Test-Path -LiteralPath $$exe)){ break }; try{ $$fs=[System.IO.File]::Open($$exe,[System.IO.FileMode]::Open,[System.IO.FileAccess]::ReadWrite,[System.IO.FileShare]::None); $$fs.Dispose(); break }catch{} }; Start-Sleep -Milliseconds 250 }"'
+  Pop $1
+
+  ; 0b. Wait for any running PrismDesk.exe / user-space prismdesk-net.exe to exit gracefully
+  ;     (attempt graceful IPC shutdown on PrismDeskNetIPC before taskkill /F /T fallback).
   DetailPrint "正在检查并等待旧版 PrismDesk 主程序与内置网络引擎退出..."
-  nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$deadline=(Get-Date).AddSeconds(6); while((Get-Process -Name PrismDesk,prismdesk-net -ErrorAction SilentlyContinue) -and (Get-Date) -lt $$deadline){ Start-Sleep -Milliseconds 300 }; $$rem=Get-Process -Name PrismDesk,prismdesk-net -ErrorAction SilentlyContinue; if($$rem){ $$rem | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 400 }"'
+  nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "if(Get-Process -Name prismdesk-net -ErrorAction SilentlyContinue){ try{ $$pipe=New-Object System.IO.Pipes.NamedPipeClientStream(\".\",\"PrismDeskNetIPC\",[System.IO.Pipes.PipeDirection]::InOut); $$pipe.Connect(500); $$sw=New-Object System.IO.StreamWriter($$pipe); $$sw.AutoFlush=$$true; $$sw.WriteLine((@{method=\"shutdown\"}|ConvertTo-Json -Compress)); $$pipe.Dispose() }catch{} }; $$dl=(Get-Date).AddSeconds(8); while((Get-Process -Name PrismDesk,prismdesk-net -ErrorAction SilentlyContinue) -and (Get-Date) -lt $$dl){ Start-Sleep -Milliseconds 250 }"'
+  Pop $1
+  nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "if(Get-Process -Name PrismDesk -ErrorAction SilentlyContinue){ & taskkill.exe /F /IM PrismDesk.exe /T | Out-Null }; if(Get-Process -Name prismdesk-net -ErrorAction SilentlyContinue){ & taskkill.exe /F /IM prismdesk-net.exe /T | Out-Null }; Get-Process -Name PrismDesk,prismdesk-net -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 400"'
   Pop $1
 
   ; 1. Deploy PrismDesk.exe (Desktop UI + Native Embedded core-client + Tray), prismdesk-net.exe & compliance docs
   DetailPrint "正在部署 PrismDesk 主程序 (PrismDesk.exe)、内置组网引擎与开源清单..."
-  File "${STAGING_DIR}\PrismDesk.exe"
+  !insertmacro DeployLockedSafeExe "${STAGING_DIR}\PrismDesk.exe" "PrismDesk.exe"
   !if /FileExists "${STAGING_DIR}\prismdesk-net.exe"
-    File "${STAGING_DIR}\prismdesk-net.exe"
+    !insertmacro DeployLockedSafeExe "${STAGING_DIR}\prismdesk-net.exe" "prismdesk-net.exe"
   !endif
   !if /FileExists "${STAGING_DIR}\wintun.dll"
     File "${STAGING_DIR}\wintun.dll"
@@ -389,12 +429,9 @@ Section "PrismDesk Unified Core" SEC_CORE
   ; 3. Unified Host Service (PrismDeskService.exe) + VDA + Scoped Streaming Firewall
   ;    Skipped completely in Client-only mode.
   ${If} $RoleHostMode == "1"
-    DetailPrint "正在停止旧版宿主服务（如运行中）并部署 PrismDeskService.exe..."
-    nsExec::ExecToLog 'sc.exe stop ${SERVICE_NAME}'
-    Pop $1
-    Sleep 1500
+    DetailPrint "正在部署后台宿主服务 PrismDeskService.exe..."
     SetOutPath "$INSTDIR"
-    File "${STAGING_DIR}\PrismDeskService.exe"
+    !insertmacro DeployLockedSafeExe "${STAGING_DIR}\PrismDeskService.exe" "PrismDeskService.exe"
 
     !if /FileExists "${STAGING_DIR}\driver-vda\SudoVDA.inf"
       SetOutPath "$INSTDIR\driver-vda"
@@ -468,35 +505,88 @@ Section "PrismDesk Unified Core" SEC_CORE
   ; 5. Log Tailscale prerequisite status cleanly (never downloads or bundles Tailscale MSI)
   DetailPrint "$TailscaleStatusText"
 
-  ; 6. Shortcuts & Add/Remove Programs Registration
+  ; 6. Deploy Content-Hashed Application Icon, Shortcuts & Add/Remove Programs Registration
   SetOutPath "$INSTDIR"
+  !if /FileExists "${STAGING_DIR}\icon.ico"
+    CreateDirectory "$INSTDIR\icons"
+    SetOutPath "$INSTDIR\icons"
+    File "/oname=${APP_ICON_FILENAME}" "${STAGING_DIR}\icon.ico"
+    SetOutPath "$INSTDIR"
+  !endif
+
   SetShellVarContext all
   CreateDirectory "$SMPROGRAMS\${PRODUCT_NAME}"
-  CreateShortCut "$SMPROGRAMS\${PRODUCT_NAME}\${PRODUCT_NAME}.lnk" "$INSTDIR\PrismDesk.exe" "" "$INSTDIR\PrismDesk.exe" 0
-  CreateShortCut "$SMPROGRAMS\${PRODUCT_NAME}\卸载 ${PRODUCT_NAME}.lnk" "$INSTDIR\Uninstall.exe" "" "$INSTDIR\Uninstall.exe" 0
-  CreateShortCut "$DESKTOP\${PRODUCT_NAME}.lnk" "$INSTDIR\PrismDesk.exe" "" "$INSTDIR\PrismDesk.exe" 0
+
+  ; Delete existing shortcuts first so Windows Explorer observes fresh .lnk files with the new IconLocation
+  Delete "$SMPROGRAMS\${PRODUCT_NAME}\${PRODUCT_NAME}.lnk"
+  Delete "$SMPROGRAMS\${PRODUCT_NAME}\卸载 ${PRODUCT_NAME}.lnk"
+  Delete "$DESKTOP\${PRODUCT_NAME}.lnk"
+
+  !if /FileExists "${STAGING_DIR}\icon.ico"
+    CreateShortCut "$SMPROGRAMS\${PRODUCT_NAME}\${PRODUCT_NAME}.lnk" "$INSTDIR\PrismDesk.exe" "" "$INSTDIR\icons\${APP_ICON_FILENAME}" 0
+    CreateShortCut "$SMPROGRAMS\${PRODUCT_NAME}\卸载 ${PRODUCT_NAME}.lnk" "$INSTDIR\Uninstall.exe" "" "$INSTDIR\icons\${APP_ICON_FILENAME}" 0
+    CreateShortCut "$DESKTOP\${PRODUCT_NAME}.lnk" "$INSTDIR\PrismDesk.exe" "" "$INSTDIR\icons\${APP_ICON_FILENAME}" 0
+  !else
+    CreateShortCut "$SMPROGRAMS\${PRODUCT_NAME}\${PRODUCT_NAME}.lnk" "$INSTDIR\PrismDesk.exe" "" "$INSTDIR\PrismDesk.exe" 0
+    CreateShortCut "$SMPROGRAMS\${PRODUCT_NAME}\卸载 ${PRODUCT_NAME}.lnk" "$INSTDIR\Uninstall.exe" "" "$INSTDIR\Uninstall.exe" 0
+    CreateShortCut "$DESKTOP\${PRODUCT_NAME}.lnk" "$INSTDIR\PrismDesk.exe" "" "$INSTDIR\PrismDesk.exe" 0
+  !endif
 
   WriteUninstaller "$INSTDIR\Uninstall.exe"
+
+  ; Remove stale content-hashed icon files from earlier versions AFTER shortcuts point to the new icon
+  !if /FileExists "${STAGING_DIR}\icon.ico"
+    ClearErrors
+    FindFirst $0 $1 "$INSTDIR\icons\prismdesk-*.ico"
+    ${DoWhile} $1 != ""
+      ${If} $1 != "${APP_ICON_FILENAME}"
+        Delete "$INSTDIR\icons\$1"
+      ${EndIf}
+      FindNext $0 $1
+    ${Loop}
+    ${If} $0 != ""
+      FindClose $0
+    ${EndIf}
+    ClearErrors
+  !endif
 
   WriteRegStr HKLM "Software\${PRODUCT_NAME}" "InstallDir" "$INSTDIR"
   WriteRegStr HKLM "Software\${PRODUCT_NAME}" "Role" "$RoleHostMode"
   WriteRegStr HKLM "${UNINST_REG_KEY}" "DisplayName" "${PRODUCT_NAME}"
   WriteRegStr HKLM "${UNINST_REG_KEY}" "DisplayVersion" "${PRODUCT_VERSION}"
-  WriteRegStr HKLM "${UNINST_REG_KEY}" "DisplayIcon" "$INSTDIR\PrismDesk.exe,0"
+  !if /FileExists "${STAGING_DIR}\icon.ico"
+    WriteRegStr HKLM "${UNINST_REG_KEY}" "DisplayIcon" "$INSTDIR\icons\${APP_ICON_FILENAME},0"
+  !else
+    WriteRegStr HKLM "${UNINST_REG_KEY}" "DisplayIcon" "$INSTDIR\PrismDesk.exe,0"
+  !endif
   WriteRegStr HKLM "${UNINST_REG_KEY}" "Publisher" "${PRODUCT_PUBLISHER}"
   WriteRegStr HKLM "${UNINST_REG_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegStr HKLM "${UNINST_REG_KEY}" "InstallLocation" "$INSTDIR"
   WriteRegDWORD HKLM "${UNINST_REG_KEY}" "NoModify" 1
   WriteRegDWORD HKLM "${UNINST_REG_KEY}" "NoRepair" 1
 
-  ; Notify Windows Shell to refresh desktop / Start Menu shortcut icons after in-place upgrade
-  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
+  ; Notify Windows Shell to refresh desktop / Start Menu shortcut icons immediately after upgrade
+  ; SHCNE_UPDATEITEM (0x00002000) + SHCNF_PATHW|SHCNF_FLUSH (0x1005)
+  System::Call 'shell32::SHChangeNotify(i 0x00002000, i 0x1005, w "$DESKTOP\${PRODUCT_NAME}.lnk", p 0)'
+  System::Call 'shell32::SHChangeNotify(i 0x00002000, i 0x1005, w "$SMPROGRAMS\${PRODUCT_NAME}\${PRODUCT_NAME}.lnk", p 0)'
+  ; SHCNE_UPDATEDIR (0x00001000) + SHCNF_PATHW|SHCNF_FLUSH (0x1005)
+  System::Call 'shell32::SHChangeNotify(i 0x00001000, i 0x1005, w "$DESKTOP", p 0)'
+  ; SHCNE_ASSOCCHANGED (0x08000000) + SHCNF_IDLIST|SHCNF_FLUSH (0x1000)
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0x1000, p 0, p 0)'
 SectionEnd
 
+Function LaunchPrismDeskDeElevated
+  ; Launch PrismDesk.exe via explorer.exe so the UI runs de-elevated in the user session
+  Exec '"$WINDIR\explorer.exe" "$INSTDIR\PrismDesk.exe"'
+FunctionEnd
+
 Function .onInstSuccess
-  ${If} $RelaunchAfterInstall == "1"
-    ; Launch PrismDesk.exe via explorer.exe so the restarted UI runs de-elevated in the user session
-    Exec '"$WINDIR\explorer.exe" "$INSTDIR\PrismDesk.exe"'
+  ; In silent mode (/S /UPDATE=1 /RELAUNCH=1), MUI_PAGE_FINISH is skipped so relaunch here once.
+  ; In interactive wizard mode, MUI_FINISHPAGE_RUN_FUNCTION handles the single de-elevated launch.
+  ${If} ${Silent}
+    ${If} $RelaunchAfterInstall == "1"
+      Call LaunchPrismDeskDeElevated
+    ${EndIf}
   ${EndIf}
 FunctionEnd
 
@@ -546,34 +636,44 @@ Section "Uninstall"
   ; 4. Stop & delete PrismDeskService ONLY if ownership.json marks service.owned_by_prismdesk == true
   ${If} ${FileExists} "$OwnershipJsonPath"
     DetailPrint "正在清理 PrismDeskService Windows 服务..."
-    nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$j=Get-Content \"$OwnershipJsonPath\" -Raw|ConvertFrom-Json; if($$j.service -and $$j.service.owned_by_prismdesk -eq $$true){ Stop-Service ${SERVICE_NAME} -ErrorAction SilentlyContinue; sc.exe delete ${SERVICE_NAME} | Out-Null }"'
+    nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$j=Get-Content \"$OwnershipJsonPath\" -Raw|ConvertFrom-Json; if($$j.service -and $$j.service.owned_by_prismdesk -eq $$true){ try{ Stop-Service ${SERVICE_NAME} -NoWait -ErrorAction SilentlyContinue }catch{}; & sc.exe stop ${SERVICE_NAME} | Out-Null; $$dl=(Get-Date).AddSeconds(12); while((Get-Date) -lt $$dl){ $$s=Get-Service -Name ${SERVICE_NAME} -ErrorAction SilentlyContinue; $$p=Get-Process -Name PrismDeskService,prismdesk-service -ErrorAction SilentlyContinue; if(($$null -eq $$s -or $$s.Status -eq [System.ServiceProcess.ServiceControllerStatus]::Stopped) -and -not $$p){ break }; Start-Sleep -Milliseconds 250 }; if(Get-Process -Name PrismDeskService -ErrorAction SilentlyContinue){ & taskkill.exe /F /IM PrismDeskService.exe /T | Out-Null }; & sc.exe delete ${SERVICE_NAME} | Out-Null }"'
     Pop $1
   ${EndIf}
 
   ; 5. Never touch user's system Tailscale or %LOCALAPPDATA%\PrismDesk\prismdesk.json logs/config
   DetailPrint "已保留系统级 Tailscale 与用户配置/日志目录。"
 
-  ; 6. Remove PrismDesk binaries, scripts, VDA files, and shortcuts
+  ; 6. Remove PrismDesk binaries, icons, scripts, VDA files, and shortcuts
   SetShellVarContext all
   Delete "$DESKTOP\${PRODUCT_NAME}.lnk"
   RMDir /r "$SMPROGRAMS\${PRODUCT_NAME}"
 
-  ; Stop any running prismdesk-net.exe gracefully before removing binaries so Wintun adapter & routes clean up
-  nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Stop-Process -Name prismdesk-net -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 500"'
+  ; Stop any running PrismDesk.exe and prismdesk-net.exe gracefully before removing binaries
+  DetailPrint "正在停止运行中的 PrismDesk 主程序与内置网络引擎..."
+  nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "if(Get-Process -Name prismdesk-net -ErrorAction SilentlyContinue){ try{ $$pipe=New-Object System.IO.Pipes.NamedPipeClientStream(\".\",\"PrismDeskNetIPC\",[System.IO.Pipes.PipeDirection]::InOut); $$pipe.Connect(500); $$sw=New-Object System.IO.StreamWriter($$pipe); $$sw.AutoFlush=$$true; $$sw.WriteLine((@{method=\"shutdown\"}|ConvertTo-Json -Compress)); $$pipe.Dispose() }catch{} }; Get-Process -Name PrismDesk -ErrorAction SilentlyContinue | ForEach-Object { try{ $$_.CloseMainWindow() | Out-Null }catch{} }; $$dl=(Get-Date).AddSeconds(6); while((Get-Process -Name PrismDesk,prismdesk-net -ErrorAction SilentlyContinue) -and (Get-Date) -lt $$dl){ Start-Sleep -Milliseconds 250 }"'
+  Pop $1
+  nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "if(Get-Process -Name PrismDesk -ErrorAction SilentlyContinue){ & taskkill.exe /F /IM PrismDesk.exe /T | Out-Null }; if(Get-Process -Name prismdesk-net -ErrorAction SilentlyContinue){ & taskkill.exe /F /IM prismdesk-net.exe /T | Out-Null }; Get-Process -Name PrismDesk,prismdesk-net -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 400"'
   Pop $1
 
   Delete "$INSTDIR\PrismDesk.exe"
+  Delete "$INSTDIR\PrismDesk.exe.old"
   Delete "$INSTDIR\prismdesk-net.exe"
+  Delete "$INSTDIR\prismdesk-net.exe.old"
   Delete "$INSTDIR\wintun.dll"
   Delete "$INSTDIR\WebView2Loader.dll"
   Delete "$INSTDIR\PrismDeskService.exe"
+  Delete "$INSTDIR\PrismDeskService.exe.old"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\BOM.md"
   Delete "$INSTDIR\Uninstall.exe"
+  RMDir /r "$INSTDIR\icons"
   RMDir /r "$INSTDIR\scripts"
   RMDir /r "$INSTDIR\driver-vda"
   RMDir /r "$INSTDIR\driver-audio"
   RMDir "$INSTDIR"
+
+  System::Call 'shell32::SHChangeNotify(i 0x00001000, i 0x1005, w "$DESKTOP", p 0)'
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0x1000, p 0, p 0)'
 
   DeleteRegKey HKLM "${UNINST_REG_KEY}"
   DeleteRegKey HKLM "Software\${PRODUCT_NAME}"

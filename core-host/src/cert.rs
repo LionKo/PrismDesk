@@ -346,6 +346,20 @@ impl PairingManager {
             .any(|c| c.client_id == client_id)
     }
 
+    /// Revokes ONLY the paired client matching the exact TLS client certificate SHA-256 fingerprint.
+    /// Used by remote mTLS `/unpair` so an authenticated client can revoke only its own certificate
+    /// and never an arbitrary peer by `uniqueid` or shared `last_seen_ip`.
+    pub fn revoke_by_fingerprint(&self, fingerprint_sha256: &str) -> Result<bool, CertError> {
+        let mut guard = self.paired.lock().expect("paired mutex poisoned");
+        let before = guard.len();
+        guard.retain(|c| !c.cert_fingerprint_sha256.eq_ignore_ascii_case(fingerprint_sha256));
+        let removed = guard.len() != before;
+        if removed {
+            self.persist_locked(&guard)?;
+        }
+        Ok(removed)
+    }
+
     pub fn revoke_client(&self, client_id_or_fp: &str) -> Result<bool, CertError> {
         let mut guard = self.paired.lock().expect("paired mutex poisoned");
         let before = guard.len();
@@ -1039,6 +1053,44 @@ mod tests {
         assert!(reloaded_settings.lock_on_disconnect);
         assert_eq!(reloaded_settings.lock_on_disconnect_delay_secs, 60);
         assert!(reloaded_settings.block_local_input);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn revoke_by_fingerprint_matches_only_cert_fingerprint_never_id_or_ip() {
+        let tmp = std::env::temp_dir().join(format!("prismdesk-cert-revfp-{}", Uuid::new_v4()));
+        let id1 = HostIdentity::load_or_generate(&tmp.join("id1")).unwrap();
+        let id2 = HostIdentity::load_or_generate(&tmp.join("id2")).unwrap();
+        let mgr = PairingManager::load_or_create(&tmp).unwrap();
+        mgr.auto_pair_client_cert(
+            "client-id-1",
+            "Device1",
+            &id1.cert_pem,
+            &id1.fingerprint_sha256,
+            "100.64.0.10",
+        )
+        .unwrap();
+        mgr.auto_pair_client_cert(
+            "client-id-2",
+            "Device2",
+            &id2.cert_pem,
+            &id2.fingerprint_sha256,
+            "100.64.0.10",
+        )
+        .unwrap();
+
+        // Must NOT match client_id or shared last_seen_ip
+        assert!(!mgr.revoke_by_fingerprint("client-id-1").unwrap());
+        assert!(!mgr.revoke_by_fingerprint("100.64.0.10").unwrap());
+        assert_eq!(mgr.list_paired_clients().len(), 2);
+
+        // Matches ONLY the exact certificate fingerprint (case-insensitive)
+        assert!(mgr
+            .revoke_by_fingerprint(&id1.fingerprint_sha256.to_ascii_uppercase())
+            .unwrap());
+        assert!(!mgr.is_fingerprint_paired(&id1.fingerprint_sha256));
+        assert!(mgr.is_fingerprint_paired(&id2.fingerprint_sha256));
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -122,6 +122,7 @@ rules:\n\
   - PROCESS-NAME,tailscale.exe,DIRECT\n\
   - PROCESS-NAME,PrismDesk.exe,DIRECT\n\
   - PROCESS-NAME,PrismDeskService.exe,DIRECT\n\
+  - PROCESS-NAME,prismdesk-net.exe,DIRECT\n\
   - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve",
         filter_lines.join("\n")
     )
@@ -184,7 +185,7 @@ pub fn analyze_route_egress(
         return RouteEgressVerdict::Unknown;
     }
 
-    if combined.contains("tailscale") {
+    if combined.contains("tailscale") || combined.contains("prismdesk") {
         return RouteEgressVerdict::TailscaleDirect;
     }
 
@@ -1255,6 +1256,7 @@ mod tests {
         assert!(snippet.contains("+.ts.net"));
         assert!(snippet.contains("PROCESS-NAME,PrismDesk.exe,DIRECT"));
         assert!(snippet.contains("PROCESS-NAME,PrismDeskService.exe,DIRECT"));
+        assert!(snippet.contains("PROCESS-NAME,prismdesk-net.exe,DIRECT"));
         assert!(snippet.contains("PROCESS-NAME,tailscale.exe,DIRECT"));
         assert!(snippet.contains("PROCESS-NAME,tailscaled.exe,DIRECT"));
         assert!(!snippet.contains("Moonlight.exe"));
@@ -1274,6 +1276,10 @@ mod tests {
 
         assert_eq!(
             analyze_route_egress(Some("Tailscale"), Some("Tailscale Tunnel"), Some("0.0.0.0")),
+            RouteEgressVerdict::TailscaleDirect
+        );
+        assert_eq!(
+            analyze_route_egress(Some("PrismDesk"), Some("Wintun Userspace Tunnel"), Some("0.0.0.0")),
             RouteEgressVerdict::TailscaleDirect
         );
         assert!(matches!(

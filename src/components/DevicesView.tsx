@@ -149,6 +149,13 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
       tailscaleStatus?.running &&
       tailscaleStatus?.logged_in
   );
+  const tsReconnecting = Boolean(
+    tailscaleStatus &&
+      !tailscaleStatus.logged_in &&
+      !tailscaleStatus.needs_login &&
+      (tailscaleStatus.backend_state === "Starting" ||
+        tailscaleStatus.backend_state === "NoState")
+  );
 
   const handleCopySelfIp = async () => {
     if (!selfNode?.tailscale_ip) return;
@@ -422,6 +429,36 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
           <p className="mt-3 text-sm font-medium text-slate-600 dark:text-slate-300">
             正在发现同网络中的远程设备…
           </p>
+        </div>
+      ) : !tsReady && tsReconnecting ? (
+        <div className="pd-card flex flex-col items-center justify-center px-6 py-16 text-center">
+          <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-blue-50 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400">
+            <RefreshCw className="h-6 w-6 animate-spin" />
+          </div>
+          <h2 className="mt-4 text-base font-semibold text-slate-900 dark:text-slate-100">
+            正在自动恢复 Tailscale 连接…
+          </h2>
+          <p className="mt-1.5 max-w-md text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+            正在使用已保存的节点凭证重新接入您的 tailnet，通常数秒内自动完成，无需重新登录。
+          </p>
+          <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+            <button
+              type="button"
+              onClick={onRefresh}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-white/[0.1] dark:bg-[#1E222E] dark:text-slate-200"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              <span>立即刷新</span>
+            </button>
+            <button
+              type="button"
+              onClick={onOpenTailscaleLogin}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-white/[0.1] dark:bg-[#1E222E] dark:text-slate-200"
+            >
+              <LogIn className="h-3.5 w-3.5" />
+              <span>打开登录 / 网络设置</span>
+            </button>
+          </div>
         </div>
       ) : !tsReady ? (
         <div className="pd-card flex flex-col items-center justify-center px-6 py-16 text-center">

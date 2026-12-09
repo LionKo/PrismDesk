@@ -3,14 +3,15 @@
 //! Architecture:
 //! - Built-in Windows 10/11 Media Foundation MFTs (HEVC / H.264) with `MF_LOW_LATENCY` + `ICodecAPI`
 //!   (`CODECAPI_AVLowLatencyMode`) and D3D11VA zero-copy GPU textures (`IMFDXGIDeviceManager`).
-//! - Ultra-low-latency DXGI Flip-Discard SwapChain (`ALLOW_TEARING` + `FRAME_LATENCY_WAITABLE_OBJECT`
-//!   + `SetMaximumFrameLatency(1)`), handling `DXGI_STATUS_OCCLUDED` & minimized windows without stalling.
+//! - Triple-buffered tear-free DXGI Flip-Discard SwapChain (`BufferCount = 3`, `Present(0, 0)` when
+//!   VSync is off, `Present(1, 0)` when VSync is on, and `FRAME_LATENCY_WAITABLE_OBJECT` strictly
+//!   paired with `WaitForSingleObject`), eliminating Windows 11 MPO / VRR / tearing flicker.
 //! - Zero-backlog catch-up policy (`FrameBacklogPolicy`): skips presentation on stale/queued P-frames
 //!   while preserving DPB reference state, and flushes MFT + requests fresh IDR on hard lag ceilings.
 //! - Custom D3D11 HLSL NV12 -> BGRA pixel shader (dynamically compiled via `d3dcompiler_47.dll` with
-//!   automatic `ID3D11VideoProcessor` fallback): exact BT.709/BT.2020 Full (0..255) & Limited (16..235)
-//!   matrices, 1:1 point-sampled luma, 5-tap Catmull-Rom bicubic scaling, and FidelityFX-style CAS
-//!   contrast-adaptive luma sharpening for crisp desktop text clarity.
+//!   automatic `ID3D11VideoProcessor` fallback): decouples D3D11VA `D3D11_BIND_DECODER` DPB arrays via
+//!   fast VRAM `CopySubresourceRegion`, exact BT.709/BT.2020 Full & Limited matrices, 1:1 point-sampled
+//!   luma, 5-tap Catmull-Rom bicubic scaling, and FidelityFX-style CAS sharpening.
 
 use crate::ffi;
 use serde::{Deserialize, Serialize};
@@ -34,8 +35,8 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11PixelShader, ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
     ID3D11Texture2D, ID3D11VertexShader, ID3D11VideoContext, ID3D11VideoDevice,
     ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
-    ID3D11VideoProcessorOutputView, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_DECODER,
-    D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER,
+    ID3D11VideoProcessorOutputView, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE,
+    D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER,
     D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
     D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_MAPPED_SUBRESOURCE,
     D3D11_MAP_WRITE_DISCARD, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
@@ -56,10 +57,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 #[cfg(windows)]
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIDevice, IDXGIDevice1, IDXGIFactory2, IDXGIFactory5, IDXGISwapChain1,
-    IDXGISwapChain2, DXGI_ADAPTER_DESC1, DXGI_FEATURE_PRESENT_ALLOW_TEARING, DXGI_PRESENT,
-    DXGI_PRESENT_ALLOW_TEARING, DXGI_PRESENT_TEST, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
+    CreateDXGIFactory1, IDXGIDevice, IDXGIDevice1, IDXGIFactory2, IDXGISwapChain1,
+    IDXGISwapChain2, DXGI_ADAPTER_DESC1, DXGI_PRESENT, DXGI_PRESENT_TEST, DXGI_SCALING_STRETCH,
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
     DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
     DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
@@ -79,8 +79,7 @@ use windows::Win32::Media::MediaFoundation::{
     MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
     MF_E_TRANSFORM_TYPE_NOT_SET, MF_LOW_LATENCY, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
     MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE,
-    MF_SA_D3D11_AWARE, MF_SA_D3D11_BINDFLAGS, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
-    MF_VERSION,
+    MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
 };
 #[cfg(windows)]
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
@@ -95,6 +94,48 @@ use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
 #[cfg(windows)]
 const DXGI_STATUS_OCCLUDED_HR: HRESULT = HRESULT(0x087A_0001u32 as i32);
+
+/// Triple-buffered DXGI Flip-Discard swapchain count (avoids 2-buffer flip contention & flicker).
+pub const SWAP_CHAIN_BUFFER_COUNT: u32 = 3;
+
+/// `D3D11_BIND_SHADER_RESOURCE` (`0x8`) and `D3D11_BIND_DECODER` (`0x200`) bitmasks.
+pub const D3D11_BIND_SHADER_RESOURCE_BIT: u32 = 0x8;
+pub const D3D11_BIND_DECODER_BIT: u32 = 0x200;
+
+/// Computes tear-free DXGI Flip-Discard `(sync_interval, present_flags)` parameters.
+///
+/// - `vsync == false` -> `(0, 0)` (`Present(0, DXGI_PRESENT(0))`): non-blocking immediate flip
+///   discarding stale backbuffers without tearing, avoiding Windows 11 MPO / VRR (FreeSync/G-Sync)
+///   flicker caused by `DXGI_PRESENT_ALLOW_TEARING` on bursty 5fps<->144fps remote desktop streams.
+/// - `vsync == true`  -> `(1, 0)` (`Present(1, DXGI_PRESENT(0))`).
+#[inline]
+pub fn compute_present_params(vsync: bool) -> (u32, u32) {
+    if vsync {
+        (1, 0)
+    } else {
+        (0, 0)
+    }
+}
+
+/// Returns `true` iff the swapchain should be created with
+/// `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` (strictly paired with `WaitForSingleObject`
+/// in `present_decoded_sample`, so the waitable semaphore is never left unconsumed/desynced).
+#[inline]
+pub fn should_use_waitable_swapchain(config: DecoderConfig) -> bool {
+    config.vsync || config.frame_pacing
+}
+
+/// Returns `true` when an NV12 texture MUST be copied via GPU `CopySubresourceRegion` into a
+/// dedicated private `D3D11_BIND_SHADER_RESOURCE` surface before pixel-shader sampling.
+///
+/// Decouples active D3D11VA `D3D11_BIND_DECODER` / `Texture2DArray` (`ArraySize > 1`) DPB pools
+/// from 3D pixel shader reads so AMD/Intel/NVIDIA video decoders never race the shader on slice reuse.
+#[inline]
+pub fn should_copy_decoder_texture_before_srv(bind_flags: u32, array_size: u32) -> bool {
+    (bind_flags & D3D11_BIND_SHADER_RESOURCE_BIT) == 0
+        || (bind_flags & D3D11_BIND_DECODER_BIT) != 0
+        || array_size > 1
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct D3d11AdapterProbe {
@@ -1050,13 +1091,15 @@ impl Nv12ShaderPipeline {
         is_bt2020: bool,
         sharpness: u8,
     ) -> Result<(), String> {
-        let (srv_y, srv_uv) = if (in_desc.BindFlags & (D3D11_BIND_SHADER_RESOURCE.0 as u32)) != 0 {
-            create_nv12_srvs(device, input_tex, subresource, in_desc.ArraySize)?
-        } else {
-            let (copy_tex, sy, suv) = self.ensure_copy_nv12(device, in_desc.Width, in_desc.Height)?;
-            context.CopySubresourceRegion(&copy_tex, 0, 0, 0, 0, input_tex, subresource, None);
-            (sy, suv)
-        };
+        let (srv_y, srv_uv) =
+            if !should_copy_decoder_texture_before_srv(in_desc.BindFlags, in_desc.ArraySize) {
+                create_nv12_srvs(device, input_tex, subresource, in_desc.ArraySize)?
+            } else {
+                let (copy_tex, sy, suv) =
+                    self.ensure_copy_nv12(device, in_desc.Width, in_desc.Height)?;
+                context.CopySubresourceRegion(&copy_tex, 0, 0, 0, 0, input_tex, subresource, None);
+                (sy, suv)
+            };
 
         let (fit_l, fit_t, fit_r, fit_b) = fit_rect;
         let fit_w = (fit_r - fit_l).max(1) as u32;
@@ -1423,7 +1466,7 @@ impl D3d11MftVideoRenderer {
             }
             if let Some(sc) = &self.swap_chain {
                 if let Err(e) = sc.ResizeBuffers(
-                    2,
+                    SWAP_CHAIN_BUFFER_COUNT,
                     new_width,
                     new_height,
                     DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -1530,12 +1573,7 @@ impl D3d11MftVideoRenderer {
                 if let Some(rtv) = rtv {
                     let obsidian: [f32; 4] = [11.0 / 255.0, 14.0 / 255.0, 20.0 / 255.0, 1.0];
                     context.ClearRenderTargetView(&rtv, &obsidian);
-                    let present_flags = if self.tearing_supported {
-                        DXGI_PRESENT_ALLOW_TEARING
-                    } else {
-                        DXGI_PRESENT(0)
-                    };
-                    let _ = swap_chain.Present(0, present_flags);
+                    let _ = swap_chain.Present(0, DXGI_PRESENT(0));
                 }
             }
         }
@@ -1597,24 +1635,15 @@ impl D3d11MftVideoRenderer {
                     .GetParent()
                     .map_err(|e| format!("GetParent IDXGIFactory2 failed: {e}"))?;
 
-                let mut allow_tearing: i32 = 0;
-                if let Ok(factory5) = factory.cast::<IDXGIFactory5>() {
-                    if factory5
-                        .CheckFeatureSupport(
-                            DXGI_FEATURE_PRESENT_ALLOW_TEARING,
-                            &mut allow_tearing as *mut i32 as *mut std::ffi::c_void,
-                            std::mem::size_of::<i32>() as u32,
-                        )
-                        .is_ok()
-                    {
-                        self.tearing_supported = allow_tearing != 0;
-                    }
-                }
-
-                let mut sc_flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32;
-                if self.tearing_supported {
-                    sc_flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32;
-                }
+                // Keep ALLOW_TEARING disabled on Flip-Discard to eliminate Windows 11 MPO / VRR
+                // (FreeSync/G-Sync) flicker on bursty remote desktop streams; triple-buffered
+                // Flip-Discard with Present(0, 0) already achieves tear-free sub-frame latency.
+                self.tearing_supported = false;
+                let sc_flags = if should_use_waitable_swapchain(self.config) {
+                    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32
+                } else {
+                    0u32
+                };
 
                 let make_desc = |flags: u32| DXGI_SWAP_CHAIN_DESC1 {
                     Width: self.target_width,
@@ -1626,7 +1655,7 @@ impl D3d11MftVideoRenderer {
                         Quality: 0,
                     },
                     BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                    BufferCount: 2,
+                    BufferCount: SWAP_CHAIN_BUFFER_COUNT,
                     Scaling: DXGI_SCALING_STRETCH,
                     SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                     Flags: flags,
@@ -1636,14 +1665,14 @@ impl D3d11MftVideoRenderer {
                 let (swap_chain, effective_flags) =
                     match factory.CreateSwapChainForHwnd(&device, hwnd, &make_desc(sc_flags), None, None) {
                         Ok(sc) => (sc, sc_flags),
-                        Err(_) => {
-                            // Fallback without waitable/tearing flags on legacy drivers
-                            self.tearing_supported = false;
+                        Err(_) if sc_flags != 0 => {
+                            // Fallback without waitable flag on legacy drivers
                             let sc = factory
                                 .CreateSwapChainForHwnd(&device, hwnd, &make_desc(0), None, None)
                                 .map_err(|e| format!("CreateSwapChainForHwnd failed: {e}"))?;
                             (sc, 0)
                         }
+                        Err(e) => return Err(format!("CreateSwapChainForHwnd failed: {e}")),
                     };
                 self.swap_chain_flags = effective_flags;
 
@@ -1659,11 +1688,12 @@ impl D3d11MftVideoRenderer {
 
                 self.swap_chain = Some(swap_chain);
                 (self.log_fn)(&format!(
-                    "DXGI SwapChain 已创建: {}x{} (请求流 {}x{}, tearing={}, waitable={}, range={}, sharpness={})",
+                    "DXGI SwapChain 已创建: {}x{} (请求流 {}x{}, buffers={}, tearing={}, waitable={}, range={}, sharpness={})",
                     self.target_width,
                     self.target_height,
                     self.width,
                     self.height,
+                    SWAP_CHAIN_BUFFER_COUNT,
                     self.tearing_supported,
                     self.frame_latency_waitable.is_some(),
                     if self.config.color_range_full { "Full" } else { "Limited" },
@@ -1843,12 +1873,8 @@ impl D3d11MftVideoRenderer {
         if let Ok(attrs) = mft.GetAttributes() {
             let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
         }
-        if let Ok(out_attrs) = mft.GetOutputStreamAttributes(0) {
-            let _ = out_attrs.SetUINT32(
-                &MF_SA_D3D11_BINDFLAGS,
-                (D3D11_BIND_DECODER.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
-            );
-        }
+        // Keep decoder surfaces pure D3D11_BIND_DECODER (no forced D3D11_BIND_SHADER_RESOURCE)
+        // because Nv12ShaderPipeline decouples DPB slices via VRAM CopySubresourceRegion.
         if let Ok(codec_api) = mft.cast::<ICodecAPI>() {
             let low_lat = VARIANT::from(true);
             let _ = codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &low_lat);
@@ -2462,13 +2488,11 @@ impl D3d11MftVideoRenderer {
 
         let render_start = Instant::now();
 
-        // Bound GPU frame queue using the waitable swapchain object (only when pacing or vsync is active;
-        // for immediate ALLOW_TEARING low-latency mode we never block waiting for vblank).
+        // Bound GPU frame queue using the waitable swapchain object (only created when
+        // vsync or frame_pacing is active, so every created waitable object is always awaited).
         if let Some(waitable) = self.frame_latency_waitable {
-            if self.config.vsync || self.config.frame_pacing {
-                let timeout_ms = if self.config.vsync { 16 } else { 8 };
-                let _ = WaitForSingleObject(waitable, timeout_ms);
-            }
+            let timeout_ms = if self.config.vsync { 16 } else { 8 };
+            let _ = WaitForSingleObject(waitable, timeout_ms);
         }
 
         let Ok(buf) = sample.GetBufferByIndex(0) else {
@@ -2565,29 +2589,14 @@ impl D3d11MftVideoRenderer {
             }
         }
 
-        let (sync_interval, present_flags) = if self.config.vsync {
-            (1u32, DXGI_PRESENT(0))
-        } else if self.tearing_supported {
-            (0u32, DXGI_PRESENT_ALLOW_TEARING)
-        } else {
-            (0u32, DXGI_PRESENT(0))
-        };
-
-        let hr = swap_chain.Present(sync_interval, present_flags);
+        let (sync_interval, raw_present_flags) = compute_present_params(self.config.vsync);
+        let hr = swap_chain.Present(sync_interval, DXGI_PRESENT(raw_present_flags));
         if hr == DXGI_STATUS_OCCLUDED_HR {
             self.occluded = true;
             return;
         } else if hr.is_err() {
-            // If ALLOW_TEARING was rejected (e.g. mode transition), retry plain immediate flip once
-            if present_flags == DXGI_PRESENT_ALLOW_TEARING {
-                if let Err(e2) = swap_chain.Present(0, DXGI_PRESENT(0)).ok() {
-                    self.log_error_throttled(format!("SwapChain::Present failed: {e2}"));
-                    return;
-                }
-            } else {
-                self.log_error_throttled(format!("SwapChain::Present failed: {hr:?}"));
-                return;
-            }
+            self.log_error_throttled(format!("SwapChain::Present failed: {hr:?}"));
+            return;
         }
 
         let render_ms = render_start.elapsed().as_secs_f32() * 1000.0;
@@ -2899,13 +2908,63 @@ mod tests {
         assert!((ema_f32(4.0, 9.0) - 5.0).abs() < 1e-5);
     }
 
+    #[test]
+    fn swapchain_anti_flicker_invariants_triple_buffer_tear_free_waitable_and_decoder_copy() {
+        // 1. Triple-buffered Flip-Discard avoids 2-buffer flip starvation & flicker
+        assert_eq!(SWAP_CHAIN_BUFFER_COUNT, 3);
+
+        // 2. Present never uses DXGI_PRESENT_ALLOW_TEARING (0x200) by default or under vsync
+        assert_eq!(compute_present_params(false), (0, 0));
+        assert_eq!(compute_present_params(true), (1, 0));
+
+        // 3. Waitable swapchain flag is strictly paired with WaitForSingleObject usage
+        let default_cfg = DecoderConfig::default();
+        assert!(!default_cfg.vsync && !default_cfg.frame_pacing);
+        assert!(!should_use_waitable_swapchain(default_cfg));
+
+        let vsync_cfg = DecoderConfig {
+            vsync: true,
+            ..default_cfg
+        };
+        assert!(should_use_waitable_swapchain(vsync_cfg));
+
+        let pacing_cfg = DecoderConfig {
+            frame_pacing: true,
+            ..default_cfg
+        };
+        assert!(should_use_waitable_swapchain(pacing_cfg));
+
+        // 4. D3D11VA decoder surfaces and Texture2DArray (>1 slice) ALWAYS decouple via CopySubresourceRegion
+        assert!(should_copy_decoder_texture_before_srv(
+            D3D11_BIND_DECODER_BIT | D3D11_BIND_SHADER_RESOURCE_BIT,
+            4
+        ));
+        assert!(should_copy_decoder_texture_before_srv(
+            D3D11_BIND_DECODER_BIT | D3D11_BIND_SHADER_RESOURCE_BIT,
+            1
+        ));
+        assert!(should_copy_decoder_texture_before_srv(
+            D3D11_BIND_DECODER_BIT,
+            2
+        ));
+        assert!(should_copy_decoder_texture_before_srv(
+            D3D11_BIND_SHADER_RESOURCE_BIT,
+            2
+        ));
+        // Only a dedicated single-slice non-decoder SRV texture (e.g. cpu_upload_nv12_tex) binds directly
+        assert!(!should_copy_decoder_texture_before_srv(
+            D3D11_BIND_SHADER_RESOURCE_BIT,
+            1
+        ));
+    }
+
     #[cfg(windows)]
     #[test]
     fn hlsl_nv12_catmull_rom_cas_shader_compiles_and_renders_texture_array_and_single_slice() {
         use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
         use windows::Win32::Graphics::Direct3D11::{
-            D3D11_BIND_RENDER_TARGET, D3D11_CREATE_DEVICE_FLAG, D3D11_CPU_ACCESS_READ,
-            D3D11_MAP_READ, D3D11_USAGE_STAGING,
+            D3D11_BIND_DECODER, D3D11_BIND_RENDER_TARGET, D3D11_CREATE_DEVICE_FLAG,
+            D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_USAGE_STAGING,
         };
         unsafe {
             // Always verify HLSL compilation (works on headless CI runners without any GPU).
@@ -3122,6 +3181,27 @@ mod tests {
                         px_copy[0] >= 250 && px_copy[1] >= 250 && px_copy[2] >= 250,
                         "[{label}] CopySubresourceRegion fallback slice 1 limited white failed, got BGRA={px_copy:?}"
                     );
+                }
+
+                // 4. Sequential rapid slice cycling across ArraySize=4 (simulates D3D11VA DPB ring):
+                // decoupled CopySubresourceRegion must render exact monotonic luma with zero stale/black frames.
+                let luma_steps = [40u8, 100u8, 170u8, 220u8];
+                let mut prev_luma = 0u8;
+                for (slice_idx, &y_val) in luma_steps.iter().enumerate() {
+                    if let Some(px) = try_nv12_and_draw(4, slice_idx as u32, true, y_val, true) {
+                        assert!(
+                            (px[0] as i32 - y_val as i32).abs() <= 2
+                                && (px[1] as i32 - y_val as i32).abs() <= 2
+                                && (px[2] as i32 - y_val as i32).abs() <= 2,
+                            "[{label}] rapid DPB slice {slice_idx} (y={y_val}) failed, got BGRA={px:?}"
+                        );
+                        assert!(
+                            px[0] > prev_luma,
+                            "[{label}] slice {slice_idx} did not advance monotonically (prev={prev_luma}, got={})",
+                            px[0]
+                        );
+                        prev_luma = px[0];
+                    }
                 }
             };
 

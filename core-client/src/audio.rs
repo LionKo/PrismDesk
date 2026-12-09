@@ -7,7 +7,9 @@
 use crate::ffi::OPUS_MULTISTREAM_CONFIGURATION;
 use core_opus::OpusDecoder;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use windows::core::{GUID, PWSTR};
@@ -35,6 +37,30 @@ const MF_AUDIO_FORMAT_OPUS: GUID = GUID::from_u128(0x0000704F_0000_0010_8000_00A
 const WAVE_FORMAT_PCM: u16 = 1;
 #[cfg(windows)]
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
+
+/// Standard Windows WASAPI HRESULT codes indicating the active render endpoint was removed,
+/// switched, or invalidated (e.g. headphone plug/unplug or default playback device change).
+pub const AUDCLNT_E_DEVICE_INVALIDATED_CODE: i32 = 0x8889_0004u32 as i32;
+pub const AUDCLNT_E_ENDPOINT_CREATE_FAILED_CODE: i32 = 0x8889_000Fu32 as i32;
+pub const AUDCLNT_E_SERVICE_NOT_RUNNING_CODE: i32 = 0x8889_0010u32 as i32;
+pub const AUDCLNT_E_RESOURCES_INVALIDATED_CODE: i32 = 0x8889_0026u32 as i32;
+
+/// Returns `true` when a WASAPI HRESULT indicates the current audio endpoint was invalidated
+/// or removed and should be reopened on the new default Windows render device.
+#[inline]
+pub fn is_wasapi_device_invalidated_hr(hr_code: i32) -> bool {
+    matches!(
+        hr_code,
+        AUDCLNT_E_DEVICE_INVALIDATED_CODE
+            | AUDCLNT_E_ENDPOINT_CREATE_FAILED_CODE
+            | AUDCLNT_E_SERVICE_NOT_RUNNING_CODE
+            | AUDCLNT_E_RESOURCES_INVALIDATED_CODE
+    )
+}
+
+/// Minimum interval between WASAPI endpoint reopen attempts to avoid COM thrashing when
+/// no playback device is attached.
+const WASAPI_REOPEN_COOLDOWN: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioStackProbe {
@@ -180,6 +206,8 @@ pub struct WasapiOpusAudioRenderer {
     log_fn: Arc<dyn Fn(&str) + Send + Sync>,
     packets_received: u64,
     opus_decoder: Option<OpusDecoder>,
+    started: AtomicBool,
+    last_reopen_attempt: Option<Instant>,
 
     #[cfg(windows)]
     audio_client: Option<IAudioClient>,
@@ -229,6 +257,8 @@ impl WasapiOpusAudioRenderer {
             log_fn,
             packets_received: 0,
             opus_decoder,
+            started: AtomicBool::new(false),
+            last_reopen_attempt: None,
             #[cfg(windows)]
             audio_client: None,
             #[cfg(windows)]
@@ -331,6 +361,7 @@ impl WasapiOpusAudioRenderer {
     }
 
     pub fn start(&self) {
+        self.started.store(true, Ordering::Release);
         #[cfg(windows)]
         unsafe {
             if let Some(client) = &self.audio_client {
@@ -340,12 +371,90 @@ impl WasapiOpusAudioRenderer {
     }
 
     pub fn stop(&self) {
+        self.started.store(false, Ordering::Release);
         #[cfg(windows)]
         unsafe {
             if let Some(client) = &self.audio_client {
                 let _ = client.Stop();
             }
         }
+    }
+
+    /// Reopens the default Windows WASAPI render endpoint after `AUDCLNT_E_DEVICE_INVALIDATED`
+    /// (e.g. Bluetooth/USB headset plug/unplug or default output switch), rate-limited by
+    /// `WASAPI_REOPEN_COOLDOWN` so missing hardware never causes COM activation storms.
+    #[cfg(windows)]
+    fn reopen_wasapi_endpoint(&mut self, force_immediate: bool) -> bool {
+        if !force_immediate {
+            if let Some(last) = self.last_reopen_attempt {
+                if last.elapsed() < WASAPI_REOPEN_COOLDOWN {
+                    return false;
+                }
+            }
+        }
+        self.last_reopen_attempt = Some(Instant::now());
+
+        unsafe {
+            if let Some(old_client) = self.audio_client.take() {
+                let _ = old_client.Stop();
+            }
+            self.render_client = None;
+            self.buffer_frame_count = 0;
+
+            self.init_windows();
+
+            if let Some(new_client) = &self.audio_client {
+                if self.started.load(Ordering::Acquire) {
+                    let _ = new_client.Start();
+                }
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    /// Writes decoded `pcm_i16` frames to the active WASAPI render buffer.
+    /// Returns `Err(hr_code)` if a WASAPI call fails so the caller can trigger device recovery.
+    #[cfg(windows)]
+    unsafe fn write_pcm_to_wasapi(&self, pcm_i16: &[i16]) -> Result<(), i32> {
+        let (Some(audio_client), Some(render_client)) = (&self.audio_client, &self.render_client)
+        else {
+            return Ok(());
+        };
+
+        let ch = self.channels.max(1) as u32;
+        let frames = (pcm_i16.len() as u32) / ch;
+        if frames == 0 {
+            return Ok(());
+        }
+        let padding = audio_client.GetCurrentPadding().map_err(|e| e.code().0)?;
+        let available = self.buffer_frame_count.saturating_sub(padding);
+        let to_write = frames.min(available);
+        if to_write == 0 {
+            return Ok(());
+        }
+
+        let dst = render_client.GetBuffer(to_write).map_err(|e| e.code().0)?;
+        let sample_count = (to_write * ch) as usize;
+        if self.wasapi_is_float {
+            let floats = pcm_i16_to_wasapi_f32(&pcm_i16[..sample_count]);
+            std::ptr::copy_nonoverlapping(
+                floats.as_ptr() as *const u8,
+                dst,
+                sample_count * std::mem::size_of::<f32>(),
+            );
+        } else {
+            std::ptr::copy_nonoverlapping(
+                pcm_i16.as_ptr() as *const u8,
+                dst,
+                sample_count * std::mem::size_of::<i16>(),
+            );
+        }
+        render_client
+            .ReleaseBuffer(to_write, 0)
+            .map_err(|e| e.code().0)?;
+        Ok(())
     }
 
     /// Decodes a single Opus audio packet (or runs PLC when `opus_bytes` is empty)
@@ -380,41 +489,22 @@ impl WasapiOpusAudioRenderer {
 
         #[cfg(windows)]
         unsafe {
-            let (Some(audio_client), Some(render_client)) =
-                (&self.audio_client, &self.render_client)
-            else {
-                return;
-            };
-
-            let ch = self.channels.max(1) as u32;
-            let frames = (pcm_i16.len() as u32) / ch;
-            if frames == 0 {
-                return;
-            }
-            let padding = audio_client.GetCurrentPadding().unwrap_or(0);
-            let available = self.buffer_frame_count.saturating_sub(padding);
-            let to_write = frames.min(available);
-            if to_write == 0 {
-                return;
-            }
-
-            if let Ok(dst) = render_client.GetBuffer(to_write) {
-                let sample_count = (to_write * ch) as usize;
-                if self.wasapi_is_float {
-                    let floats = pcm_i16_to_wasapi_f32(&pcm_i16[..sample_count]);
-                    std::ptr::copy_nonoverlapping(
-                        floats.as_ptr() as *const u8,
-                        dst,
-                        sample_count * std::mem::size_of::<f32>(),
-                    );
-                } else {
-                    std::ptr::copy_nonoverlapping(
-                        pcm_i16.as_ptr() as *const u8,
-                        dst,
-                        sample_count * std::mem::size_of::<i16>(),
-                    );
+            if self.audio_client.is_none() || self.render_client.is_none() {
+                if !self.reopen_wasapi_endpoint(false) {
+                    return;
                 }
-                let _ = render_client.ReleaseBuffer(to_write, 0);
+            }
+
+            if let Err(hr_code) = self.write_pcm_to_wasapi(&pcm_i16) {
+                if is_wasapi_device_invalidated_hr(hr_code) {
+                    (self.log_fn)(&format!(
+                        "检测到系统默认音频输出设备变更 (HRESULT={:#010x})，正在自动重建 WASAPI 渲染通道...",
+                        hr_code as u32
+                    ));
+                    if self.reopen_wasapi_endpoint(true) {
+                        let _ = self.write_pcm_to_wasapi(&pcm_i16);
+                    }
+                }
             }
         }
     }
@@ -483,5 +573,26 @@ mod tests {
         let plc_f32 = pcm_i16_to_wasapi_f32(&plc_i16);
         assert_eq!(plc_f32.len(), OPUS_STEREO_5MS_PCM_LEN);
         assert!(plc_f32.iter().all(|&f| (-1.0..=1.0).contains(&f)));
+    }
+
+    #[test]
+    fn recognizes_wasapi_device_invalidation_hresults_for_auto_recovery() {
+        assert!(is_wasapi_device_invalidated_hr(
+            AUDCLNT_E_DEVICE_INVALIDATED_CODE
+        ));
+        assert!(is_wasapi_device_invalidated_hr(
+            AUDCLNT_E_ENDPOINT_CREATE_FAILED_CODE
+        ));
+        assert!(is_wasapi_device_invalidated_hr(
+            AUDCLNT_E_SERVICE_NOT_RUNNING_CODE
+        ));
+        assert!(is_wasapi_device_invalidated_hr(
+            AUDCLNT_E_RESOURCES_INVALIDATED_CODE
+        ));
+
+        // S_OK, E_OUTOFMEMORY, and AUDCLNT_E_BUFFER_TOO_LARGE are not device-removal errors
+        assert!(!is_wasapi_device_invalidated_hr(0));
+        assert!(!is_wasapi_device_invalidated_hr(0x8007_000Eu32 as i32));
+        assert!(!is_wasapi_device_invalidated_hr(0x8889_0006u32 as i32));
     }
 }

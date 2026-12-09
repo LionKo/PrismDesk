@@ -18,6 +18,8 @@ pub enum LocalShortcutAction {
     ToggleCaptureSysKeys,
     TogglePrivacy,
     TogglePerfHud,
+    SwitchDisplayNext,
+    SwitchDisplayIndex(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -395,6 +397,8 @@ pub fn match_left_chord_shortcut(vk: u16) -> Option<LocalShortcutAction> {
         0x4B => Some(LocalShortcutAction::ToggleCaptureSysKeys), // 'K'
         0x50 => Some(LocalShortcutAction::TogglePrivacy),        // 'P'
         0x44 => Some(LocalShortcutAction::TogglePerfHud),        // 'D'
+        0x4E => Some(LocalShortcutAction::SwitchDisplayNext),    // 'N'
+        0x31..=0x34 => Some(LocalShortcutAction::SwitchDisplayIndex((vk - 0x31) as usize)), // '1'..'4'
         _ => None,
     }
 }
@@ -429,6 +433,18 @@ mod tests {
         assert_eq!(
             input.handle_key_event(0x44, 0, true, false),
             Some(LocalShortcutAction::TogglePerfHud)
+        );
+        assert_eq!(
+            input.handle_key_event(0x4E, 0, true, false),
+            Some(LocalShortcutAction::SwitchDisplayNext)
+        );
+        assert_eq!(
+            input.handle_key_event(0x31, 0, true, false),
+            Some(LocalShortcutAction::SwitchDisplayIndex(0))
+        );
+        assert_eq!(
+            input.handle_key_event(0x32, 0, true, false),
+            Some(LocalShortcutAction::SwitchDisplayIndex(1))
         );
         let repeat_lparam = 1isize << 30;
         assert_eq!(input.handle_key_event(0x58, repeat_lparam, true, false), None);

@@ -732,10 +732,18 @@ async fn handle_http_connection<S>(
                         .ok()
                         .and_then(|r| r.ok())
                         .unwrap_or_default();
-                    let attached: Vec<_> = outputs
+                    let mut attached: Vec<_> = outputs
                         .into_iter()
                         .filter(|o| o.attached_to_desktop)
                         .collect();
+                    // Sort spatially left-to-right (then top-to-bottom) so display 1 / 2 numbering
+                    // matches Windows desktop arrangement deterministically.
+                    attached.sort_by(|a, b| {
+                        a.left
+                            .cmp(&b.left)
+                            .then_with(|| a.top.cmp(&b.top))
+                            .then_with(|| a.output_name.cmp(&b.output_name))
+                    });
 
                     let mut active_output = state.sessions.active_output_name();
                     if let Some(target_name) = select_name.filter(|s| !s.trim().is_empty()) {
@@ -751,11 +759,12 @@ async fn handle_http_connection<S>(
                             state.logs.info(
                                 "capture",
                                 format!(
-                                    "Remote client ({}) switched active display to {} ({}x{})",
+                                    "Remote client ({}) switched active display to {} ({}x{}, virtual={})",
                                     peer.ip(),
                                     found.output_name,
                                     found.width,
-                                    found.height
+                                    found.height,
+                                    found.is_virtual_display
                                 ),
                             );
                         } else {
@@ -770,6 +779,22 @@ async fn handle_http_connection<S>(
                             .await;
                             break;
                         }
+                    } else if active_output.is_none() {
+                        // Fallback inference when the capture loop hasn't yet reported its active output.
+                        let vda_out = state.vda.active_virtual_output_name();
+                        let inferred = vda_out
+                            .as_deref()
+                            .and_then(|name| {
+                                attached
+                                    .iter()
+                                    .find(|o| o.output_name.eq_ignore_ascii_case(name))
+                            })
+                            .or_else(|| attached.iter().find(|o| o.is_virtual_display))
+                            .or_else(|| attached.iter().find(|o| o.left == 0 && o.top == 0))
+                            .or_else(|| attached.first());
+                        if let Some(found) = inferred {
+                            active_output = Some(found.output_name.clone());
+                        }
                     }
 
                     let displays_json: Vec<_> = attached
@@ -780,6 +805,7 @@ async fn handle_http_connection<S>(
                                 "index": idx + 1,
                                 "output_name": o.output_name,
                                 "adapter_name": o.adapter_name,
+                                "monitor_name": o.monitor_name,
                                 "width": o.width,
                                 "height": o.height,
                                 "left": o.left,
@@ -1192,11 +1218,22 @@ pub async fn dispatch_gamestream_request_with_power_executor(
                 .await
         }
         "/unpair" => {
-            if let Some(uid) = query.get("uniqueid") {
-                let _ = state.pairing.revoke_client(uid);
+            if !is_https || !client_paired {
+                state.logs.warn(
+                    "pair",
+                    format!(
+                        "Rejected unauthenticated /unpair from {} (https={is_https}, paired={client_paired})",
+                        peer.ip()
+                    ),
+                );
+                return (
+                    403,
+                    r#"<?xml version="1.0" encoding="utf-8"?><root status_code="403" status_message="Client certificate not paired"></root>"#
+                        .to_string(),
+                );
             }
             if let Some(fp) = client_cert_fp {
-                let _ = state.pairing.revoke_client(fp);
+                let _ = state.pairing.revoke_by_fingerprint(fp);
             }
             (200, r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"></root>"#.to_string())
         }
@@ -1531,9 +1568,18 @@ async fn handle_launch_or_resume(
     local_ip: std::net::IpAddr,
     state: &NvHttpState,
 ) -> (u16, String) {
+    // Snapshot previous active session config BEFORE stopping it so `/resume` preserves the
+    // existing mode/appid/hdr/codec whenever the client omits optional query parameters.
+    let prev_cfg = if is_resume {
+        state.sessions.active_session_config()
+    } else {
+        None
+    };
+
     let app_id = query
         .get("appid")
         .and_then(|s| s.parse::<u32>().ok())
+        .or_else(|| prev_cfg.as_ref().map(|c| c.app_id))
         .unwrap_or(1);
     let use_virtual = app_id == 2;
     let app_title = if use_virtual {
@@ -1542,7 +1588,10 @@ async fn handle_launch_or_resume(
         "Desktop".to_string()
     };
 
-    let (mut width, mut height, mut fps) = (2560u32, 1440u32, 60u32);
+    let (mut width, mut height, mut fps) = prev_cfg
+        .as_ref()
+        .map(|c| (c.width, c.height, c.fps))
+        .unwrap_or((2560u32, 1440u32, 60u32));
     if let Some(mode) = query.get("mode") {
         let nums: Vec<u32> = mode
             .split('x')
@@ -1555,7 +1604,7 @@ async fn handle_launch_or_resume(
         }
     }
 
-    let mut rikey = [0u8; 16];
+    let mut rikey = prev_cfg.as_ref().map(|c| c.rikey).unwrap_or([0u8; 16]);
     if let Some(rk_hex) = query.get("rikey") {
         match hex::decode(rk_hex) {
             Ok(bytes) if bytes.len() == 16 => {
@@ -1577,8 +1626,13 @@ async fn handle_launch_or_resume(
     let rikey_id = query
         .get("rikeyid")
         .and_then(|s| s.parse::<u32>().ok())
+        .or_else(|| prev_cfg.as_ref().map(|c| c.rikey_id))
         .unwrap_or(0);
-    let hdr = query.get("hdrMode").map(String::as_str) == Some("1");
+    let hdr = match query.get("hdrMode").map(String::as_str) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => prev_cfg.as_ref().map(|c| c.hdr).unwrap_or(false),
+    };
 
     // A new session is starting: cancel any pending delayed disconnect auto-lock and cleanly
     // stop any previous session with `ReplacedByNewSession` (never triggering auto-lock) BEFORE
@@ -1694,9 +1748,14 @@ async fn handle_launch_or_resume(
         width,
         height,
         fps,
-        bitrate_kbps: 40_000,
-        codec: HostVideoCodec::Hevc,
+        bitrate_kbps: prev_cfg.as_ref().map(|c| c.bitrate_kbps).unwrap_or(40_000),
+        codec: prev_cfg.as_ref().map(|c| c.codec).unwrap_or(HostVideoCodec::Hevc),
         hdr,
+        color_range_full: prev_cfg
+            .as_ref()
+            .map(|c| c.color_range_full)
+            .unwrap_or(false),
+        max_ref_frames: prev_cfg.as_ref().map(|c| c.max_ref_frames).unwrap_or(1),
         use_virtual_display: effective_use_virtual,
         target_output_name,
         rikey,
@@ -1707,6 +1766,10 @@ async fn handle_launch_or_resume(
         ..StreamSessionConfig::default()
     };
     state.sessions.install_session_config(cfg);
+    // Arm a launch-level abandonment watchdog immediately so if the client fails/drops between
+    // `/launch` and `RTSP SETUP`, VDA blackout + host audio mute + local input guard auto-restore
+    // instead of permanently locking out the host!
+    state.sessions.arm_launch_abandonment_watchdog();
 
     state.logs.info(
         "nvhttp",
@@ -2730,6 +2793,251 @@ mod tests {
 
         let _ = tx.send(true);
         let _ = srv.await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn unpair_requires_mtls_paired_cert_and_only_revokes_caller_identity() {
+        let tmp = std::env::temp_dir().join(format!("prismdesk-unpair-sec-{}", Uuid::new_v4()));
+        let identity = HostIdentity::load_or_generate(&tmp.join("certs")).unwrap();
+        let pairing = PairingManager::load_or_create(&tmp).unwrap();
+        let logs = HostLogRing::new(64, None);
+        let vda = Arc::new(VirtualDisplayManager::new_windows());
+        let sessions = StreamingSessionManager::new(logs.clone());
+        sessions.configure_test_hooks(false, false, None);
+        let privacy = HostPrivacyCoordinator::new_windows(
+            tmp.clone(),
+            crate::cert::HostSettings::default(),
+            vda.clone(),
+            logs.clone(),
+        );
+
+        let client_a = prismdesk_client::certs::ClientIdentity::generate_in(&tmp.join("client_a")).unwrap();
+        let client_b = prismdesk_client::certs::ClientIdentity::generate_in(&tmp.join("client_b")).unwrap();
+        pairing
+            .auto_pair_client_cert(
+                &client_a.unique_id,
+                "ClientA",
+                &client_a.cert_pem,
+                &client_a.fingerprint_sha256,
+                "100.64.0.10",
+            )
+            .unwrap();
+        pairing
+            .auto_pair_client_cert(
+                &client_b.unique_id,
+                "ClientB",
+                &client_b.cert_pem,
+                &client_b.fingerprint_sha256,
+                "100.64.0.20",
+            )
+            .unwrap();
+
+        let state = NvHttpState {
+            hostname: "HostSec".into(),
+            http_port: 47989,
+            https_port: 47984,
+            rtsp_port: 48010,
+            video_port: 0,
+            control_port: 0,
+            audio_port: 0,
+            identity,
+            pairing: pairing.clone(),
+            encoder_caps: crate::encoder::probe_host_encoder_capabilities(),
+            vda,
+            privacy,
+            sessions,
+            clipboard: HostClipboardManager::new(),
+            downloads: SharedDownloadRegistry::new(),
+            logs,
+            pair_wait_timeout_secs: 5,
+            auto_pair_same_tailnet: Arc::new(AtomicBool::new(false)),
+            tailscale_verifier: default_tailscale_verifier(),
+        };
+
+        let peer: SocketAddr = "100.64.0.99:55555".parse().unwrap();
+        let local_ip = "100.64.0.1".parse().unwrap();
+
+        // 1. Plain HTTP /unpair with target client_id -> MUST return 403 and NOT revoke!
+        let mut q = HashMap::new();
+        q.insert("uniqueid".into(), client_a.unique_id.clone());
+        let (code, _) = dispatch_gamestream_request(
+            "/unpair", &q, peer, local_ip, false, None, None, &state,
+        )
+        .await;
+        assert_eq!(code, 403);
+        assert!(pairing.is_fingerprint_paired(&client_a.fingerprint_sha256));
+
+        // 2. Plain HTTP /unpair with target last_seen_ip -> MUST return 403 and NOT revoke!
+        let mut q_ip = HashMap::new();
+        q_ip.insert("uniqueid".into(), "100.64.0.10".into());
+        let (code, _) = dispatch_gamestream_request(
+            "/unpair", &q_ip, peer, local_ip, false, None, None, &state,
+        )
+        .await;
+        assert_eq!(code, 403);
+        assert!(pairing.is_fingerprint_paired(&client_a.fingerprint_sha256));
+
+        // 3. Unpaired HTTPS /unpair -> MUST return 403 and NOT revoke!
+        let attacker = prismdesk_client::certs::ClientIdentity::generate_in(&tmp.join("attacker")).unwrap();
+        let (code, _) = dispatch_gamestream_request(
+            "/unpair",
+            &q,
+            peer,
+            local_ip,
+            true,
+            Some(&attacker.fingerprint_sha256),
+            Some(&attacker.cert_der),
+            &state,
+        )
+        .await;
+        assert_eq!(code, 403);
+        assert!(pairing.is_fingerprint_paired(&client_a.fingerprint_sha256));
+        assert!(pairing.is_fingerprint_paired(&client_b.fingerprint_sha256));
+
+        // 4. Paired ClientA sending HTTPS /unpair?uniqueid=<ClientB> MUST only revoke ClientA, NEVER ClientB!
+        let mut q_cross = HashMap::new();
+        q_cross.insert("uniqueid".into(), client_b.unique_id.clone());
+        let (code, _) = dispatch_gamestream_request(
+            "/unpair",
+            &q_cross,
+            peer,
+            local_ip,
+            true,
+            Some(&client_a.fingerprint_sha256),
+            Some(&client_a.cert_der),
+            &state,
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert!(
+            !pairing.is_fingerprint_paired(&client_a.fingerprint_sha256),
+            "authenticated ClientA should revoke itself"
+        );
+        assert!(
+            pairing.is_fingerprint_paired(&client_b.fingerprint_sha256),
+            "ClientA must NEVER be able to revoke ClientB via uniqueid"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn resume_preserves_active_session_mode_or_honors_explicit_query_params() {
+        let tmp = std::env::temp_dir().join(format!("prismdesk-resume-mode-{}", Uuid::new_v4()));
+        let identity = HostIdentity::load_or_generate(&tmp.join("certs")).unwrap();
+        let pairing = PairingManager::load_or_create(&tmp).unwrap();
+        let logs = HostLogRing::new(64, None);
+        let vda = Arc::new(VirtualDisplayManager::new_windows());
+        let sessions = StreamingSessionManager::new(logs.clone());
+        sessions.configure_test_hooks(false, false, None);
+        let privacy = HostPrivacyCoordinator::new_windows(
+            tmp.clone(),
+            crate::cert::HostSettings::default(),
+            vda.clone(),
+            logs.clone(),
+        );
+
+        let client = prismdesk_client::certs::ClientIdentity::generate_in(&tmp.join("client")).unwrap();
+        pairing
+            .auto_pair_client_cert(
+                &client.unique_id,
+                "ClientResume",
+                &client.cert_pem,
+                &client.fingerprint_sha256,
+                "127.0.0.1",
+            )
+            .unwrap();
+
+        let state = NvHttpState {
+            hostname: "HostResume".into(),
+            http_port: 47989,
+            https_port: 47984,
+            rtsp_port: 48010,
+            video_port: 0,
+            control_port: 0,
+            audio_port: 0,
+            identity,
+            pairing,
+            encoder_caps: crate::encoder::probe_host_encoder_capabilities(),
+            vda,
+            privacy,
+            sessions: sessions.clone(),
+            clipboard: HostClipboardManager::new(),
+            downloads: SharedDownloadRegistry::new(),
+            logs,
+            pair_wait_timeout_secs: 5,
+            auto_pair_same_tailnet: Arc::new(AtomicBool::new(false)),
+            tailscale_verifier: default_tailscale_verifier(),
+        };
+
+        let peer: SocketAddr = "127.0.0.1:51234".parse().unwrap();
+        let local_ip = "127.0.0.1".parse().unwrap();
+
+        // 1. Launch at 1920x1080@120 HDR on appid=2
+        let mut launch_q = HashMap::new();
+        launch_q.insert("appid".into(), "2".into());
+        launch_q.insert("mode".into(), "1920x1080x120".into());
+        launch_q.insert("hdrMode".into(), "1".into());
+        let (code, _) = dispatch_gamestream_request(
+            "/launch",
+            &launch_q,
+            peer,
+            local_ip,
+            true,
+            Some(&client.fingerprint_sha256),
+            Some(&client.cert_der),
+            &state,
+        )
+        .await;
+        assert_eq!(code, 200);
+        let cfg1 = sessions.active_session_config().unwrap();
+        assert_eq!((cfg1.app_id, cfg1.width, cfg1.height, cfg1.fps, cfg1.hdr), (2, 1920, 1080, 120, true));
+
+        // 2. Legacy /resume with NO appid/mode/hdrMode -> MUST preserve 1920x1080@120 HDR appid=2!
+        let (code, _) = dispatch_gamestream_request(
+            "/resume",
+            &HashMap::new(),
+            peer,
+            local_ip,
+            true,
+            Some(&client.fingerprint_sha256),
+            Some(&client.cert_der),
+            &state,
+        )
+        .await;
+        assert_eq!(code, 200);
+        let cfg2 = sessions.active_session_config().unwrap();
+        assert_eq!(
+            (cfg2.app_id, cfg2.width, cfg2.height, cfg2.fps, cfg2.hdr),
+            (2, 1920, 1080, 120, true),
+            "/resume without params must preserve active session config rather than resetting to 2560x1440@60"
+        );
+
+        // 3. /resume WITH explicit params -> MUST honor the requested appid/mode/hdrMode!
+        let mut resume_q = HashMap::new();
+        resume_q.insert("appid".into(), "1".into());
+        resume_q.insert("mode".into(), "3840x2160x60".into());
+        resume_q.insert("hdrMode".into(), "0".into());
+        let (code, _) = dispatch_gamestream_request(
+            "/resume",
+            &resume_q,
+            peer,
+            local_ip,
+            true,
+            Some(&client.fingerprint_sha256),
+            Some(&client.cert_der),
+            &state,
+        )
+        .await;
+        assert_eq!(code, 200);
+        let cfg3 = sessions.active_session_config().unwrap();
+        assert_eq!(
+            (cfg3.app_id, cfg3.width, cfg3.height, cfg3.fps, cfg3.hdr),
+            (1, 3840, 2160, 60, false)
+        );
+
+        sessions.stop_session_async().await;
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

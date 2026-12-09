@@ -1173,55 +1173,61 @@ mod windows_impl {
             // 7. Promote the newly created 2K virtual display to Primary at (0, 0) so Windows moves
             // ALL desktop icons, taskbar, and open windows onto the streamed 2K display.
             // (Windows SetDisplayConfig requires the primary/sole source mode to sit at (0, 0).)
-            if let Ok((paths, mut modes)) = query_raw_active_config() {
-                if exclusive {
-                    let virtual_paths: Vec<DISPLAYCONFIG_PATH_INFO> = paths
-                        .into_iter()
-                        .filter(|p| p.targetInfo.id == add_out.target_id)
-                        .collect();
-                    if let Some(vp) = virtual_paths.first() {
-                        let s_idx = vp.sourceInfo.Anonymous.modeInfoIdx as usize;
-                        if let Some(m) = modes.get_mut(s_idx) {
+            if exclusive {
+                let (paths, mut modes) = query_raw_active_config().map_err(|e| {
+                    VdaError::TopologyError(format!(
+                        "Failed to query active display config for exclusive blackout: {e}"
+                    ))
+                })?;
+                let virtual_paths: Vec<DISPLAYCONFIG_PATH_INFO> = paths
+                    .into_iter()
+                    .filter(|p| p.targetInfo.id == add_out.target_id)
+                    .collect();
+                let vp = virtual_paths.first().ok_or_else(|| {
+                    VdaError::TopologyError(
+                        "Virtual display path missing from active config during exclusive blackout"
+                            .to_string(),
+                    )
+                })?;
+                let s_idx = vp.sourceInfo.Anonymous.modeInfoIdx as usize;
+                if let Some(m) = modes.get_mut(s_idx) {
+                    if m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+                        m.Anonymous.sourceMode.position.x = 0;
+                        m.Anonymous.sourceMode.position.y = 0;
+                        m.Anonymous.sourceMode.width = width;
+                        m.Anonymous.sourceMode.height = height;
+                    }
+                }
+                let status = SetDisplayConfig(
+                    Some(&virtual_paths),
+                    Some(&modes),
+                    SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
+                );
+                check_exclusive_set_display_config_status(status)?;
+                std::thread::sleep(Duration::from_millis(250));
+                ensure_gdi_display_mode(&output_name, width, height, refresh_hz);
+            } else if let Ok((paths, mut modes)) = query_raw_active_config() {
+                // Non-exclusive: shift all active displays so the virtual display becomes (0, 0) Primary
+                if let Some(vp) = paths.iter().find(|p| p.targetInfo.id == add_out.target_id) {
+                    let s_idx = vp.sourceInfo.Anonymous.modeInfoIdx as usize;
+                    let (vx, vy) = modes
+                        .get(s_idx)
+                        .filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+                        .map(|m| (m.Anonymous.sourceMode.position.x, m.Anonymous.sourceMode.position.y))
+                        .unwrap_or((0, 0));
+                    if vx != 0 || vy != 0 {
+                        for m in modes.iter_mut() {
                             if m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
-                                m.Anonymous.sourceMode.position.x = 0;
-                                m.Anonymous.sourceMode.position.y = 0;
-                                m.Anonymous.sourceMode.width = width;
-                                m.Anonymous.sourceMode.height = height;
+                                m.Anonymous.sourceMode.position.x -= vx;
+                                m.Anonymous.sourceMode.position.y -= vy;
                             }
                         }
-                        let status = SetDisplayConfig(
-                            Some(&virtual_paths),
+                        let _ = SetDisplayConfig(
+                            Some(&paths),
                             Some(&modes),
                             SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
                         );
-                        if status == 0 {
-                            std::thread::sleep(Duration::from_millis(250));
-                            ensure_gdi_display_mode(&output_name, width, height, refresh_hz);
-                        }
-                    }
-                } else {
-                    // Non-exclusive: shift all active displays so the virtual display becomes (0, 0) Primary
-                    if let Some(vp) = paths.iter().find(|p| p.targetInfo.id == add_out.target_id) {
-                        let s_idx = vp.sourceInfo.Anonymous.modeInfoIdx as usize;
-                        let (vx, vy) = modes
-                            .get(s_idx)
-                            .filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
-                            .map(|m| (m.Anonymous.sourceMode.position.x, m.Anonymous.sourceMode.position.y))
-                            .unwrap_or((0, 0));
-                        if vx != 0 || vy != 0 {
-                            for m in modes.iter_mut() {
-                                if m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
-                                    m.Anonymous.sourceMode.position.x -= vx;
-                                    m.Anonymous.sourceMode.position.y -= vy;
-                                }
-                            }
-                            let _ = SetDisplayConfig(
-                                Some(&paths),
-                                Some(&modes),
-                                SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
-                            );
-                            std::thread::sleep(Duration::from_millis(200));
-                        }
+                        std::thread::sleep(Duration::from_millis(200));
                     }
                 }
             }
@@ -1273,6 +1279,19 @@ mod windows_impl {
         OsString::from_wide(&slice[..len])
             .to_string_lossy()
             .into_owned()
+    }
+}
+
+/// Validates the Win32 `SetDisplayConfig` return code for exclusive privacy blackout.
+/// Any non-zero status MUST fail so `exclusive_active` is never falsely reported when
+/// physical monitors remain visible.
+pub fn check_exclusive_set_display_config_status(status: i32) -> Result<(), VdaError> {
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(VdaError::TopologyError(format!(
+            "SetDisplayConfig exclusive virtual-only blackout failed with Win32 error {status}"
+        )))
     }
 }
 
@@ -1375,8 +1394,22 @@ mod tests {
         backend.fail_apply.store(true, Ordering::SeqCst);
         let mgr = VirtualDisplayManager::new(backend.clone());
         assert!(mgr.ensure_virtual_display(2560, 1440, 60, true).is_err());
+        assert!(!mgr.state().exclusive_active);
         assert_eq!(backend.restore_calls.load(Ordering::SeqCst), 1);
         assert_eq!(backend.extend_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn exclusive_set_display_config_status_rejects_nonzero_error_codes() {
+        assert!(check_exclusive_set_display_config_status(0).is_ok());
+        for err_code in [5, 31, 87, 1168] {
+            let err = check_exclusive_set_display_config_status(err_code)
+                .expect_err("non-zero SetDisplayConfig status must return Err");
+            assert!(
+                err.to_string().contains(&err_code.to_string()),
+                "error should include status code {err_code}: {err}"
+            );
+        }
     }
 
     #[test]

@@ -72,6 +72,8 @@ export interface TailscaleStatus {
   tun_capable?: boolean;
   tun_blocked_reason?: string | null;
   system_tailscale_service_running?: boolean;
+  backend_state?: string | null;
+  needs_login?: boolean;
 }
 
 export interface PingResult {

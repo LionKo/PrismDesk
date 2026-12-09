@@ -1,7 +1,7 @@
 use crate::encoder::{HostEncoderCapabilities, HostVideoCodec};
 use crate::enet_server::{EnetEvent, EnetServer};
 use crate::log_ring::HostLogRing;
-use crate::stream::{StreamSessionConfig, StreamingSessionManager};
+use crate::stream::{SessionCleanupReason, StreamSessionConfig, StreamingSessionManager};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -321,7 +321,9 @@ async fn dispatch_rtsp_request(
             }
         },
         "TEARDOWN" => {
-            ctx.sessions.stop_session_async().await;
+            ctx.sessions
+                .stop_session_with_reason_async(SessionCleanupReason::ClientDisconnected)
+                .await;
             RtspResponse {
                 headers: format!(
                     "RTSP/1.0 200 OK\r\nCSeq: {}\r\nSession: {}\r\n\r\n",

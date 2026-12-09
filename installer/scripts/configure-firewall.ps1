@@ -25,6 +25,8 @@ param(
 
     [string]$ServiceExePath = 'C:\Program Files\PrismDesk\PrismDeskService.exe',
 
+    [string]$NetExePath = '',
+
     [string]$OwnershipManifestPath = (Join-Path $env:ProgramData 'PrismDesk\ownership.json'),
 
     [string]$RuleGroup = 'PrismDesk Unified Host',
@@ -53,6 +55,13 @@ function Write-ResultAndExit {
 $tailscaleRemoteCidrs = @('100.64.0.0/10', 'fd7a:115c:a1e0::/48')
 $streamTcpPorts = @('47984', '47989', '48010')
 $streamUdpPorts = @('47998-48000', '48002', '48010')
+$resolvedNetExePath = if (-not [string]::IsNullOrWhiteSpace($NetExePath)) {
+    $NetExePath
+} elseif (-not [string]::IsNullOrWhiteSpace($ServiceExePath)) {
+    Join-Path (Split-Path -Parent $ServiceExePath) 'prismdesk-net.exe'
+} else {
+    'C:\Program Files\PrismDesk\prismdesk-net.exe'
+}
 
 $managedRuleSpecs = @(
     [ordered]@{
@@ -106,6 +115,19 @@ $managedRuleSpecs = @(
         Profile       = 'Any'
         InterfaceType = 'Any'
         RemoteAddress = $tailscaleRemoteCidrs
+    },
+    [ordered]@{
+        Name          = 'PrismDesk-Net-Allow-WireGuard-UDP'
+        DisplayName   = 'PrismDesk: Allow Embedded WireGuard UDP (P2P)'
+        Description   = 'Allows prismdesk-net.exe inbound WireGuard/DISCO UDP packets for direct P2P NAT traversal instead of DERP relay.'
+        Direction     = 'Inbound'
+        Action        = 'Allow'
+        Protocol      = 'UDP'
+        LocalPort     = 'Any'
+        Program       = $resolvedNetExePath
+        Profile       = 'Any'
+        InterfaceType = 'Any'
+        RemoteAddress = 'Any'
     }
 )
 

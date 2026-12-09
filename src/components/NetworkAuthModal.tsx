@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   Check,
   CheckCircle2,
@@ -85,12 +85,17 @@ export const NetworkAuthModal: React.FC<NetworkAuthModalProps> = ({
   const [lanIp, setLanIp] = useState("");
   const [lanNotes, setLanNotes] = useState("");
 
+  const wasOpenRef = useRef(false);
+
+  // Initialize modal tab/drafts ONLY on closed -> open transition so background status polls
+  // or onRefreshAll() never clear loginResult (active OAuth URL), snap tabs, or overwrite drafts.
   useEffect(() => {
-    if (open) {
+    if (open && !wasOpenRef.current) {
       setSelectedTab(providerToTab(tailscaleStatus?.active_provider));
       setHeadscaleUrl(appConfig?.headscale_control_url ?? tailscaleStatus?.control_url ?? "");
       setLoginResult(null);
     }
+    wasOpenRef.current = open;
   }, [open, tailscaleStatus?.active_provider, appConfig?.headscale_control_url, tailscaleStatus?.control_url]);
 
   // Poll status while waiting for browser OAuth completion

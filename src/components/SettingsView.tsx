@@ -329,7 +329,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       版本信息与自动更新
                     </h2>
                     <span className="tabular-metric rounded-md bg-slate-100 px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-700 dark:bg-white/[0.08] dark:text-slate-200">
-                      {versionInfo ? versionInfo.tag : "v0.1.5"}
+                      {versionInfo ? versionInfo.tag : "—"}
                     </span>
                     {versionInfo && (
                       <span className="rounded-md bg-slate-100/80 px-1.5 py-0.5 text-[10px] font-medium text-slate-500 dark:bg-white/[0.05] dark:text-slate-400">

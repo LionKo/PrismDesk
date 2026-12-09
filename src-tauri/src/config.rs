@@ -65,6 +65,148 @@ pub fn load_config_from_path(path: &Path) -> Result<AppConfig, String> {
     Ok(cfg)
 }
 
+#[cfg(windows)]
+fn atomic_replace_file(src: &Path, dst: &Path) -> Result<(), String> {
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    let to_wide = |p: &Path| -> Vec<u16> {
+        p.to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    let src_w = to_wide(src);
+    let dst_w = to_wide(dst);
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(format!("MoveFileExW failed for {}: {}", dst.display(), err));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn atomic_replace_file(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::rename(src, dst).map_err(|e| format!("failed to commit config {}: {}", dst.display(), e))
+}
+
+pub fn build_autostart_run_value(exe_path: &Path) -> String {
+    format!("\"{}\" --minimized", exe_path.display())
+}
+
+#[cfg(windows)]
+pub fn sync_windows_autostart_registry(enabled: bool) -> Result<(), String> {
+    use std::ffi::c_void;
+
+    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as isize;
+    const KEY_SET_VALUE: u32 = 0x0002;
+    const REG_SZ: u32 = 1;
+    const ERROR_SUCCESS: u32 = 0;
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegCreateKeyExW(
+            h_key: isize,
+            lp_sub_key: *const u16,
+            reserved: u32,
+            lp_class: *const u16,
+            dw_options: u32,
+            sam_desired: u32,
+            lp_security_attributes: *mut c_void,
+            phk_result: *mut isize,
+            lpdw_disposition: *mut u32,
+        ) -> u32;
+        fn RegSetValueExW(
+            h_key: isize,
+            lp_value_name: *const u16,
+            reserved: u32,
+            dw_type: u32,
+            lp_data: *const u8,
+            cb_data: u32,
+        ) -> u32;
+        fn RegDeleteValueW(h_key: isize, lp_value_name: *const u16) -> u32;
+        fn RegCloseKey(h_key: isize) -> u32;
+    }
+
+    let to_wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let sub_key = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
+    let value_name = to_wide("PrismDesk");
+
+    let mut hkey: isize = 0;
+    let open_rc = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            sub_key.as_ptr(),
+            0,
+            std::ptr::null(),
+            0,
+            KEY_SET_VALUE,
+            std::ptr::null_mut(),
+            &mut hkey,
+            std::ptr::null_mut(),
+        )
+    };
+    if open_rc != ERROR_SUCCESS {
+        return Err(format!("打开开机自启注册表项失败（错误码 {open_rc}）"));
+    }
+
+    let res = if enabled {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("无法解析 PrismDesk 可执行路径：{e}"))?;
+        let data_w = to_wide(&build_autostart_run_value(&exe));
+        let byte_len = (data_w.len() * std::mem::size_of::<u16>()) as u32;
+        let rc = unsafe {
+            RegSetValueExW(
+                hkey,
+                value_name.as_ptr(),
+                0,
+                REG_SZ,
+                data_w.as_ptr() as *const u8,
+                byte_len,
+            )
+        };
+        if rc == ERROR_SUCCESS {
+            Ok(())
+        } else {
+            Err(format!("写入开机自启注册表项失败（错误码 {rc}）"))
+        }
+    } else {
+        let rc = unsafe { RegDeleteValueW(hkey, value_name.as_ptr()) };
+        if rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND {
+            Ok(())
+        } else {
+            Err(format!("移除开机自启注册表项失败（错误码 {rc}）"))
+        }
+    };
+
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    res
+}
+
+#[cfg(not(windows))]
+pub fn sync_windows_autostart_registry(_enabled: bool) -> Result<(), String> {
+    Ok(())
+}
+
 pub fn save_config_to_path(path: &Path, cfg: &AppConfig) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -75,11 +217,7 @@ pub fn save_config_to_path(path: &Path, cfg: &AppConfig) -> Result<(), String> {
     let tmp_path = path.with_extension("json.tmp");
     fs::write(&tmp_path, payload.as_bytes())
         .map_err(|e| format!("failed to write temp config {}: {}", tmp_path.display(), e))?;
-    if path.exists() {
-        let _ = fs::remove_file(path);
-    }
-    fs::rename(&tmp_path, path)
-        .map_err(|e| format!("failed to commit config {}: {}", path.display(), e))?;
+    atomic_replace_file(&tmp_path, path)?;
     Ok(())
 }
 
@@ -190,9 +328,21 @@ pub fn get_app_config() -> Result<AppConfig, String> {
 
 #[tauri::command]
 pub fn update_app_config(config: AppConfig) -> Result<AppConfig, String> {
+    let mut prev_autostart = false;
     let updated = mutate_config(|cfg| {
+        prev_autostart = cfg.autostart_minimized;
         *cfg = merge_user_preferences_preserving_backend_fields(cfg, config);
     })?;
+    if prev_autostart != updated.autostart_minimized {
+        if let Err(err) = sync_windows_autostart_registry(updated.autostart_minimized) {
+            logger::log_entry(
+                LogLevel::Warn,
+                LogComponent::App,
+                "prismdesk::config",
+                format!("同步 Windows 开机自启注册表失败（配置已保存）：{}", err),
+            );
+        }
+    }
     let allow_remote = updated.allow_remote_control;
     let listen_port = updated.host_listen_port;
     let _ = std::thread::Builder::new()
@@ -472,6 +622,37 @@ mod tests {
         assert_eq!(new_ov.low_latency_mode, Some(true));
         assert_eq!(new_ov.match_local_display, Some(true));
         assert_eq!(new_ov.show_perf_hud, Some(true));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn atomic_save_overwrites_existing_config_and_builds_autostart_run_command() {
+        let tmp = std::env::temp_dir().join(format!(
+            "prismdesk-atomic-config-test-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let path = tmp.join("prismdesk.json");
+
+        let mut first = AppConfig::default();
+        first.host_listen_port = 47989;
+        save_config_to_path(&path, &first).expect("initial save");
+
+        let mut second = first.clone();
+        second.host_listen_port = 48100;
+        second.autostart_minimized = true;
+        save_config_to_path(&path, &second).expect("atomic overwrite");
+
+        assert!(!path.with_extension("json.tmp").exists());
+        let loaded = load_config_from_path(&path).expect("reload");
+        assert_eq!(loaded.host_listen_port, 48100);
+        assert!(loaded.autostart_minimized);
+
+        let cmd = build_autostart_run_value(Path::new(r"C:\Program Files\PrismDesk\PrismDesk.exe"));
+        assert_eq!(
+            cmd,
+            r#""C:\Program Files\PrismDesk\PrismDesk.exe" --minimized"#
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

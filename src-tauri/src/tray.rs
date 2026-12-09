@@ -5,7 +5,9 @@ use crate::models::{LogComponent, LogLevel};
 use std::sync::{atomic::AtomicBool, Arc};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, Runtime, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, Runtime, WindowEvent};
+
+pub const TRAY_QUICK_CONNECT_EVENT: &str = "prismdesk://tray-quick-connect";
 
 const MENU_SHOW_HIDE: &str = "tray_show_hide";
 const MENU_TOGGLE_HOST: &str = "tray_toggle_host";
@@ -557,6 +559,7 @@ pub fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
                 );
             } else if let Some(host_ip) = id.strip_prefix(MENU_RECENT_PREFIX) {
                 show_main_window(app);
+                let _ = app.emit(TRAY_QUICK_CONNECT_EVENT, host_ip.to_string());
                 logger::log_entry(
                     LogLevel::Info,
                     LogComponent::App,
@@ -570,8 +573,7 @@ pub fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
                     "prismdesk::tray",
                     "正在断开本地原生会话并退出 PrismDesk",
                 );
-                crate::native_client::stop_all_local_sessions_silent();
-                crate::network::shutdown_net_daemon_if_running();
+                cleanup_background_processes_on_exit();
                 app.exit(0);
             }
         })
@@ -600,6 +602,12 @@ pub fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     Ok(())
 }
 
+fn cleanup_background_processes_on_exit() {
+    crate::native_client::stop_all_local_sessions_silent();
+    crate::network::shutdown_net_daemon_if_running();
+    crate::host_ipc::shutdown_managed_user_service_if_running();
+}
+
 pub fn handle_main_window_event<R: Runtime>(window: &tauri::Window<R>, event: &WindowEvent) {
     if let WindowEvent::CloseRequested { api, .. } = event {
         let cfg = config::get_config_snapshot();
@@ -612,6 +620,8 @@ pub fn handle_main_window_event<R: Runtime>(window: &tauri::Window<R>, event: &W
                 "prismdesk::tray",
                 "主窗口已最小化至系统托盘继续常驻",
             );
+        } else {
+            cleanup_background_processes_on_exit();
         }
     }
 }

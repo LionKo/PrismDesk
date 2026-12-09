@@ -862,3 +862,303 @@ async fn disconnect_autolock_enforces_strict_teardown_order_reason_filter_and_ca
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn abandoned_launch_without_rtsp_auto_restores_privacy_and_never_locks() {
+    let tmp = std::env::temp_dir().join(format!("prismdesk-privacy-abandon-{}", Uuid::new_v4()));
+    let (engine, _disp, audio, _input, locks, events) =
+        make_mock_engine(&tmp, true, 1920, 1080);
+
+    let client = ClientIdentity::generate_in(&tmp.join("client")).unwrap();
+    engine
+        .pairing
+        .auto_pair_client_cert(
+            &client.unique_id,
+            "ClientAbandon",
+            &client.cert_pem,
+            &client.fingerprint_sha256,
+            "127.0.0.1",
+        )
+        .unwrap();
+
+    // Enable full privacy suite + lock_on_disconnect, with short 200ms launch watchdog timeout
+    engine.sessions.set_launch_abandonment_timeout(Duration::from_millis(200));
+    engine.update_privacy_policy(PrivacyPolicyPatch {
+        privacy_blackout_enabled: Some(true),
+        ensure_only_display: Some(true),
+        headless_mode: Some(true),
+        mute_host_audio: Some(true),
+        mute_prefer_virtual_sink: Some(true),
+        block_local_input: Some(true),
+        lock_on_disconnect: Some(true),
+        lock_on_disconnect_delay_secs: Some(0),
+        ..Default::default()
+    });
+
+    let nv_state = make_nv_state_from_engine(&engine, 47989, 47984);
+    let peer: SocketAddr = "127.0.0.1:52000".parse().unwrap();
+    let local_ip = "127.0.0.1".parse().unwrap();
+    let mut q = HashMap::new();
+    q.insert("appid".into(), "1".into());
+    q.insert("mode".into(), "1920x1080x60".into());
+
+    // 1. Call /launch -> blackout, virtual sink audio, and local input guard all engage.
+    //    Client NEVER connects to RTSP!
+    let (code, _) = dispatch_gamestream_request(
+        "/launch",
+        &q,
+        peer,
+        local_ip,
+        true,
+        Some(&client.fingerprint_sha256),
+        Some(&client.cert_der),
+        &nv_state,
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert!(engine.vda.state().exclusive_active);
+    assert!(engine.privacy.is_input_blocked_active());
+    assert_eq!(
+        audio.default_id.lock().unwrap().as_deref(),
+        Some("{vbcable}")
+    );
+
+    // 2. Wait for launch abandonment watchdog to auto-restore everything!
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if !engine.vda.state().exclusive_active && !engine.privacy.is_input_blocked_active() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    assert!(
+        !engine.vda.state().exclusive_active,
+        "abandoned /launch must auto-restore physical displays"
+    );
+    assert!(
+        !engine.privacy.is_input_blocked_active(),
+        "abandoned /launch must auto-deactivate local input guard"
+    );
+    assert_eq!(
+        audio.default_id.lock().unwrap().as_deref(),
+        Some("{speakers}"),
+        "abandoned /launch must auto-restore host audio endpoint"
+    );
+    assert_eq!(engine.sessions.active_client_count(), 0);
+    assert!(
+        locks.lock().unwrap().is_empty(),
+        "AbandonedBeforeConnect must NOT lock workstation"
+    );
+    let evs = events.lock().unwrap().clone();
+    assert!(evs.contains(&"vda_restore".to_string()));
+    assert!(evs.contains(&"input_deactivate".to_string()));
+
+    // 3. Launch again and immediately bind RTSP SETUP -> launch watchdog MUST be handed off
+    //    (must NOT prematurely tear down after 200ms!).
+    let (code, _) = dispatch_gamestream_request(
+        "/launch",
+        &q,
+        peer,
+        local_ip,
+        true,
+        Some(&client.fingerprint_sha256),
+        Some(&client.cert_der),
+        &nv_state,
+    )
+    .await;
+    assert_eq!(code, 200);
+    let _ports = engine.sessions.ensure_transport_bound().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(320)).await;
+    assert!(
+        engine.vda.state().exclusive_active,
+        "launch watchdog must be cancelled/handed off once RTSP SETUP binds transport"
+    );
+    assert!(engine.privacy.is_input_blocked_active());
+
+    engine.stop_streaming_listeners();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn rtsp_teardown_triggers_lock_on_disconnect_and_restores_privacy() {
+    let tmp = std::env::temp_dir().join(format!("prismdesk-privacy-rtsp-td-{}", Uuid::new_v4()));
+    let (engine, _disp, audio, _input, locks, _events) =
+        make_mock_engine(&tmp, true, 1920, 1080);
+
+    let client = ClientIdentity::generate_in(&tmp.join("client")).unwrap();
+    engine
+        .pairing
+        .auto_pair_client_cert(
+            &client.unique_id,
+            "ClientRtspTd",
+            &client.cert_pem,
+            &client.fingerprint_sha256,
+            "127.0.0.1",
+        )
+        .unwrap();
+
+    engine.update_privacy_policy(PrivacyPolicyPatch {
+        privacy_blackout_enabled: Some(true),
+        ensure_only_display: Some(true),
+        headless_mode: Some(true),
+        mute_host_audio: Some(true),
+        mute_prefer_virtual_sink: Some(true),
+        block_local_input: Some(true),
+        lock_on_disconnect: Some(true),
+        lock_on_disconnect_delay_secs: Some(0),
+        ..Default::default()
+    });
+
+    let rtsp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rtsp_addr = rtsp_listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let rtsp_srv = tokio::spawn(prismdesk_host::rtsp::serve_rtsp(
+        rtsp_listener,
+        0,
+        0,
+        0,
+        engine.sessions.clone(),
+        engine.logs.clone(),
+        stop_rx,
+    ));
+
+    let nv_state = make_nv_state_from_engine(&engine, 47989, 47984);
+    let peer: SocketAddr = "127.0.0.1:52100".parse().unwrap();
+    let local_ip = "127.0.0.1".parse().unwrap();
+    let mut q = HashMap::new();
+    q.insert("appid".into(), "1".into());
+    q.insert("mode".into(), "1920x1080x60".into());
+
+    let (code, _) = dispatch_gamestream_request(
+        "/launch",
+        &q,
+        peer,
+        local_ip,
+        true,
+        Some(&client.fingerprint_sha256),
+        Some(&client.cert_der),
+        &nv_state,
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert!(engine.vda.state().exclusive_active);
+    assert!(engine.privacy.is_input_blocked_active());
+
+    // Send real RTSP TEARDOWN over TCP
+    let mut tcp = TcpStream::connect(rtsp_addr).await.unwrap();
+    tcp.write_all(b"TEARDOWN / RTSP/1.0\r\nCSeq: 9\r\nSession: PRISMDESK01\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp = String::new();
+    tcp.read_to_string(&mut resp).await.unwrap();
+    assert!(resp.contains("RTSP/1.0 200 OK"), "got: {resp}");
+
+    // Verify displays, audio, and input guard are restored AND lock_on_disconnect fired!
+    assert!(!engine.vda.state().exclusive_active);
+    assert!(!engine.privacy.is_input_blocked_active());
+    assert_eq!(
+        audio.default_id.lock().unwrap().as_deref(),
+        Some("{speakers}")
+    );
+    assert_eq!(
+        locks.lock().unwrap().as_slice(),
+        &[(PowerAction::Lock, 0)],
+        "RTSP TEARDOWN must use ClientDisconnected so lock_on_disconnect fires"
+    );
+
+    let _ = stop_tx.send(true);
+    let _ = rtsp_srv.await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn enet_service_error_restores_all_privacy_state_in_privacy_suite() {
+    let tmp = std::env::temp_dir().join(format!("prismdesk-privacy-enet-err-{}", Uuid::new_v4()));
+    let (engine, _disp, audio, _input, locks, events) =
+        make_mock_engine(&tmp, true, 1920, 1080);
+
+    let client = ClientIdentity::generate_in(&tmp.join("client")).unwrap();
+    engine
+        .pairing
+        .auto_pair_client_cert(
+            &client.unique_id,
+            "ClientEnetErr",
+            &client.cert_pem,
+            &client.fingerprint_sha256,
+            "127.0.0.1",
+        )
+        .unwrap();
+
+    engine.update_privacy_policy(PrivacyPolicyPatch {
+        privacy_blackout_enabled: Some(true),
+        ensure_only_display: Some(true),
+        headless_mode: Some(true),
+        mute_host_audio: Some(true),
+        mute_prefer_virtual_sink: Some(true),
+        block_local_input: Some(true),
+        lock_on_disconnect: Some(true),
+        lock_on_disconnect_delay_secs: Some(0),
+        ..Default::default()
+    });
+
+    let nv_state = make_nv_state_from_engine(&engine, 47989, 47984);
+    let peer: SocketAddr = "127.0.0.1:52200".parse().unwrap();
+    let local_ip = "127.0.0.1".parse().unwrap();
+    let mut q = HashMap::new();
+    q.insert("appid".into(), "1".into());
+    q.insert("mode".into(), "1920x1080x60".into());
+
+    let (code, _) = dispatch_gamestream_request(
+        "/launch",
+        &q,
+        peer,
+        local_ip,
+        true,
+        Some(&client.fingerprint_sha256),
+        Some(&client.cert_der),
+        &nv_state,
+    )
+    .await;
+    assert_eq!(code, 200);
+    let _ports = engine.sessions.ensure_transport_bound().await.unwrap();
+    assert!(engine.vda.state().exclusive_active);
+    assert!(engine.privacy.is_input_blocked_active());
+
+    events.lock().unwrap().clear();
+    engine.sessions.trigger_simulated_enet_error_for_test();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if !engine.vda.state().exclusive_active && !engine.privacy.is_input_blocked_active() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    assert!(
+        !engine.vda.state().exclusive_active,
+        "ENet service error must restore physical displays"
+    );
+    assert!(
+        !engine.privacy.is_input_blocked_active(),
+        "ENet service error must deactivate local input guard"
+    );
+    assert_eq!(
+        audio.default_id.lock().unwrap().as_deref(),
+        Some("{speakers}"),
+        "ENet service error must restore host audio"
+    );
+    // No ENet peer had connected yet -> AbandonedBeforeConnect -> must NOT lock!
+    assert!(locks.lock().unwrap().is_empty());
+    assert_eq!(
+        events.lock().unwrap().as_slice(),
+        &[
+            "vda_restore".to_string(),
+            "audio_switch({speakers})".to_string(),
+            "input_deactivate".to_string(),
+        ]
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

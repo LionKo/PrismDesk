@@ -14,7 +14,10 @@ use crate::cursor::RemoteCursorSnapshot;
 use crate::decoder::{compute_aspect_fit_rect, DecoderMetrics};
 use crate::ffi;
 use crate::gamestream::RemoteDisplayInfo;
-use crate::hud::{HudButton, HudLayout, HudState, HudVisibilityMode, HudVisualState};
+use crate::hud::{
+    compute_hud_screen_rect_with_displays, HudButton, HudDisplayItem, HudLayout, HudPaintSignature,
+    HudState, HudVisibilityMode, HudVisualState, HUD_MAX_INLINE_DISPLAYS,
+};
 use crate::input::{InputState, LocalShortcutAction};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -48,21 +51,31 @@ use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDR
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetParent,
-    GetWindowLongPtrW, GetWindowRect, KillTimer, LoadCursorW, MessageBoxW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, GWLP_USERDATA, GWL_STYLE, HCURSOR,
-    HWND_TOP, IDC_ARROW, IDC_HAND, IDYES, MA_NOACTIVATE, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO,
+    DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW,
+    GetWindowRect, KillTimer, LoadCursorW, MessageBoxW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, GWLP_USERDATA, GWL_STYLE, HCURSOR,
+    HWND_TOP,
+    IDC_ARROW, IDC_HAND, IDYES, MA_NOACTIVATE, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO,
     MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SC_KEYMENU, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SW_SHOW, SW_SHOWNOACTIVATE, TPM_LEFTALIGN,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WM_CAPTURECHANGED, WM_CLOSE,
-    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSCOMMAND,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW,
-    WINDOW_EX_STYLE, WS_CHILD, WS_CLIPCHILDREN, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW, WS_POPUP,
-    WS_VISIBLE,
+    SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+    TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WM_CAPTURECHANGED,
+    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_MOVE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    WM_WINDOWPOSCHANGED, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WINDOW_EX_STYLE,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
+
+/// Win32 style constants exported for unit-testable anti-flicker invariants:
+/// - Main streaming window hosts a DXGI Flip-Discard swapchain and MUST NOT set `WS_CLIPCHILDREN`
+///   or host `WS_CHILD` GDI windows (which fight Flip-Discard / DWM composition).
+/// - HUD overlay is an owned top-level `WS_POPUP` with `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`.
+pub const HUD_POPUP_STYLE_BITS: u32 = 0x8000_0000; // WS_POPUP (NOT WS_CHILD 0x4000_0000)
+pub const HUD_POPUP_EX_STYLE_BITS: u32 = 0x0800_0000 | 0x0000_0080; // WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+pub const STREAM_WINDOWED_STYLE_BITS: u32 = 0x00CF_0000 | 0x1000_0000; // WS_OVERLAPPEDWINDOW | WS_VISIBLE
+pub const STREAM_FULLSCREEN_STYLE_BITS: u32 = 0x8000_0000 | 0x1000_0000; // WS_POPUP | WS_VISIBLE
 
 /// Context menu command IDs for the HUD `···` / right-click menu.
 #[cfg(windows)]
@@ -88,6 +101,8 @@ const HUD_MENU_LOCAL_IME: u32 = 4010;
 #[cfg(windows)]
 const HUD_MENU_PERF_HUD: u32 = 4011;
 #[cfg(windows)]
+const HUD_MENU_REFRESH_DISPLAYS: u32 = 4012;
+#[cfg(windows)]
 const HUD_MENU_DISPLAY_BASE: u32 = 4100;
 #[cfg(windows)]
 const HUD_MENU_DISPLAY_MAX: u32 = 4132;
@@ -103,6 +118,8 @@ const WM_DROPFILES_MSG: u32 = 0x0233;
 const WM_DPICHANGED_MSG: u32 = 0x02E0;
 #[cfg(windows)]
 const WM_APP_CURSOR_UPDATE: u32 = 0x8001;
+#[cfg(windows)]
+const WM_APP_HUD_SYNC: u32 = 0x8002;
 #[cfg(windows)]
 const HTCLIENT_CODE: u16 = 1;
 #[cfg(windows)]
@@ -131,6 +148,7 @@ pub struct StreamWindowCallbacks {
     pub on_remote_shutdown: Arc<dyn Fn() + Send + Sync>,
     pub on_remote_sas: Arc<dyn Fn() + Send + Sync>,
     pub on_select_display: Arc<dyn Fn(String) + Send + Sync>,
+    pub on_refresh_displays: Arc<dyn Fn() + Send + Sync>,
     pub on_upload_files: Arc<dyn Fn(Vec<PathBuf>) + Send + Sync>,
     pub on_download_copied_files: Arc<dyn Fn() + Send + Sync>,
     pub log_fn: Arc<dyn Fn(&str) + Send + Sync>,
@@ -303,15 +321,44 @@ impl StreamWindowHandle {
         }
     }
 
-    /// Updates the cached list of remote displays shown in the HUD `切换显示器` submenu.
+    /// Updates the cached list of remote displays shown in the inline HUD switcher & popup menu.
     pub fn update_remote_displays(
         &self,
         active_output: Option<String>,
         displays: Vec<RemoteDisplayInfo>,
     ) {
+        let items = build_hud_display_items(active_output.as_deref(), &displays);
         if let Ok(mut slot) = self.remote_displays.lock() {
             *slot = (active_output, displays);
         }
+        if let Ok(mut h) = self.hud_state.lock() {
+            let prev_empty = h.displays.is_empty();
+            let prev_active = h.active_display().map(|d| d.output_name.clone());
+            let next_active = items
+                .iter()
+                .find(|d| d.is_active)
+                .map(|d| d.output_name.clone());
+            h.set_displays(items);
+            if prev_empty || (next_active.is_some() && next_active != prev_active) {
+                let now_ms = self.created_at.elapsed().as_millis() as u64;
+                h.peek_for_feedback(now_ms);
+            }
+        }
+        #[cfg(windows)]
+        {
+            let raw = self.hwnd_raw.load(Ordering::Acquire);
+            if raw != 0 {
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(raw as *mut _),
+                        WM_APP_HUD_SYNC,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        }
+        self.invalidate_hud();
     }
 
     /// Returns the shared toggle controlling bidirectional clipboard synchronization.
@@ -370,17 +417,58 @@ impl StreamWindowHandle {
     }
 }
 
+fn build_hud_display_items(
+    active_output: Option<&str>,
+    displays: &[RemoteDisplayInfo],
+) -> Vec<HudDisplayItem> {
+    let mut has_match = false;
+    let mut items: Vec<HudDisplayItem> = displays
+        .iter()
+        .map(|d| {
+            let is_active = active_output
+                .is_some_and(|a| a.eq_ignore_ascii_case(&d.output_name));
+            if is_active {
+                has_match = true;
+            }
+            HudDisplayItem {
+                index: d.index,
+                output_name: d.output_name.clone(),
+                monitor_name: d.monitor_name.clone(),
+                width: d.width,
+                height: d.height,
+                left: d.left,
+                top: d.top,
+                is_virtual: d.is_virtual_display,
+                is_primary: d.is_primary,
+                is_active,
+            }
+        })
+        .collect();
+    if !has_match && !items.is_empty() {
+        let fallback_idx = items.iter().position(|d| d.is_primary).unwrap_or(0);
+        items[fallback_idx].is_active = true;
+    }
+    items
+}
+
 #[cfg(windows)]
 struct WindowContext {
+    base_title: String,
     input: InputState,
     hud: Arc<Mutex<HudState>>,
+    parent_hwnd: HWND,
     hud_hwnd: HWND,
+    parent_minimized: bool,
+    hud_visible: bool,
     created_at: Instant,
     dpi_scale: f32,
     hud_tracking_mouse: bool,
     last_hud_visual: HudVisualState,
     last_hud_show_perf: bool,
-    last_hud_parent_w: i32,
+    last_hud_display_count: usize,
+    last_hud_screen_rect: (i32, i32, i32, i32),
+    last_hud_region_dims: (i32, i32, HudVisualState),
+    last_hud_paint_sig: HudPaintSignature,
     last_rtt_poll_ms: u64,
     is_fullscreen: bool,
     saved_windowed_rect: RECT,
@@ -571,7 +659,9 @@ fn run_win32_window_loop(
         let _ = RegisterClassExW(&hud_wc);
 
         let title_wide: Vec<u16> = format!("{}\0", config.title).encode_utf16().collect();
-        let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VISIBLE;
+        // Omit WS_CLIPCHILDREN: the HUD is a separate owned WS_POPUP top-level window so the
+        // parent HWND owns a clean DXGI Flip-Discard surface with zero GDI child conflict.
+        let style = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
 
         // Compute an aspect-accurate client rect sized for physical pixels (up to primary work area),
         // rather than clamping the outer frame to 1920x1080 which squishes client area to ~1904x1041.
@@ -676,18 +766,28 @@ fn run_win32_window_loop(
         let dpi_scale = crate::hud::get_window_dpi_scale(hwnd);
         let mut client_rect = RECT::default();
         let _ = GetClientRect(hwnd, &mut client_rect);
-        let client_w = client_rect.right - client_rect.left;
-        let layout = HudLayout::compute_scaled_with_perf(client_w, dpi_scale, config.show_perf_hud);
-        let hud_w = layout.pill_right - layout.pill_left;
-        let hud_h = layout.pill_bottom - layout.pill_top;
+        let client_w = (client_rect.right - client_rect.left).max(1);
+        let mut client_origin = POINT { x: 0, y: 0 };
+        let _ = ClientToScreen(hwnd, &mut client_origin);
+        let (hud_sx, hud_sy, hud_w, hud_h) = compute_hud_screen_rect_with_displays(
+            client_origin.x,
+            client_origin.y,
+            client_w,
+            HudVisualState::Expanded,
+            dpi_scale,
+            config.show_perf_hud,
+            0,
+        );
 
+        // Owned WS_POPUP top-level window (NOT WS_CHILD!): keeps its own independent DWM visual
+        // strictly above `hwnd` without fighting DXGI Flip-Discard or triggering MPO mode thrashing.
         let hud_hwnd = CreateWindowExW(
-            WS_EX_NOACTIVATE,
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
             PCWSTR(hud_class_name.as_ptr()),
             PCWSTR::null(),
-            WS_CHILD,
-            layout.pill_left,
-            layout.pill_top,
+            WS_POPUP,
+            hud_sx,
+            hud_sy,
             hud_w,
             hud_h,
             hwnd,
@@ -697,6 +797,7 @@ fn run_win32_window_loop(
         )
         .unwrap_or_default();
 
+        let mut hud_visible = false;
         if !hud_hwnd.0.is_null() {
             hud_hwnd_raw_slot.store(hud_hwnd.0 as isize, Ordering::Release);
             crate::hud::apply_hud_window_region(
@@ -707,6 +808,7 @@ fn run_win32_window_loop(
                 dpi_scale,
             );
             let _ = ShowWindow(hud_hwnd, SW_SHOWNOACTIVATE);
+            hud_visible = true;
         }
 
         let mut saved_rect = RECT::default();
@@ -718,16 +820,33 @@ fn run_win32_window_loop(
         // Enable drag-and-drop file uploads directly onto the streaming window.
         DragAcceptFiles(hwnd, true);
 
+        let initial_paint_sig = hud
+            .lock()
+            .map(|h| HudPaintSignature::from_state(&h))
+            .unwrap_or(HudPaintSignature {
+                visual: HudVisualState::Expanded,
+                latency_level: crate::hud::LatencyLevel::Unknown,
+                active_display_virtual: None,
+                expanded_detail: None,
+            });
+
         let ctx = Box::new(WindowContext {
+            base_title: config.title.clone(),
             input: InputState::new(config.capture_sys_keys),
             hud: hud.clone(),
+            parent_hwnd: hwnd,
             hud_hwnd,
+            parent_minimized: false,
+            hud_visible,
             created_at,
             dpi_scale,
             hud_tracking_mouse: false,
             last_hud_visual: HudVisualState::Expanded,
             last_hud_show_perf: config.show_perf_hud,
-            last_hud_parent_w: client_w,
+            last_hud_display_count: 0,
+            last_hud_screen_rect: (hud_sx, hud_sy, hud_w, hud_h),
+            last_hud_region_dims: (hud_w, hud_h, HudVisualState::Expanded),
+            last_hud_paint_sig: initial_paint_sig,
             last_rtt_poll_ms: 0,
             is_fullscreen: false,
             saved_windowed_rect: saved_rect,
@@ -797,7 +916,7 @@ unsafe fn toggle_borderless_fullscreen(hwnd: HWND, ctx: &mut WindowContext) {
             SetWindowLongPtrW(
                 hwnd,
                 GWL_STYLE,
-                (WS_POPUP | WS_CLIPCHILDREN | WS_VISIBLE).0 as isize,
+                (WS_POPUP | WS_VISIBLE).0 as isize,
             );
             let _ = SetWindowPos(
                 hwnd,
@@ -814,7 +933,7 @@ unsafe fn toggle_borderless_fullscreen(hwnd: HWND, ctx: &mut WindowContext) {
         SetWindowLongPtrW(
             hwnd,
             GWL_STYLE,
-            (WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VISIBLE).0 as isize,
+            (WS_OVERLAPPEDWINDOW | WS_VISIBLE).0 as isize,
         );
         let r = ctx.saved_windowed_rect;
         let _ = SetWindowPos(
@@ -835,87 +954,99 @@ unsafe fn toggle_borderless_fullscreen(hwnd: HWND, ctx: &mut WindowContext) {
     sync_hud_window(hwnd, ctx, true);
 }
 
-/// Synchronizes the HUD child window geometry, rounded clipping region, and visibility
-/// with the current `HudVisualState` without ever stealing keyboard focus.
+/// Synchronizes the owned `WS_POPUP` HUD window screen-space geometry, rounded clipping region,
+/// and visibility with the parent streaming window and current `HudVisualState` without ever
+/// stealing keyboard focus or touching the parent DXGI Flip-Discard surface.
 #[cfg(windows)]
 unsafe fn sync_hud_window(parent: HWND, ctx: &mut WindowContext, force_geometry: bool) {
     if ctx.hud_hwnd.0.is_null() {
         return;
     }
-    let (visual, show_perf) = ctx
+
+    if ctx.parent_minimized {
+        if ctx.hud_visible {
+            let _ = ShowWindow(ctx.hud_hwnd, SW_HIDE);
+            ctx.hud_visible = false;
+        }
+        return;
+    }
+
+    let (visual, show_perf, display_count, paint_sig) = ctx
         .hud
         .lock()
-        .map(|h| (h.visual_state(), h.show_perf_hud))
-        .unwrap_or((HudVisualState::Expanded, false));
+        .map(|h| {
+            (
+                h.visual_state(),
+                h.show_perf_hud,
+                h.displays.len(),
+                HudPaintSignature::from_state(&h),
+            )
+        })
+        .unwrap_or_else(|_| {
+            (
+                HudVisualState::Expanded,
+                false,
+                ctx.last_hud_display_count,
+                ctx.last_hud_paint_sig.clone(),
+            )
+        });
 
     let mut rc = RECT::default();
     let _ = GetClientRect(parent, &mut rc);
     let client_w = (rc.right - rc.left).max(1);
-    let prev_visual = ctx.last_hud_visual;
-    let geometry_changed = force_geometry
-        || visual != prev_visual
+    let mut origin = POINT { x: 0, y: 0 };
+    let _ = ClientToScreen(parent, &mut origin);
+
+    let screen_rect = compute_hud_screen_rect_with_displays(
+        origin.x,
+        origin.y,
+        client_w,
+        visual,
+        ctx.dpi_scale,
+        show_perf,
+        display_count,
+    );
+    let (sx, sy, w, h) = screen_rect;
+
+    let rect_changed = force_geometry
+        || screen_rect != ctx.last_hud_screen_rect
+        || visual != ctx.last_hud_visual
         || show_perf != ctx.last_hud_show_perf
-        || client_w != ctx.last_hud_parent_w;
+        || display_count != ctx.last_hud_display_count;
+    let region_changed = force_geometry || (w, h, visual) != ctx.last_hud_region_dims;
+    let paint_dirty = region_changed || paint_sig != ctx.last_hud_paint_sig;
 
     ctx.last_hud_visual = visual;
     ctx.last_hud_show_perf = show_perf;
-    ctx.last_hud_parent_w = client_w;
+    ctx.last_hud_display_count = display_count;
 
-    match visual {
-        HudVisualState::CollapsedTab => {
-            if geometry_changed {
-                let (l, t, r, b) = HudLayout::compute_tab_rect(client_w, ctx.dpi_scale);
-                let w = (r - l).max(16);
-                let h = (b - t).max(4);
-                let _ = SetWindowPos(
-                    ctx.hud_hwnd,
-                    HWND_TOP,
-                    l,
-                    t,
-                    w,
-                    h,
-                    SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-                );
-                crate::hud::apply_hud_window_region(
-                    ctx.hud_hwnd,
-                    w,
-                    h,
-                    HudVisualState::CollapsedTab,
-                    ctx.dpi_scale,
-                );
-            }
-            let _ = ShowWindow(ctx.hud_hwnd, SW_SHOWNOACTIVATE);
-            let _ = InvalidateRect(ctx.hud_hwnd, None, false);
-            if prev_visual == HudVisualState::Expanded {
-                // Repaint newly uncovered strip beneath the collapsed pull-tab
-                let _ = InvalidateRect(parent, None, false);
-            }
-        }
-        HudVisualState::Expanded => {
-            if geometry_changed {
-                let layout = HudLayout::compute_scaled_with_perf(client_w, ctx.dpi_scale, show_perf);
-                let w = (layout.pill_right - layout.pill_left).max(120);
-                let h = (layout.pill_bottom - layout.pill_top).max(24);
-                let _ = SetWindowPos(
-                    ctx.hud_hwnd,
-                    HWND_TOP,
-                    layout.pill_left,
-                    layout.pill_top,
-                    w,
-                    h,
-                    SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-                );
-                crate::hud::apply_hud_window_region(
-                    ctx.hud_hwnd,
-                    w,
-                    h,
-                    HudVisualState::Expanded,
-                    ctx.dpi_scale,
-                );
-            }
-            let _ = ShowWindow(ctx.hud_hwnd, SW_SHOWNOACTIVATE);
-            let _ = InvalidateRect(ctx.hud_hwnd, None, false);
-        }
+    if rect_changed {
+        let _ = SetWindowPos(
+            ctx.hud_hwnd,
+            HWND_TOP,
+            sx,
+            sy,
+            w,
+            h,
+            SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER,
+        );
+        ctx.last_hud_screen_rect = screen_rect;
+    }
+    if region_changed {
+        crate::hud::apply_hud_window_region(ctx.hud_hwnd, w, h, visual, ctx.dpi_scale);
+        ctx.last_hud_region_dims = (w, h, visual);
+    }
+
+    let mut just_shown = false;
+    if !ctx.hud_visible {
+        let _ = ShowWindow(ctx.hud_hwnd, SW_SHOWNOACTIVATE);
+        ctx.hud_visible = true;
+        just_shown = true;
+    }
+
+    if paint_dirty || just_shown {
+        ctx.last_hud_paint_sig = paint_sig;
+        let _ = InvalidateRect(ctx.hud_hwnd, None, false);
     }
 }
 
@@ -976,6 +1107,169 @@ unsafe fn apply_shortcut(hwnd: HWND, ctx: &mut WindowContext, action: LocalShort
             } else {
                 "实时性能监控 HUD 已关闭"
             });
+        }
+        LocalShortcutAction::SwitchDisplayNext => {
+            let target = ctx.hud.lock().ok().and_then(|h| {
+                if h.displays.len() < 2 {
+                    return None;
+                }
+                let cur_pos = h
+                    .displays
+                    .iter()
+                    .position(|d| d.is_active)
+                    .unwrap_or(0);
+                let next_pos = (cur_pos + 1) % h.displays.len();
+                h.displays.get(next_pos).cloned()
+            });
+            if let Some(d) = target {
+                trigger_display_switch(hwnd, ctx.hud_hwnd, ctx, &d);
+            }
+        }
+        LocalShortcutAction::SwitchDisplayIndex(slot_idx) => {
+            let target = ctx
+                .hud
+                .lock()
+                .ok()
+                .and_then(|h| h.displays.get(slot_idx).cloned());
+            if let Some(d) = target {
+                if !d.is_active {
+                    trigger_display_switch(hwnd, ctx.hud_hwnd, ctx, &d);
+                } else {
+                    let now_ms = ctx.now_ms();
+                    if let Ok(mut h) = ctx.hud.lock() {
+                        let lbl = h.displays.len();
+                        h.set_action_feedback(format!("当前{}", d.compact_tab_label(lbl)), false, now_ms);
+                        h.peek_for_feedback(now_ms);
+                    }
+                    sync_hud_window(hwnd, ctx, false);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe fn update_stream_window_title(parent: HWND, ctx: &WindowContext) {
+    let badge = ctx
+        .hud
+        .lock()
+        .ok()
+        .and_then(|h| h.active_display().map(|d| d.window_title_badge()));
+    let title = match badge {
+        Some(b) => format!("{} [{}]", ctx.base_title, b),
+        None => ctx.base_title.clone(),
+    };
+    let w = to_wide_null(&title);
+    let _ = SetWindowTextW(parent, PCWSTR(w.as_ptr()));
+}
+
+#[cfg(windows)]
+unsafe fn trigger_display_switch(
+    parent: HWND,
+    hud_hwnd: HWND,
+    ctx: &mut WindowContext,
+    display: &HudDisplayItem,
+) {
+    let now_ms = ctx.now_ms();
+    let total = ctx.hud.lock().map(|h| h.displays.len()).unwrap_or(2);
+    let short_lbl = display.compact_tab_label(total);
+    if let Ok(mut s) = ctx.hud.lock() {
+        s.set_action_feedback(format!("切至{short_lbl}"), false, now_ms);
+        s.peek_for_feedback(now_ms);
+    }
+    sync_hud_window(parent, ctx, false);
+    if !hud_hwnd.0.is_null() {
+        let _ = InvalidateRect(hud_hwnd, None, false);
+    }
+    (ctx.callbacks.log_fn)(&format!(
+        "正在切换远端显示器至 {} ({})...",
+        display.detailed_menu_label(),
+        display.output_name
+    ));
+    (ctx.callbacks.on_select_display)(display.output_name.clone());
+}
+
+/// Opens a dedicated UU-style display selector popup directly below the HUD display strip,
+/// showing each monitor's type (虚拟屏 / 物理屏), model name, resolution, and spatial position.
+#[cfg(windows)]
+unsafe fn show_display_switcher_menu(
+    parent: HWND,
+    hud_hwnd: HWND,
+    ctx: &mut WindowContext,
+    screen_x: i32,
+    screen_y: i32,
+) {
+    let now_ms = ctx.now_ms();
+    let displays_snapshot = if let Ok(mut s) = ctx.hud.lock() {
+        s.set_menu_open(true, now_ms);
+        s.displays.clone()
+    } else {
+        Vec::new()
+    };
+
+    sync_hud_window(parent, ctx, false);
+    let _ = InvalidateRect(hud_hwnd, None, false);
+
+    let selected_cmd = if let Ok(hmenu) = CreatePopupMenu() {
+        for (i, d) in displays_snapshot.iter().take(32).enumerate() {
+            let label = to_wide_null(&d.detailed_menu_label());
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING | if d.is_active { MF_CHECKED } else { MF_UNCHECKED },
+                (HUD_MENU_DISPLAY_BASE + i as u32) as usize,
+                PCWSTR(label.as_ptr()),
+            );
+        }
+        if !displays_snapshot.is_empty() {
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+        }
+        let lbl_refresh = to_wide_null("刷新显示器列表");
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING,
+            HUD_MENU_REFRESH_DISPLAYS as usize,
+            PCWSTR(lbl_refresh.as_ptr()),
+        );
+
+        let _ = SetForegroundWindow(parent);
+        let cmd = TrackPopupMenu(
+            hmenu,
+            TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            screen_x,
+            screen_y,
+            0,
+            parent,
+            None,
+        );
+        let _ = DestroyMenu(hmenu);
+        cmd.0 as u32
+    } else {
+        0
+    };
+
+    let after_ms = ctx.now_ms();
+    if let Ok(mut s) = ctx.hud.lock() {
+        s.set_menu_open(false, after_ms);
+    }
+
+    match selected_cmd {
+        cmd if (HUD_MENU_DISPLAY_BASE..HUD_MENU_DISPLAY_MAX).contains(&cmd) => {
+            let idx = (cmd - HUD_MENU_DISPLAY_BASE) as usize;
+            if let Some(d) = displays_snapshot.get(idx) {
+                trigger_display_switch(parent, hud_hwnd, ctx, d);
+            }
+        }
+        HUD_MENU_REFRESH_DISPLAYS => {
+            if let Ok(mut s) = ctx.hud.lock() {
+                s.set_action_feedback("刷新屏幕", false, after_ms);
+                s.peek_for_feedback(after_ms);
+            }
+            sync_hud_window(parent, ctx, false);
+            let _ = InvalidateRect(hud_hwnd, None, false);
+            (ctx.callbacks.on_refresh_displays)();
+        }
+        _ => {
+            let _ = InvalidateRect(hud_hwnd, None, false);
         }
     }
 }
@@ -1326,31 +1620,30 @@ unsafe fn show_hud_context_menu(
 
     let selected_cmd = if let Ok(hmenu) = CreatePopupMenu() {
         // Multi-display submenu (shown when host advertises attached outputs)
-        if !displays_snapshot.is_empty() {
+        let hud_displays_snapshot = build_hud_display_items(
+            active_display.as_deref(),
+            &displays_snapshot,
+        );
+        if !hud_displays_snapshot.is_empty() {
             if let Ok(sub) = CreatePopupMenu() {
-                for (i, d) in displays_snapshot.iter().take(32).enumerate() {
-                    let kind = if d.is_virtual_display {
-                        "虚拟屏"
-                    } else if d.is_primary {
-                        "主显示器"
-                    } else {
-                        "扩展显示器"
-                    };
-                    let label = to_wide_null(&format!(
-                        "{kind} {} ({}×{})",
-                        d.index, d.width, d.height
-                    ));
-                    let is_active = active_display
-                        .as_deref()
-                        .is_some_and(|a| a.eq_ignore_ascii_case(&d.output_name));
+                for (i, d) in hud_displays_snapshot.iter().take(32).enumerate() {
+                    let label = to_wide_null(&d.detailed_menu_label());
                     let _ = AppendMenuW(
                         sub,
-                        MF_STRING | if is_active { MF_CHECKED } else { MF_UNCHECKED },
+                        MF_STRING | if d.is_active { MF_CHECKED } else { MF_UNCHECKED },
                         (HUD_MENU_DISPLAY_BASE + i as u32) as usize,
                         PCWSTR(label.as_ptr()),
                     );
                 }
-                let lbl_displays = to_wide_null("切换显示器");
+                let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
+                let lbl_refresh = to_wide_null("刷新显示器列表");
+                let _ = AppendMenuW(
+                    sub,
+                    MF_STRING,
+                    HUD_MENU_REFRESH_DISPLAYS as usize,
+                    PCWSTR(lbl_refresh.as_ptr()),
+                );
+                let lbl_displays = to_wide_null("切换显示器 (Ctrl+Alt+Shift+N)");
                 let _ = AppendMenuW(
                     hmenu,
                     MF_POPUP,
@@ -1466,19 +1759,19 @@ unsafe fn show_hud_context_menu(
     match selected_cmd {
         cmd if (HUD_MENU_DISPLAY_BASE..HUD_MENU_DISPLAY_MAX).contains(&cmd) => {
             let idx = (cmd - HUD_MENU_DISPLAY_BASE) as usize;
-            if let Some(d) = displays_snapshot.get(idx) {
-                if let Ok(mut s) = ctx.hud.lock() {
-                    s.set_action_feedback("切屏中", false, after_ms);
-                    s.peek_for_feedback(after_ms);
-                }
-                sync_hud_window(parent, ctx, false);
-                let _ = InvalidateRect(hud_hwnd, None, false);
-                (ctx.callbacks.log_fn)(&format!(
-                    "正在切换远端显示器至 {} ({}x{})...",
-                    d.output_name, d.width, d.height
-                ));
-                (ctx.callbacks.on_select_display)(d.output_name.clone());
+            let hud_items = build_hud_display_items(active_display.as_deref(), &displays_snapshot);
+            if let Some(d) = hud_items.get(idx) {
+                trigger_display_switch(parent, hud_hwnd, ctx, d);
             }
+        }
+        HUD_MENU_REFRESH_DISPLAYS => {
+            if let Ok(mut s) = ctx.hud.lock() {
+                s.set_action_feedback("刷新屏幕", false, after_ms);
+                s.peek_for_feedback(after_ms);
+            }
+            sync_hud_window(parent, ctx, false);
+            let _ = InvalidateRect(hud_hwnd, None, false);
+            (ctx.callbacks.on_refresh_displays)();
         }
         HUD_MENU_SAS => {
             if let Ok(mut s) = ctx.hud.lock() {
@@ -1592,7 +1885,8 @@ unsafe fn show_hud_context_menu(
             apply_shortcut(parent, ctx, LocalShortcutAction::ToggleCaptureSysKeys);
         }
         HUD_MENU_DISCONNECT => {
-            apply_shortcut(parent, ctx, LocalShortcutAction::DisconnectLocal);
+            (ctx.callbacks.log_fn)("通过顶部状态栏菜单触发本地安全断开（不关闭远端应用）");
+            let _ = PostMessageW(parent, WM_CLOSE, WPARAM(0), LPARAM(0));
         }
         _ => {
             let _ = InvalidateRect(hud_hwnd, None, false);
@@ -1613,8 +1907,9 @@ unsafe extern "system" fn hud_wnd_proc(
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_PAINT => {
             if !ctx_ptr.is_null() {
-                let ctx = &*ctx_ptr;
+                let ctx = &mut *ctx_ptr;
                 if let Ok(state) = ctx.hud.lock() {
+                    ctx.last_hud_paint_sig = HudPaintSignature::from_state(&state);
                     crate::hud::paint_hud_window(hwnd, &state, ctx.dpi_scale);
                 }
                 return LRESULT(0);
@@ -1643,7 +1938,12 @@ unsafe extern "system" fn hud_wnd_proc(
                 let now_ms = ctx.now_ms();
                 let (vis_changed, hover_changed) = if let Ok(mut state) = ctx.hud.lock() {
                     let hovered_btn = if state.visual_state() == HudVisualState::Expanded {
-                        let layout = HudLayout::compute_local_scaled(w, h, ctx.dpi_scale);
+                        let layout = HudLayout::compute_local_scaled_with_displays(
+                            w,
+                            h,
+                            ctx.dpi_scale,
+                            state.displays.len(),
+                        );
                         layout.hit_test_button(x, y)
                     } else {
                         None
@@ -1654,7 +1954,8 @@ unsafe extern "system" fn hud_wnd_proc(
                 };
 
                 if vis_changed {
-                    if let Ok(parent) = GetParent(hwnd) {
+                    let parent = ctx.parent_hwnd;
+                    if !parent.0.is_null() {
                         sync_hud_window(parent, ctx, false);
                     }
                 } else if hover_changed {
@@ -1709,7 +2010,8 @@ unsafe extern "system" fn hud_wnd_proc(
                 let h = rc.bottom - rc.top;
                 let now_ms = ctx.now_ms();
 
-                if let Ok(parent) = GetParent(hwnd) {
+                let parent = ctx.parent_hwnd;
+                if !parent.0.is_null() {
                     let current_vis = ctx
                         .hud
                         .lock()
@@ -1722,9 +2024,40 @@ unsafe extern "system" fn hud_wnd_proc(
                         }
                         sync_hud_window(parent, ctx, false);
                     } else if current_vis == HudVisualState::Expanded {
-                        let layout = HudLayout::compute_local_scaled(w, h, ctx.dpi_scale);
+                        let displays_snapshot = ctx
+                            .hud
+                            .lock()
+                            .map(|s| s.displays.clone())
+                            .unwrap_or_default();
+                        let layout = HudLayout::compute_local_scaled_with_displays(
+                            w,
+                            h,
+                            ctx.dpi_scale,
+                            displays_snapshot.len(),
+                        );
                         if let Some(btn) = layout.hit_test_button(x, y) {
                             match btn {
+                                HudButton::DisplaySlot(slot_idx) => {
+                                    let total = displays_snapshot.len();
+                                    let open_dropdown = total == 1
+                                        || total > HUD_MAX_INLINE_DISPLAYS
+                                        || displays_snapshot
+                                            .get(slot_idx)
+                                            .is_some_and(|d| d.is_active);
+                                    if open_dropdown {
+                                        let btn_rect = layout.btn_displays[slot_idx.min(HUD_MAX_INLINE_DISPLAYS - 1)];
+                                        let mut anchor = POINT {
+                                            x: btn_rect.0,
+                                            y: layout.pill_bottom + 4,
+                                        };
+                                        let _ = ClientToScreen(hwnd, &mut anchor);
+                                        show_display_switcher_menu(
+                                            parent, hwnd, ctx, anchor.x, anchor.y,
+                                        );
+                                    } else if let Some(target_disp) = displays_snapshot.get(slot_idx) {
+                                        trigger_display_switch(parent, hwnd, ctx, target_disp);
+                                    }
+                                }
                                 HudButton::Fullscreen => {
                                     apply_shortcut(
                                         parent,
@@ -1744,11 +2077,10 @@ unsafe extern "system" fn hud_wnd_proc(
                                     show_hud_context_menu(parent, hwnd, ctx, anchor.x, anchor.y);
                                 }
                                 HudButton::Disconnect => {
-                                    apply_shortcut(
-                                        parent,
-                                        ctx,
-                                        LocalShortcutAction::DisconnectLocal,
+                                    (ctx.callbacks.log_fn)(
+                                        "通过顶部状态栏按钮触发本地安全断开（不关闭远端应用）",
                                     );
+                                    let _ = PostMessageW(parent, WM_CLOSE, WPARAM(0), LPARAM(0));
                                 }
                             }
                         }
@@ -1762,7 +2094,8 @@ unsafe extern "system" fn hud_wnd_proc(
         WM_RBUTTONUP => {
             if !ctx_ptr.is_null() {
                 let ctx = &mut *ctx_ptr;
-                if let Ok(parent) = GetParent(hwnd) {
+                let parent = ctx.parent_hwnd;
+                if !parent.0.is_null() {
                     let mut pt = POINT::default();
                     if GetCursorPos(&mut pt).is_ok() {
                         show_hud_context_menu(parent, hwnd, ctx, pt.x, pt.y);
@@ -1773,9 +2106,12 @@ unsafe extern "system" fn hud_wnd_proc(
             }
         }
         WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
-            if let Ok(parent) = GetParent(hwnd) {
-                let _ = SetFocus(parent);
-                return stream_wnd_proc(parent, msg, wparam, lparam);
+            if !ctx_ptr.is_null() {
+                let parent = (*ctx_ptr).parent_hwnd;
+                if !parent.0.is_null() {
+                    let _ = SetFocus(parent);
+                    return stream_wnd_proc(parent, msg, wparam, lparam);
+                }
             }
         }
         WM_NCDESTROY => {
@@ -1838,12 +2174,30 @@ unsafe extern "system" fn stream_wnd_proc(
             let is_minimized = wparam.0 == 1;
             let new_w = if is_minimized { 0 } else { (lparam.0 & 0xFFFF) as u32 };
             let new_h = if is_minimized { 0 } else { ((lparam.0 >> 16) & 0xFFFF) as u32 };
+            ctx.parent_minimized = is_minimized;
             ctx.dpi_scale = crate::hud::get_window_dpi_scale(hwnd);
             (ctx.callbacks.on_resize)(new_w, new_h);
-            if !is_minimized {
-                sync_hud_window(hwnd, ctx, true);
-            }
+            sync_hud_window(hwnd, ctx, !is_minimized);
             return LRESULT(0);
+        }
+        WM_MOVE => {
+            sync_hud_window(hwnd, ctx, false);
+            return LRESULT(0);
+        }
+        WM_WINDOWPOSCHANGED => {
+            sync_hud_window(hwnd, ctx, false);
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        WM_SHOWWINDOW => {
+            if wparam.0 == 0 {
+                if ctx.hud_visible && !ctx.hud_hwnd.0.is_null() {
+                    let _ = ShowWindow(ctx.hud_hwnd, SW_HIDE);
+                    ctx.hud_visible = false;
+                }
+            } else if !ctx.parent_minimized {
+                sync_hud_window(hwnd, ctx, false);
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
         WM_DPICHANGED_MSG => {
             let new_dpi = (wparam.0 & 0xFFFF) as u32;
@@ -1863,6 +2217,11 @@ unsafe extern "system" fn stream_wnd_proc(
                 );
             }
             sync_hud_window(hwnd, ctx, true);
+            return LRESULT(0);
+        }
+        WM_APP_HUD_SYNC => {
+            update_stream_window_title(hwnd, ctx);
+            sync_hud_window(hwnd, ctx, false);
             return LRESULT(0);
         }
         WM_APP_CURSOR_UPDATE => {
@@ -1968,20 +2327,35 @@ unsafe extern "system" fn stream_wnd_proc(
                     None
                 };
 
-                let (vis_changed, needs_repaint, current_vis) = if let Ok(mut h) = ctx.hud.lock() {
-                    if let Some(rtt) = rtt_sample {
-                        h.rtt_ms = Some(rtt);
-                    }
-                    let (vc, nr) = h.tick(now_ms, over_hud);
-                    let cur = h.visual_state();
-                    (vc, nr || poll_rtt, cur)
-                } else {
-                    (false, false, HudVisualState::CollapsedTab)
-                };
+                let (vis_changed, current_vis, display_count, next_sig) =
+                    if let Ok(mut h) = ctx.hud.lock() {
+                        if let Some(rtt) = rtt_sample {
+                            h.rtt_ms = Some(rtt);
+                        }
+                        let (vc, _) = h.tick(now_ms, over_hud);
+                        let cur = h.visual_state();
+                        let dc = h.displays.len();
+                        let sig = HudPaintSignature::from_state(&h);
+                        (vc, cur, dc, sig)
+                    } else {
+                        (
+                            false,
+                            HudVisualState::CollapsedTab,
+                            ctx.last_hud_display_count,
+                            ctx.last_hud_paint_sig.clone(),
+                        )
+                    };
 
-                if vis_changed || current_vis != ctx.last_hud_visual {
+                if vis_changed
+                    || current_vis != ctx.last_hud_visual
+                    || display_count != ctx.last_hud_display_count
+                {
                     sync_hud_window(hwnd, ctx, false);
-                } else if needs_repaint && !ctx.hud_hwnd.0.is_null() {
+                } else if next_sig != ctx.last_hud_paint_sig
+                    && ctx.hud_visible
+                    && !ctx.hud_hwnd.0.is_null()
+                {
+                    ctx.last_hud_paint_sig = next_sig;
                     let _ = InvalidateRect(ctx.hud_hwnd, None, false);
                 }
             }
@@ -2109,6 +2483,12 @@ unsafe extern "system" fn stream_wnd_proc(
             }
             let _ = ctx.input.release_all_pressed_keys(forward);
             (ctx.callbacks.on_disconnect)();
+            if !ctx.hud_hwnd.0.is_null() {
+                SetWindowLongPtrW(ctx.hud_hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(ctx.hud_hwnd);
+                ctx.hud_hwnd = HWND::default();
+                ctx.hud_visible = false;
+            }
             let _ = DestroyWindow(hwnd);
             return LRESULT(0);
         }
@@ -2125,5 +2505,43 @@ unsafe extern "system" fn stream_wnd_proc(
             return LRESULT(0);
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hud_overlay_uses_owned_popup_and_stream_window_omits_ws_clipchildren() {
+        const WS_CHILD_BIT: u32 = 0x4000_0000;
+        const WS_POPUP_BIT: u32 = 0x8000_0000;
+        const WS_CLIPCHILDREN_BIT: u32 = 0x0200_0000;
+        const WS_EX_NOACTIVATE_BIT: u32 = 0x0800_0000;
+        const WS_EX_TOOLWINDOW_BIT: u32 = 0x0000_0080;
+
+        // HUD must be an owned WS_POPUP (never WS_CHILD) so it never fights DXGI Flip-Discard
+        assert_ne!(HUD_POPUP_STYLE_BITS & WS_POPUP_BIT, 0);
+        assert_eq!(HUD_POPUP_STYLE_BITS & WS_CHILD_BIT, 0);
+        assert_ne!(HUD_POPUP_EX_STYLE_BITS & WS_EX_NOACTIVATE_BIT, 0);
+        assert_ne!(HUD_POPUP_EX_STYLE_BITS & WS_EX_TOOLWINDOW_BIT, 0);
+
+        // Parent streaming window must not set WS_CLIPCHILDREN (no child windows exist)
+        assert_eq!(STREAM_WINDOWED_STYLE_BITS & WS_CLIPCHILDREN_BIT, 0);
+        assert_eq!(STREAM_FULLSCREEN_STYLE_BITS & WS_CLIPCHILDREN_BIT, 0);
+
+        #[cfg(windows)]
+        {
+            assert_eq!(HUD_POPUP_STYLE_BITS, WS_POPUP.0);
+            assert_eq!(
+                HUD_POPUP_EX_STYLE_BITS,
+                (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW).0
+            );
+            assert_eq!(
+                STREAM_WINDOWED_STYLE_BITS,
+                (WS_OVERLAPPEDWINDOW | WS_VISIBLE).0
+            );
+            assert_eq!(STREAM_FULLSCREEN_STYLE_BITS, (WS_POPUP | WS_VISIBLE).0);
+        }
     }
 }

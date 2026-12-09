@@ -881,6 +881,7 @@ pub fn try_delegate_embedded_tun_to_service_sync(
     enabled: bool,
     control_url: Option<String>,
     seed_state_dir: Option<String>,
+    user_state_dir: Option<String>,
 ) -> Result<Option<bool>, String> {
     let status = match send_ipc_request_sync(&pipe_name(), IpcRequest::GetHostStatus) {
         Ok(resp) if resp.ok => match resp.data {
@@ -904,6 +905,7 @@ pub fn try_delegate_embedded_tun_to_service_sync(
             enabled,
             control_url,
             seed_state_dir,
+            user_state_dir,
         },
     ) {
         Ok(resp) if resp.ok => {
@@ -955,6 +957,25 @@ pub fn fetch_host_recent_logs_silent(limit: usize) -> Result<Vec<UnifiedLogEntry
             Ok(entries.into_iter().map(map_host_log_entry).collect())
         }
         _ => Ok(Vec::new()),
+    }
+}
+
+/// Cleanly stops any user-mode `PrismDeskService` child spawned directly by this UI process
+/// so quitting or closing the window never leaves orphaned background processes.
+pub fn shutdown_managed_user_service_if_running() {
+    let has_child = managed_child_slot()
+        .lock()
+        .map(|g| g.is_some())
+        .unwrap_or(false);
+    if !has_child {
+        return;
+    }
+    let _ = send_ipc_request_sync(&pipe_name(), IpcRequest::StopStreamingHost);
+    if let Ok(mut guard) = managed_child_slot().lock() {
+        if let Some(mut child) = guard.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 

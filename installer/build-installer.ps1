@@ -75,7 +75,7 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
         }
     }
     if ([string]::IsNullOrWhiteSpace($Version)) {
-        $Version = '0.1.8'
+        $Version = '0.1.9'
     }
 }
 $distDir = Join-Path $installerRoot 'dist'
@@ -220,6 +220,11 @@ $devEnvExists = Test-Path -LiteralPath $devEnvScript -PathType Leaf
 $defaultAudioDir = Join-Path $repoRoot 'core-host\driver-audio'
 $defaultAudioPayloadDir = Join-Path $defaultAudioDir 'payload'
 $audioPayloadInfo = Find-SignedVirtualAudioPayload -ExplicitDir $AudioPayloadDir -DefaultPayloadDir $defaultAudioPayloadDir -AllowDriverStoreHarvest (-not [bool]$NoAutoHarvestAudioDriver)
+$iconSrc = Join-Path $repoRoot 'src-tauri\icons\icon.ico'
+$iconHash = $Version
+if (Test-Path -LiteralPath $iconSrc -PathType Leaf) {
+    $iconHash = (Get-FileHash -LiteralPath $iconSrc -Algorithm SHA256).Hash.ToLowerInvariant().Substring(0, 8)
+}
 
 $expectedSizeNote = if ($WebView2Mode -eq 'Offline') {
     'Offline WebView2 Standalone adds ~127 MB (total unified installer ~145-165 MB).'
@@ -232,6 +237,7 @@ if ($isDryRun) {
         status                = 'dry_run_plan'
         architecture          = 'unified_4in1_single_product'
         version               = $Version
+        icon_hash             = $iconHash
         webview2_mode         = $WebView2Mode
         size_transparency     = $expectedSizeNote
         repo_root             = $repoRoot
@@ -252,9 +258,9 @@ if ($isDryRun) {
         planned_steps         = @(
             '1. Run installer/scripts/test-installer-scripts.ps1 (AST + unified compliance lint + zero-mutation dry-run tests).',
             '2. Build frontend (npm run build) + workspace release binaries (PrismDesk.exe + prismdesk-service.exe) unless -SkipTauriBuild / -SkipNativeBuild is set.',
-            '3. Stage ONLY PrismDesk.exe, PrismDeskService.exe, icon.ico, optional driver-vda, scripts, LICENSE, and BOM.md.',
+            '3. Stage ONLY PrismDesk.exe, PrismDeskService.exe, icon.ico (deployed as icons\prismdesk-<hash>.ico), optional driver-vda, scripts, LICENSE, and BOM.md.',
             '4. Optionally Authenticode sign PrismDesk.exe and PrismDeskService.exe with RFC 3161 timestamp.',
-            "5. Run makensis.exe /DPRODUCT_VERSION=$Version /DWEBVIEW2_MODE=$WebView2Mode /DSTAGING_DIR=`"$stagingDir`" /DOUTPUT_EXE=`"$outputExe`" `"$nsiPath`".",
+            "5. Run makensis.exe /DPRODUCT_VERSION=$Version /DICON_HASH=$iconHash /DWEBVIEW2_MODE=$WebView2Mode /DSTAGING_DIR=`"$stagingDir`" /DOUTPUT_EXE=`"$outputExe`" `"$nsiPath`".",
             '6. Generate SHA256SUMS.txt alongside final installer.'
         )
     }
@@ -383,8 +389,8 @@ if (-not (Test-Path -LiteralPath $licenseSrc -PathType Leaf)) {
 Copy-Item -LiteralPath $licenseSrc -Destination (Join-Path $stagingDir 'LICENSE') -Force
 Copy-Item -LiteralPath (Join-Path $installerRoot 'BOM.md') -Destination (Join-Path $stagingDir 'BOM.md') -Force
 
-$iconSrc = Join-Path $repoRoot 'src-tauri\icons\icon.ico'
 if (Test-Path -LiteralPath $iconSrc -PathType Leaf) {
+    Write-Host "  App icon       : $iconSrc (hash=$iconHash)"
     Copy-Item -LiteralPath $iconSrc -Destination (Join-Path $stagingDir 'icon.ico') -Force
 }
 
@@ -442,6 +448,7 @@ Write-Host "[5/6] Compiling NSIS single-EXE installer via $makeNsisPath ..."
 $nsisArgs = @(
     '/INPUTCHARSET', 'UTF8',
     "/DPRODUCT_VERSION=$Version",
+    "/DICON_HASH=$iconHash",
     "/DWEBVIEW2_MODE=$WebView2Mode",
     "/DSTAGING_DIR=$stagingDir",
     "/DOUTPUT_EXE=$outputExe",

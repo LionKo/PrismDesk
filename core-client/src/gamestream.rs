@@ -52,6 +52,47 @@ impl GameStreamError {
     pub fn is_not_found(&self) -> bool {
         matches!(self, Self::Http { status: 404, .. })
     }
+
+    /// Returns true if this error represents a network/socket timeout (e.g., cold DERP/WireGuard
+    /// handshake or connect/read/write timeout), distinct from TLS certificate validation failures.
+    pub fn is_network_timeout(&self) -> bool {
+        match self {
+            Self::Network(msg) => {
+                let lower = msg.to_ascii_lowercase();
+                lower.contains("timed out")
+                    || lower.contains("would block")
+                    || lower.contains("os error 10060")
+                    || msg.contains("超时")
+                    || msg.contains("没有正确答复")
+                    || msg.contains("连接尝试失败")
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Returns true if an `std::io::Error` represents a socket timeout (`TimedOut`, `WouldBlock`,
+/// or Windows `WSAETIMEDOUT` / `os error 10060`).
+pub fn is_io_timeout(err: &std::io::Error) -> bool {
+    const WSAETIMEDOUT: i32 = 10060;
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    ) || err.raw_os_error() == Some(WSAETIMEDOUT)
+}
+
+/// Classifies an I/O error raised on a `rustls::StreamOwned` write/flush operation.
+///
+/// Socket timeouts (`TimedOut` / `WouldBlock` / Windows `WSAETIMEDOUT` 10060) are
+/// transport/network failures (for example during cold Tailscale/DERP warmup), NOT TLS
+/// certificate mismatches, so they map to `GameStreamError::Network` rather than
+/// `GameStreamError::Tls`.
+pub fn classify_https_io_error(stage: &str, err: std::io::Error) -> GameStreamError {
+    if is_io_timeout(&err) {
+        GameStreamError::Network(format!("{stage} timed out: {err}"))
+    } else {
+        GameStreamError::Tls(format!("{stage}: {err}"))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -259,6 +300,53 @@ pub struct GameStreamClient {
     pub pinned_server_cert_der: Option<Vec<u8>>,
     pub connect_timeout: Duration,
     pub io_timeout: Duration,
+}
+
+/// Builds the GameStream `/launch` or `/resume` request path including `appid`, `mode`,
+/// and `hdrMode` on both endpoints so `/resume` preserves requested resolution, FPS, and HDR.
+pub fn build_launch_or_resume_path(
+    resuming: bool,
+    unique_id: &str,
+    uuid: &str,
+    params: &LaunchParameters,
+    extra_query: &str,
+) -> String {
+    let rikey_hex = hex::encode(params.rikey);
+    let surround_info = ffi::surround_audio_info_from_config(params.audio_configuration);
+    let hdr_flag = if params.hdr { 1 } else { 0 };
+    if resuming {
+        format!(
+            "/resume?uniqueid={}&uuid={}&appid={}&mode={}x{}x{}&rikey={}&rikeyid={}&surroundAudioInfo={}&hdrMode={}{}",
+            unique_id,
+            uuid,
+            params.app_id,
+            params.width,
+            params.height,
+            params.fps,
+            rikey_hex,
+            params.rikey_id,
+            surround_info,
+            hdr_flag,
+            extra_query
+        )
+    } else {
+        let local_audio = if params.local_audio { 1 } else { 0 };
+        format!(
+            "/launch?uniqueid={}&uuid={}&appid={}&mode={}x{}x{}&additionalStates=1&sops=0&rikey={}&rikeyid={}&localAudioPlayMode={}&surroundAudioInfo={}&remoteControllersBitmap=0&gcmap=0&gcpersist=0&hdrMode={}{}",
+            unique_id,
+            uuid,
+            params.app_id,
+            params.width,
+            params.height,
+            params.fps,
+            rikey_hex,
+            params.rikey_id,
+            local_audio,
+            surround_info,
+            hdr_flag,
+            extra_query
+        )
+    }
 }
 
 impl GameStreamClient {
@@ -561,40 +649,15 @@ impl GameStreamClient {
         params: &LaunchParameters,
     ) -> Result<LaunchResponse, GameStreamError> {
         let uuid = random_uuid_v4();
-        let rikey_hex = hex::encode(params.rikey);
-        let surround_info = ffi::surround_audio_info_from_config(params.audio_configuration);
         let extra_query = ffi::launch_url_query_parameters();
         let resuming = server_info.current_game == params.app_id && params.app_id != 0;
-
-        let path = if resuming {
-            format!(
-                "/resume?uniqueid={}&uuid={}&rikey={}&rikeyid={}&surroundAudioInfo={}{}",
-                self.identity.unique_id,
-                uuid,
-                rikey_hex,
-                params.rikey_id,
-                surround_info,
-                extra_query
-            )
-        } else {
-            let local_audio = if params.local_audio { 1 } else { 0 };
-            let hdr_flag = if params.hdr { 1 } else { 0 };
-            format!(
-                "/launch?uniqueid={}&uuid={}&appid={}&mode={}x{}x{}&additionalStates=1&sops=0&rikey={}&rikeyid={}&localAudioPlayMode={}&surroundAudioInfo={}&remoteControllersBitmap=0&gcmap=0&gcpersist=0&hdrMode={}{}",
-                self.identity.unique_id,
-                uuid,
-                params.app_id,
-                params.width,
-                params.height,
-                params.fps,
-                rikey_hex,
-                params.rikey_id,
-                local_audio,
-                surround_info,
-                hdr_flag,
-                extra_query
-            )
-        };
+        let path = build_launch_or_resume_path(
+            resuming,
+            &self.identity.unique_id,
+            &uuid,
+            params,
+            extra_query,
+        );
 
         let xml = self.https_get(&path, Duration::from_secs(20))?;
         check_xml_status_ok(&xml)?;
@@ -793,10 +856,10 @@ impl GameStreamClient {
         );
         tls_stream
             .write_all(req.as_bytes())
-            .map_err(|e| GameStreamError::Tls(format!("HTTPS write: {e}")))?;
+            .map_err(|e| classify_https_io_error("HTTPS write", e))?;
         tls_stream
             .flush()
-            .map_err(|e| GameStreamError::Tls(format!("HTTPS flush: {e}")))?;
+            .map_err(|e| classify_https_io_error("HTTPS flush", e))?;
 
         read_http_response_body(&mut tls_stream)
     }
@@ -885,6 +948,9 @@ fn read_http_response_body<R: Read>(reader: &mut R) -> Result<String, GameStream
             Err(e) => {
                 if !raw.is_empty() {
                     break;
+                }
+                if is_io_timeout(&e) {
+                    return Err(GameStreamError::Network(format!("HTTP read timed out: {e}")));
                 }
                 return Err(GameStreamError::Network(format!("HTTP read: {e}")));
             }
@@ -1475,6 +1541,8 @@ pub struct RemoteDisplayInfo {
     pub index: usize,
     pub output_name: String,
     pub adapter_name: String,
+    #[serde(default)]
+    pub monitor_name: String,
     pub width: u32,
     pub height: u32,
     pub left: i32,
@@ -1619,15 +1687,15 @@ impl PersistentMtlsSession {
         let stream = self.stream.as_mut().unwrap();
         stream
             .write_all(req.as_bytes())
-            .map_err(|e| GameStreamError::Tls(format!("HTTPS write: {e}")))?;
+            .map_err(|e| classify_https_io_error("HTTPS write", e))?;
         if !body.is_empty() {
             stream
                 .write_all(body)
-                .map_err(|e| GameStreamError::Tls(format!("HTTPS body write: {e}")))?;
+                .map_err(|e| classify_https_io_error("HTTPS body write", e))?;
         }
         stream
             .flush()
-            .map_err(|e| GameStreamError::Tls(format!("HTTPS flush: {e}")))?;
+            .map_err(|e| classify_https_io_error("HTTPS flush", e))?;
 
         let resp = read_keepalive_http_response(stream, &mut self.carry)?;
         let server_closed = resp
@@ -1864,7 +1932,7 @@ pub fn upload_file_to_remote(
         "POST /prismdesk/files/upload?name={encoded_name} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: PrismDesk/0.1\r\nContent-Type: application/octet-stream\r\nContent-Length: {file_size}\r\nConnection: close\r\n\r\n"
     );
     tls.write_all(req_head.as_bytes())
-        .map_err(|e| GameStreamError::Tls(format!("upload header write: {e}")))?;
+        .map_err(|e| classify_https_io_error("upload header write", e))?;
 
     let mut file = std::fs::File::open(local_path).map_err(|e| {
         GameStreamError::Protocol(format!("open {} failed: {e}", local_path.display()))
@@ -1880,11 +1948,11 @@ pub fn upload_file_to_remote(
             break;
         }
         tls.write_all(&buf[..n])
-            .map_err(|e| GameStreamError::Tls(format!("upload stream write: {e}")))?;
+            .map_err(|e| classify_https_io_error("upload stream write", e))?;
         remaining -= n as u64;
     }
     tls.flush()
-        .map_err(|e| GameStreamError::Tls(format!("upload stream flush: {e}")))?;
+        .map_err(|e| classify_https_io_error("upload stream flush", e))?;
 
     let body = read_http_response_body(&mut tls)?;
     serde_json::from_str(&body)
@@ -1960,9 +2028,9 @@ pub fn download_remote_copied_file(
         url_encode(file_id)
     );
     tls.write_all(req.as_bytes())
-        .map_err(|e| GameStreamError::Tls(format!("download req write: {e}")))?;
+        .map_err(|e| classify_https_io_error("download req write", e))?;
     tls.flush()
-        .map_err(|e| GameStreamError::Tls(format!("download req flush: {e}")))?;
+        .map_err(|e| classify_https_io_error("download req flush", e))?;
 
     // Read headers first
     let mut raw = Vec::new();
@@ -2215,5 +2283,100 @@ mod tests {
 
         let missing_tag = r#"<root status_code="200"><message>ok</message></root>"#;
         assert!(parse_remote_privacy_xml(missing_tag).is_err());
+    }
+
+    #[test]
+    fn resume_and_launch_query_paths_preserve_appid_mode_and_hdr() {
+        let params = LaunchParameters {
+            app_id: 2,
+            width: 2560,
+            height: 1440,
+            fps: 144,
+            bitrate_kbps: 80_000,
+            hdr: true,
+            local_audio: false,
+            audio_configuration: ffi::AUDIO_CONFIGURATION_STEREO,
+            rikey: [0xAB; 16],
+            rikey_id: 42,
+        };
+
+        let resume_path = build_launch_or_resume_path(
+            true,
+            "0123456789abcdef",
+            "uuid-res",
+            &params,
+            "&corever=1",
+        );
+        assert!(resume_path.starts_with("/resume?"));
+        assert!(resume_path.contains("appid=2"));
+        assert!(resume_path.contains("mode=2560x1440x144"));
+        assert!(resume_path.contains("hdrMode=1"));
+        assert!(resume_path.contains("rikeyid=42"));
+        assert!(resume_path.ends_with("&corever=1"));
+
+        let mut sdr_params = params;
+        sdr_params.hdr = false;
+        sdr_params.width = 1920;
+        sdr_params.height = 1080;
+        sdr_params.fps = 60;
+        let launch_path = build_launch_or_resume_path(
+            false,
+            "0123456789abcdef",
+            "uuid-lnc",
+            &sdr_params,
+            "&corever=1",
+        );
+        assert!(launch_path.starts_with("/launch?"));
+        assert!(launch_path.contains("appid=2"));
+        assert!(launch_path.contains("mode=1920x1080x60"));
+        assert!(launch_path.contains("hdrMode=0"));
+    }
+
+    #[test]
+    fn https_io_timeouts_classify_as_network_not_tls() {
+        let timed_out = std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "connection attempt timed out",
+        );
+        let mapped_timeout = classify_https_io_error("HTTPS write", timed_out);
+        assert!(
+            matches!(mapped_timeout, GameStreamError::Network(_)),
+            "TimedOut must map to GameStreamError::Network, got: {mapped_timeout:?}"
+        );
+        assert!(mapped_timeout.is_network_timeout());
+        assert!(mapped_timeout.to_string().contains("timed out"));
+
+        let would_block = std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "socket would block",
+        );
+        let mapped_wb = classify_https_io_error("HTTPS flush", would_block);
+        assert!(
+            matches!(mapped_wb, GameStreamError::Network(_)),
+            "WouldBlock must map to GameStreamError::Network, got: {mapped_wb:?}"
+        );
+        assert!(mapped_wb.is_network_timeout());
+
+        // Windows WSAETIMEDOUT (os error 10060) may surface via raw OS error with locale-specific text.
+        let wsa_10060 = std::io::Error::from_raw_os_error(10060);
+        let mapped_10060 = classify_https_io_error("HTTPS write", wsa_10060);
+        assert!(
+            matches!(mapped_10060, GameStreamError::Network(_)),
+            "os error 10060 must map to GameStreamError::Network, got: {mapped_10060:?}"
+        );
+        assert!(mapped_10060.is_network_timeout());
+        assert!(mapped_10060.to_string().contains("timed out"));
+
+        // Real TLS certificate / handshake errors (InvalidData) must remain GameStreamError::Tls.
+        let cert_err = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid peer certificate: pinned certificate mismatch",
+        );
+        let mapped_tls = classify_https_io_error("HTTPS write", cert_err);
+        assert!(
+            matches!(mapped_tls, GameStreamError::Tls(_)),
+            "InvalidData TLS cert error must remain GameStreamError::Tls, got: {mapped_tls:?}"
+        );
+        assert!(!mapped_tls.is_network_timeout());
     }
 }

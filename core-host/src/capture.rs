@@ -18,6 +18,8 @@ pub struct DxgiOutputInfo {
     pub adapter_index: u32,
     pub output_index: u32,
     pub adapter_name: String,
+    #[serde(default)]
+    pub monitor_name: String,
     pub vendor_id: u32,
     pub device_id: u32,
     pub output_name: String,
@@ -29,6 +31,38 @@ pub struct DxgiOutputInfo {
     pub height: u32,
     pub attached_to_desktop: bool,
     pub is_virtual_display: bool,
+}
+
+/// Classifies whether an output belongs to a virtual display driver (e.g. SudoVDA / PrismDesk2K)
+/// even when the virtual output is rendered on a hardware GPU such as AMD/NVIDIA/Intel via DXGI.
+pub fn is_virtual_display_metadata(
+    dxgi_adapter: &str,
+    gdi_adapter: &str,
+    monitor_device_id: &str,
+    monitor_name: &str,
+) -> bool {
+    let dxgi_l = dxgi_adapter.to_ascii_lowercase();
+    let gdi_l = gdi_adapter.to_ascii_lowercase();
+    let id_l = monitor_device_id.to_ascii_lowercase();
+    let mon_l = monitor_name.to_ascii_lowercase();
+
+    let adapter_is_virtual = |s: &str| {
+        s.contains("sudomaker")
+            || s.contains("sudovda")
+            || s.contains("virtual display")
+            || s.contains("indirect display")
+            || s.contains("iddsample")
+            || s.contains("parsec virtual")
+    };
+
+    adapter_is_virtual(&dxgi_l)
+        || adapter_is_virtual(&gdi_l)
+        || id_l.contains(r"monitor\smk")
+        || id_l.contains("sudovda")
+        || id_l.contains("sudomaker")
+        || mon_l.contains("prismdesk")
+        || mon_l.contains("sudovda")
+        || mon_l.contains("virtual display")
 }
 
 impl DxgiOutputInfo {
@@ -362,10 +396,18 @@ impl DxgiDesktopCapturer {
 #[cfg(windows)]
 mod windows_impl {
     use super::*;
+    use std::collections::HashMap;
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
-    use windows::core::Interface;
-    use windows::Win32::Foundation::RECT;
+    use windows::core::{Interface, PCWSTR};
+    use windows::Win32::Devices::Display::{
+        DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
+        DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+        DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
+    };
+    use windows::Win32::Foundation::{ERROR_SUCCESS, RECT};
+    use windows::Win32::Graphics::Gdi::{EnumDisplayDevicesW, DISPLAY_DEVICEW};
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
     use windows::Win32::Graphics::Direct3D11::{
         D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
@@ -437,7 +479,122 @@ mod windows_impl {
         }
     }
 
+    #[derive(Debug, Default, Clone)]
+    struct DisplayMeta {
+        gdi_adapter: String,
+        monitor_device_id: String,
+        monitor_friendly_name: String,
+    }
+
+    fn query_display_metadata_map() -> HashMap<String, DisplayMeta> {
+        let mut map: HashMap<String, DisplayMeta> = HashMap::new();
+        unsafe {
+            // 1. GDI EnumDisplayDevicesW: retrieves real per-output adapter string
+            //    (e.g. "SudoMaker Virtual Display Adapter" even when DXGI renders on RX 6700 XT)
+            //    and monitor PnP DeviceID (e.g. "MONITOR\SMKD1CE\...").
+            let mut dev_idx = 0u32;
+            loop {
+                let mut dev = DISPLAY_DEVICEW {
+                    cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+                    ..Default::default()
+                };
+                if !EnumDisplayDevicesW(PCWSTR::null(), dev_idx, &mut dev, 0).as_bool() {
+                    break;
+                }
+                let out_name = utf16_cstr(&dev.DeviceName);
+                if !out_name.is_empty() {
+                    let key = out_name.to_ascii_uppercase();
+                    let entry = map.entry(key).or_default();
+                    let gdi_adapter = utf16_cstr(&dev.DeviceString);
+                    if !gdi_adapter.is_empty() {
+                        entry.gdi_adapter = gdi_adapter;
+                    }
+                    let mut mon = DISPLAY_DEVICEW {
+                        cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+                        ..Default::default()
+                    };
+                    if EnumDisplayDevicesW(PCWSTR(dev.DeviceName.as_ptr()), 0, &mut mon, 0).as_bool()
+                    {
+                        let mon_id = utf16_cstr(&mon.DeviceID);
+                        if !mon_id.is_empty() {
+                            entry.monitor_device_id = mon_id;
+                        }
+                    }
+                }
+                dev_idx += 1;
+            }
+
+            // 2. CCD QueryDisplayConfig: retrieves EDID friendly monitor names
+            //    (e.g. "DELL U2414H", "PrismDesk2K") keyed by GDI output name ("\\.\DISPLAY1").
+            let mut path_count = 0u32;
+            let mut mode_count = 0u32;
+            if GetDisplayConfigBufferSizes(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut path_count,
+                &mut mode_count,
+            ) == ERROR_SUCCESS
+                && path_count > 0
+            {
+                let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+                let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+                if QueryDisplayConfig(
+                    QDC_ONLY_ACTIVE_PATHS,
+                    &mut path_count,
+                    paths.as_mut_ptr(),
+                    &mut mode_count,
+                    modes.as_mut_ptr(),
+                    None,
+                ) == ERROR_SUCCESS
+                {
+                    for p in paths.iter().take(path_count as usize) {
+                        let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+                            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                                size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>()
+                                    as u32,
+                                adapterId: p.sourceInfo.adapterId,
+                                id: p.sourceInfo.id,
+                            },
+                            ..Default::default()
+                        };
+                        if DisplayConfigGetDeviceInfo(&mut src_name.header) != 0 {
+                            continue;
+                        }
+                        let gdi_name = utf16_cstr(&src_name.viewGdiDeviceName);
+                        if gdi_name.is_empty() {
+                            continue;
+                        }
+
+                        let mut tgt_name = DISPLAYCONFIG_TARGET_DEVICE_NAME {
+                            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+                                size: std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>()
+                                    as u32,
+                                adapterId: p.targetInfo.adapterId,
+                                id: p.targetInfo.id,
+                            },
+                            ..Default::default()
+                        };
+                        if DisplayConfigGetDeviceInfo(&mut tgt_name.header) == 0 {
+                            let friendly = utf16_cstr(&tgt_name.monitorFriendlyDeviceName);
+                            let dev_path = utf16_cstr(&tgt_name.monitorDevicePath);
+                            let entry = map.entry(gdi_name.to_ascii_uppercase()).or_default();
+                            if !friendly.is_empty() {
+                                entry.monitor_friendly_name = friendly;
+                            }
+                            if entry.monitor_device_id.is_empty() && !dev_path.is_empty() {
+                                entry.monitor_device_id = dev_path;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        map
+    }
+
     pub fn enumerate_dxgi_outputs_live() -> Result<Vec<DxgiOutputInfo>, CaptureError> {
+        let meta_map = query_display_metadata_map();
         unsafe {
             let factory: IDXGIFactory1 = CreateDXGIFactory1()
                 .map_err(|e| CaptureError::Dxgi(format!("CreateDXGIFactory1: {e}")))?;
@@ -446,10 +603,6 @@ mod windows_impl {
             while let Ok(adapter) = factory.EnumAdapters1(adapter_idx) {
                 if let Ok(adapter_desc) = adapter.GetDesc1() {
                     let adapter_name = utf16_cstr(&adapter_desc.Description);
-                    let adapter_lower = adapter_name.to_ascii_lowercase();
-                    let is_virtual_adapter = adapter_lower.contains("sudomaker")
-                        || adapter_lower.contains("sudovda")
-                        || adapter_lower.contains("virtual display");
 
                     let mut output_idx = 0u32;
                     while let Ok(output) = adapter.EnumOutputs(output_idx) {
@@ -459,10 +612,21 @@ mod windows_impl {
                             let top = out_desc.DesktopCoordinates.top;
                             let width = (out_desc.DesktopCoordinates.right - left).max(0) as u32;
                             let height = (out_desc.DesktopCoordinates.bottom - top).max(0) as u32;
+                            let meta = meta_map
+                                .get(&output_name.to_ascii_uppercase())
+                                .cloned()
+                                .unwrap_or_default();
+                            let is_virtual = is_virtual_display_metadata(
+                                &adapter_name,
+                                &meta.gdi_adapter,
+                                &meta.monitor_device_id,
+                                &meta.monitor_friendly_name,
+                            );
                             results.push(DxgiOutputInfo {
                                 adapter_index: adapter_idx,
                                 output_index: output_idx,
                                 adapter_name: adapter_name.clone(),
+                                monitor_name: meta.monitor_friendly_name,
                                 vendor_id: adapter_desc.VendorId,
                                 device_id: adapter_desc.DeviceId,
                                 output_name,
@@ -471,7 +635,7 @@ mod windows_impl {
                                 width,
                                 height,
                                 attached_to_desktop: out_desc.AttachedToDesktop.as_bool(),
-                                is_virtual_display: is_virtual_adapter,
+                                is_virtual_display: is_virtual,
                             });
                         }
                         output_idx += 1;
@@ -483,24 +647,28 @@ mod windows_impl {
         }
     }
 
-    struct GpuNv12Converter {
+    pub const GPU_NV12_RING_LEN: usize = 6;
+
+    pub(crate) struct GpuNv12Converter {
         src_w: u32,
         src_h: u32,
         dst_w: u32,
         dst_h: u32,
         color_range_full: bool,
+        context: ID3D11DeviceContext,
         video_device: ID3D11VideoDevice,
         video_context: ID3D11VideoContext,
         enumerator: ID3D11VideoProcessorEnumerator,
         processor: ID3D11VideoProcessor,
-        /// 2-slot NV12 texture ring so the hardware MFT can read slot N-1 while capture writes slot N.
-        nv12_ring: [ID3D11Texture2D; 2],
-        output_views: [ID3D11VideoProcessorOutputView; 2],
+        /// 6-slot NV12 texture ring so async hardware MFT encoders (NVENC / AMD VCN / QSV)
+        /// never race against VideoProcessorBlt writes on in-flight textures.
+        nv12_ring: [ID3D11Texture2D; GPU_NV12_RING_LEN],
+        output_views: [ID3D11VideoProcessorOutputView; GPU_NV12_RING_LEN],
         next_slot: usize,
     }
 
     impl GpuNv12Converter {
-        unsafe fn create(
+        pub(crate) unsafe fn create(
             device: &ID3D11Device,
             context: &ID3D11DeviceContext,
             src_w: u32,
@@ -624,8 +792,19 @@ mod windows_impl {
                 Ok((tex, ov))
             };
 
-            let (t0, ov0) = make_slot()?;
-            let (t1, ov1) = make_slot()?;
+            let mut ring_vec = Vec::with_capacity(GPU_NV12_RING_LEN);
+            let mut ov_vec = Vec::with_capacity(GPU_NV12_RING_LEN);
+            for _ in 0..GPU_NV12_RING_LEN {
+                let (tex, ov) = make_slot()?;
+                ring_vec.push(tex);
+                ov_vec.push(ov);
+            }
+            let nv12_ring: [ID3D11Texture2D; GPU_NV12_RING_LEN] = ring_vec
+                .try_into()
+                .map_err(|_| CaptureError::Dxgi("NV12 ring sizing mismatch".into()))?;
+            let output_views: [ID3D11VideoProcessorOutputView; GPU_NV12_RING_LEN] = ov_vec
+                .try_into()
+                .map_err(|_| CaptureError::Dxgi("NV12 output view ring sizing mismatch".into()))?;
 
             Ok(Self {
                 src_w,
@@ -633,17 +812,21 @@ mod windows_impl {
                 dst_w,
                 dst_h,
                 color_range_full,
+                context: context.clone(),
                 video_device,
                 video_context,
                 enumerator,
                 processor,
-                nv12_ring: [t0, t1],
-                output_views: [ov0, ov1],
+                nv12_ring,
+                output_views,
                 next_slot: 0,
             })
         }
 
-        unsafe fn convert(&mut self, bgra_tex: &ID3D11Texture2D) -> Result<ID3D11Texture2D, CaptureError> {
+        pub(crate) unsafe fn convert(
+            &mut self,
+            bgra_tex: &ID3D11Texture2D,
+        ) -> Result<ID3D11Texture2D, CaptureError> {
             let iv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
                 FourCC: 0,
                 ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
@@ -668,7 +851,7 @@ mod windows_impl {
             })?;
 
             let slot = self.next_slot;
-            self.next_slot = (slot + 1) & 1;
+            self.next_slot = (slot + 1) % GPU_NV12_RING_LEN;
 
             let streams = [D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
@@ -694,6 +877,9 @@ mod windows_impl {
             let _ = std::mem::ManuallyDrop::into_inner(s0.pInputSurfaceRight);
 
             blt_res.map_err(|e| CaptureError::Dxgi(format!("VideoProcessorBlt: {e}")))?;
+            // Flush queued VideoProcessorBlt commands immediately so the async hardware video
+            // encoder engine (AMD VCN / NVENC / QSV) never reads stale or partially written VRAM.
+            self.context.Flush();
             Ok(self.nv12_ring[slot].clone())
         }
     }
@@ -898,7 +1084,10 @@ mod windows_impl {
                     }
                 }
 
-                if frame_info.LastPresentTime == 0 && frame_info.AccumulatedFrames == 0 {
+                if super::should_skip_unpresented_frame(
+                    frame_info.LastPresentTime,
+                    frame_info.AccumulatedFrames,
+                ) {
                     let _ = self.duplication.ReleaseFrame();
                     return Ok(GpuCaptureOutcome::PureCursor);
                 }
@@ -986,8 +1175,12 @@ mod windows_impl {
                 }
 
                 // Skip pure cursor/metadata updates with no presented desktop image
-                // (especially right after DuplicateOutput, where the texture can be uninitialized/black).
-                if frame_info.LastPresentTime == 0 && frame_info.AccumulatedFrames == 0 {
+                // (especially right after DuplicateOutput, where the texture can be uninitialized/black
+                // even when AccumulatedFrames > 0).
+                if super::should_skip_unpresented_frame(
+                    frame_info.LastPresentTime,
+                    frame_info.AccumulatedFrames,
+                ) {
                     let _ = self.duplication.ReleaseFrame();
                     return Ok(CaptureStatus::PureCursor);
                 }
@@ -1092,6 +1285,16 @@ mod windows_impl {
     }
 }
 
+/// Number of NV12 textures in `GpuNv12Converter`'s ring buffer (always > async MFT in-flight depth).
+pub const GPU_NV12_RING_LEN: usize = 6;
+
+/// Returns true when DXGI `AcquireNextFrame` delivered an unpresented frame (`LastPresentTime == 0`),
+/// which can occur even when `AccumulatedFrames > 0` (e.g. metadata/cursor updates or right after
+/// `DuplicateOutput`) and would otherwise read an uninitialized/black desktop surface.
+pub fn should_skip_unpresented_frame(last_present_time: i64, _accumulated_frames: u32) -> bool {
+    last_present_time == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1103,6 +1306,7 @@ mod tests {
                 adapter_index: 0,
                 output_index: 0,
                 adapter_name: "Mock Primary GPU".into(),
+                monitor_name: "DELL U2414H".into(),
                 vendor_id: 0x1002,
                 device_id: 0x73DF,
                 output_name: r"\\.\DISPLAY1".into(),
@@ -1117,6 +1321,7 @@ mod tests {
                 adapter_index: 1,
                 output_index: 0,
                 adapter_name: "SudoMaker Virtual Display Adapter".into(),
+                monitor_name: "PrismDesk2K".into(),
                 vendor_id: 0,
                 device_id: 0,
                 output_name: r"\\.\DISPLAY2".into(),
@@ -1136,6 +1341,37 @@ mod tests {
     }
 
     #[test]
+    fn classifies_gpu_bound_sudovda_virtual_display_vs_physical_monitor() {
+        // SudoVDA bound to AMD RX 6700 XT via IOCTL_SET_RENDER_ADAPTER:
+        // DXGI reports hardware GPU name, while GDI / PnP / EDID reveal SudoMaker / PrismDesk2K.
+        assert!(is_virtual_display_metadata(
+            "AMD Radeon RX 6700 XT",
+            "SudoMaker Virtual Display Adapter",
+            r"MONITOR\SMKD1CE\{4d36e96e-e325-11ce-bfc1-08002be10318}\0003",
+            "PrismDesk2K",
+        ));
+        assert!(is_virtual_display_metadata(
+            "AMD Radeon RX 6700 XT",
+            "",
+            r"MONITOR\SMKD1CE\0003",
+            "",
+        ));
+        assert!(is_virtual_display_metadata(
+            "NVIDIA GeForce RTX 4080",
+            "",
+            "",
+            "PrismDesk2K",
+        ));
+        // Real physical HDMI monitor on the exact same GPU must NOT be classified as virtual
+        assert!(!is_virtual_display_metadata(
+            "AMD Radeon RX 6700 XT",
+            "AMD Radeon RX 6700 XT",
+            r"MONITOR\DELA0A4\{4d36e96e-e325-11ce-bfc1-08002be10318}\0002",
+            "DELL U2414H",
+        ));
+    }
+
+    #[test]
     fn live_windows_dxgi_enumeration_succeeds() {
         let adapters = enumerate_dxgi_adapters().unwrap();
         assert!(!adapters.is_empty(), "expected at least one DXGI adapter on Windows 11");
@@ -1143,6 +1379,152 @@ mod tests {
         // Read-only enumeration must succeed cleanly without touching live displays
         for o in &outputs {
             assert!(!o.adapter_name.is_empty());
+        }
+    }
+
+    #[test]
+    fn gpu_nv12_ring_length_and_unpresented_frame_guard_policy() {
+        assert!(
+            GPU_NV12_RING_LEN >= 6,
+            "GPU NV12 ring must be >= 6 slots to avoid async MFT in-flight overwrite races"
+        );
+        #[cfg(windows)]
+        assert_eq!(windows_impl::GPU_NV12_RING_LEN, GPU_NV12_RING_LEN);
+
+        // Must skip ANY frame with LastPresentTime == 0 even if AccumulatedFrames > 0
+        assert!(should_skip_unpresented_frame(0, 0));
+        assert!(should_skip_unpresented_frame(0, 1));
+        assert!(should_skip_unpresented_frame(0, 5));
+        // Real presented frames have non-zero QPC LastPresentTime
+        assert!(!should_skip_unpresented_frame(123_456, 0));
+        assert!(!should_skip_unpresented_frame(123_456, 1));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn live_gpu_nv12_converter_ring_and_flush_encodes_30_distinct_frames_cleanly() {
+        use crate::encoder::{EncoderConfig, HostVideoCodec, MftHardwareEncoder};
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11CreateDevice, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
+            D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Multithread,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::core::Interface;
+
+        let (width, height) = (640u32, 360u32);
+        unsafe {
+            let mut dev_opt = None;
+            let mut ctx_opt = None;
+            let res = D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                Default::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut dev_opt),
+                None,
+                Some(&mut ctx_opt),
+            );
+            let (Ok(()), Some(device), Some(context)) = (res, dev_opt, ctx_opt) else {
+                // Skip cleanly on headless CI machines without a hardware D3D11 video adapter.
+                return;
+            };
+            if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+                let _ = mt.SetMultithreadProtected(true);
+            }
+
+            let Ok(mut conv) = windows_impl::GpuNv12Converter::create(
+                &device, &context, width, height, width, height, true,
+            ) else {
+                return;
+            };
+
+            let enc_cfg = EncoderConfig {
+                codec: HostVideoCodec::H264,
+                width,
+                height,
+                fps: 60,
+                bitrate_kbps: 4_000,
+                hdr_10bit: false,
+                color_range_full: true,
+                max_ref_frames: 1,
+            };
+            let Ok(mut enc) = MftHardwareEncoder::open_with_d3d11(enc_cfg, Some(&device)) else {
+                return;
+            };
+            if !enc.is_d3d11_zero_copy() {
+                return;
+            }
+
+            let mut distinct_ptrs = std::collections::HashSet::new();
+            let mut total_encoded = 0usize;
+            for frame_idx in 0..30u32 {
+                // Monotonically varying luma solid BGRA texture for each frame
+                let v = ((frame_idx * 8) & 0xFF) as u8;
+                let mut bgra = vec![0u8; (width * height * 4) as usize];
+                for px in bgra.chunks_exact_mut(4) {
+                    px[0] = v;
+                    px[1] = v;
+                    px[2] = v;
+                    px[3] = 255;
+                }
+                let src_desc = D3D11_TEXTURE2D_DESC {
+                    Width: width,
+                    Height: height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                };
+                let init_data = D3D11_SUBRESOURCE_DATA {
+                    pSysMem: bgra.as_ptr() as *const std::ffi::c_void,
+                    SysMemPitch: width * 4,
+                    SysMemSlicePitch: 0,
+                };
+                let mut bgra_tex_opt = None;
+                device
+                    .CreateTexture2D(&src_desc, Some(&init_data), Some(&mut bgra_tex_opt))
+                    .expect("CreateTexture2D BGRA");
+                let bgra_tex = bgra_tex_opt.unwrap();
+
+                let nv12_tex = conv
+                    .convert(&bgra_tex)
+                    .expect("GpuNv12Converter::convert should succeed");
+                distinct_ptrs.insert(nv12_tex.as_raw() as usize);
+
+                let pts_100ns = (frame_idx as i64) * 166_667;
+                let frames = enc
+                    .encode_d3d11_nv12_all(&nv12_tex, pts_100ns)
+                    .expect("encode_d3d11_nv12_all should succeed across 6-slot ring");
+                for f in frames {
+                    assert!(!f.is_empty(), "encoded Annex-B payload must be non-empty");
+                    total_encoded += 1;
+                }
+            }
+            if let Ok(drained) = enc.drain_ready_outputs(std::time::Duration::from_millis(50)) {
+                total_encoded += drained.len();
+            }
+
+            assert_eq!(
+                distinct_ptrs.len(),
+                GPU_NV12_RING_LEN,
+                "converter must cycle through all {} distinct NV12 ring textures",
+                GPU_NV12_RING_LEN
+            );
+            assert!(
+                total_encoded > 0,
+                "expected at least one encoded frame from live D3D11 zero-copy pipeline"
+            );
         }
     }
 }

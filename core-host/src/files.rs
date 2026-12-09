@@ -28,6 +28,45 @@ pub struct FileUploadResult {
     pub size: u64,
 }
 
+/// Returns true when a filename's stem (before the first `.`, case-insensitive) matches
+/// a Win32 reserved device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`).
+pub fn is_windows_reserved_device_name(filename: &str) -> bool {
+    let base = filename
+        .split('.')
+        .next()
+        .unwrap_or(filename)
+        .trim_end_matches(' ');
+    if base.is_empty() {
+        return false;
+    }
+    let upper = base.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 /// Validates and sanitizes an untrusted filename from a client upload query.
 /// Rejects directory traversal (`..`, `/`, `\`), control characters, and reserved Win32 names.
 pub fn sanitize_upload_filename(raw: &str) -> Result<String, String> {
@@ -55,6 +94,9 @@ pub fn sanitize_upload_filename(raw: &str) -> Result<String, String> {
     let cleaned = cleaned.trim_end_matches(['.', ' ']).to_string();
     if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
         return Err("filename contains only invalid characters".to_string());
+    }
+    if is_windows_reserved_device_name(&cleaned) {
+        return Err(format!("reserved Windows device filename: {cleaned}"));
     }
     // Truncate overly long filenames while keeping extension
     let safe = if cleaned.len() > 200 {
@@ -221,6 +263,37 @@ mod tests {
         );
         assert!(sanitize_upload_filename("..").is_err());
         assert!(sanitize_upload_filename("   ").is_err());
+    }
+
+    #[test]
+    fn rejects_windows_reserved_device_filenames() {
+        for reserved in [
+            "CON",
+            "con",
+            "PRN",
+            "aux.txt",
+            "NUL.txt",
+            "Nul.tar.gz",
+            "COM1",
+            "com9.log",
+            "LPT1",
+            "lpt9.bin",
+            r"C:\folder\CON.txt",
+            "../../nul.pdf",
+            "CON .txt",
+        ] {
+            assert!(
+                sanitize_upload_filename(reserved).is_err(),
+                "expected reserved Win32 filename '{reserved}' to be rejected"
+            );
+        }
+        // Non-reserved similar names must remain allowed
+        for allowed in ["console.txt", "COM10.log", "LPT0.txt", "null.json", "my_con.txt"] {
+            assert!(
+                sanitize_upload_filename(allowed).is_ok(),
+                "expected normal filename '{allowed}' to be allowed"
+            );
+        }
     }
 
     #[test]

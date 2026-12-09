@@ -18,7 +18,7 @@
        - deploy-personal.ps1 -Uninstall -DryRun (uninstall plan)
        - install-sudovda.ps1 -DryRun (default signed mode, blocked unconfirmed opt-in, confirmed opt-in)
        - uninstall-sudovda.ps1 -DryRun (drain + display restore + exact owned IDs + wildcard rejection)
-       - configure-firewall.ps1 (Apply, Remove, Audit — verifying 4 rules scoped to PrismDeskService.exe, ZERO WebUI ports)
+       - configure-firewall.ps1 (Apply, Remove, Audit — verifying 5 rules scoped to PrismDeskService.exe + prismdesk-net.exe, ZERO WebUI ports)
        - build-installer.ps1 -DryRun (unified 4-in-1 staging & toolchain check)
 #>
 
@@ -182,6 +182,105 @@ try {
     )
     Add-TestResult -Name 'NSIS Unified Coverage Check' -Passed $nsiChecksOk -Detail 'PrismDesk.exe, PrismDeskService.exe, driver-vda, driver-audio, --minimized autostart, Tailscale prerequisite check, clean uninstaller'
 
+    # Check content-hashed icon deployment, shortcut refresh, stale icon pruning, and Shell notifications
+    $iconRefreshOk = (
+        $buildRaw -match '/DICON_HASH=\$iconHash' -and
+        $nsiRaw -match '!ifndef ICON_HASH' -and
+        $nsiRaw -match 'APP_ICON_FILENAME "prismdesk-\$\{ICON_HASH\}\.ico"' -and
+        $nsiRaw -match 'File "/oname=\$\{APP_ICON_FILENAME\}" "\$\{STAGING_DIR\}\\icon\.ico"' -and
+        $nsiRaw -match 'Delete "\$DESKTOP\\\$\{PRODUCT_NAME\}\.lnk"' -and
+        $nsiRaw -match 'CreateShortCut "\$DESKTOP\\\$\{PRODUCT_NAME\}\.lnk" "\$INSTDIR\\PrismDesk\.exe" "" "\$INSTDIR\\icons\\\$\{APP_ICON_FILENAME\}" 0' -and
+        $nsiRaw -match 'CreateShortCut "\$SMPROGRAMS\\\$\{PRODUCT_NAME\}\\\$\{PRODUCT_NAME\}\.lnk" "\$INSTDIR\\PrismDesk\.exe" "" "\$INSTDIR\\icons\\\$\{APP_ICON_FILENAME\}" 0' -and
+        $nsiRaw -match 'WriteRegStr HKLM "\$\{UNINST_REG_KEY\}" "DisplayIcon" "\$INSTDIR\\icons\\\$\{APP_ICON_FILENAME\},0"' -and
+        $nsiRaw -match 'FindFirst \$0 \$1 "\$INSTDIR\\icons\\prismdesk-\*\.ico"' -and
+        $nsiRaw -match 'SHChangeNotify\(i 0x00002000, i 0x1005, w "\$DESKTOP\\\$\{PRODUCT_NAME\}\.lnk", p 0\)' -and
+        $nsiRaw -match 'SHChangeNotify\(i 0x00001000, i 0x1005, w "\$DESKTOP", p 0\)' -and
+        $nsiRaw -match 'SHChangeNotify\(i 0x08000000, i 0x1000, p 0, p 0\)' -and
+        $nsiRaw -match 'RMDir /r "\$INSTDIR\\icons"'
+    )
+    Add-TestResult -Name 'NSIS Icon Auto-Refresh Check' -Passed $iconRefreshOk -Detail 'Content-hashed icon.ico deployed to icons\, shortcuts & DisplayIcon updated, stale icons pruned, SHCNE_UPDATEITEM+SHCNF_FLUSH sent'
+
+    # Check safe upgrade ordering: PrismDeskService stopped & polled + taskkill fallback + file-lock wait BEFORE overwriting binaries, with rename-on-lock DeployLockedSafeExe
+    $idxSvcStopPoll = $nsiRaw.IndexOf('Get-Service -Name ${SERVICE_NAME}')
+    $idxSvcTaskkill = $nsiRaw.IndexOf('taskkill.exe /F /IM PrismDeskService.exe /T')
+    $idxNetStop = $nsiRaw.IndexOf('Get-Process -Name prismdesk-net')
+    $idxDeployApp = $nsiRaw.IndexOf('DeployLockedSafeExe "${STAGING_DIR}\PrismDesk.exe"')
+    $idxDeploySvc = $nsiRaw.IndexOf('DeployLockedSafeExe "${STAGING_DIR}\PrismDeskService.exe"')
+    $hasBlindSleep = $nsiRaw -match 'sc\.exe stop \$\{SERVICE_NAME\}[\s\S]{0,120}Sleep 1500'
+    $hasRenameOnLock = (
+        $nsiRaw -match '!macro DeployLockedSafeExe STAGING_FILE DEST_NAME' -and
+        $nsiRaw -match 'Rename "\$INSTDIR\\\$\{DEST_NAME\}" "\$INSTDIR\\\$\{DEST_NAME\}\.old"' -and
+        $nsiRaw -match 'Delete /REBOOTOK "\$INSTDIR\\\$\{DEST_NAME\}\.old"' -and
+        $nsiRaw -match '\[System\.IO\.FileShare\]::None'
+    )
+    $upgradeOrderOk = (
+        $idxSvcStopPoll -gt 0 -and
+        $idxSvcTaskkill -gt $idxSvcStopPoll -and
+        $idxNetStop -gt $idxSvcTaskkill -and
+        $idxDeployApp -gt $idxNetStop -and
+        $idxDeploySvc -gt $idxSvcTaskkill -and
+        (-not $hasBlindSleep) -and
+        $hasRenameOnLock -and
+        $nsiRaw -match 'PrismDeskNetIPC' -and
+        $nsiRaw -match 'method=\\"shutdown\\"'
+    )
+    Add-TestResult -Name 'NSIS Safe Upgrade Stop Ordering & Locked-Exe Fallback' -Passed $upgradeOrderOk -Detail "svcStopIdx=$idxSvcStopPoll < taskkillIdx=$idxSvcTaskkill < netStopIdx=$idxNetStop < deployAppIdx=$idxDeployApp < deploySvcIdx=$idxDeploySvc, renameOnLock=$hasRenameOnLock"
+
+    # Extract ALL inline PowerShell -Command blocks from prismdesk.nsi in exact NSIS-evaluated form:
+    # catch ANY unescaped single $var that NSIS would silently eat, verify PowerShell AST, and enforce < 950 char safety margin below NSIS_MAX_STRLEN (1024)
+    $nsExecMatches = [regex]::Matches($nsiRaw, "nsExec::ExecToLog\s+'(powershell\.exe\s+-NoProfile\s+-ExecutionPolicy\s+Bypass\s+-Command\s+""([^']+)"")'")
+    $allowedNsisVars = @('INSTDIR', 'OwnershipJsonPath', 'AudioOwnershipJsonPath', 'ProgramDataDir', 'DESKTOP', 'SMPROGRAMS', 'TEMP', 'WINDIR', 'LOCALAPPDATA', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'R0', 'R1', 'R2', 'R3', 'R4', 'R5', 'R6', 'R7', 'R8', 'R9')
+    $inlinePsErrors = @()
+    $inlinePsCount = $nsExecMatches.Count
+    for ($mIdx = 0; $mIdx -lt $inlinePsCount; $mIdx++) {
+        $fullArg = $nsExecMatches[$mIdx].Groups[1].Value
+        $rawPs = $nsExecMatches[$mIdx].Groups[2].Value
+        if ($fullArg.Length -ge 950) {
+            $inlinePsErrors += "Block#$($mIdx+1): len=$($fullArg.Length) too close to NSIS_MAX_STRLEN(1024)"
+        }
+        # Strip valid $$ pairs and ${DEFINE} references, then detect any remaining single $var not in $allowedNsisVars
+        $stripped = $rawPs -replace '\$\$', '' -replace '\$\{[A-Za-z0-9_]+\}', ''
+        $varHits = [regex]::Matches($stripped, '\$([A-Za-z0-9_]+)')
+        foreach ($vh in $varHits) {
+            $vName = $vh.Groups[1].Value
+            if ($allowedNsisVars -notcontains $vName) {
+                $inlinePsErrors += "Block#$($mIdx+1): unescaped NSIS var `$$vName (must be `$$$vName)"
+            }
+        }
+        # Simulate exact NSIS evaluation + Windows CommandLineToArgvW unescaping and parse with PowerShell AST
+        $evalPs = $rawPs -replace '\$\$', '$' -replace '\$\{SERVICE_NAME\}', 'PrismDeskService' -replace '\$OwnershipJsonPath', 'C:\ProgramData\PrismDesk\ownership.json' -replace '\$INSTDIR', 'C:\Program Files\PrismDesk'
+        $evalPs = $evalPs -replace '\\"', '"'
+        $psTokens = $null
+        $psParseErrs = $null
+        [void][System.Management.Automation.Language.Parser]::ParseInput($evalPs, [ref]$psTokens, [ref]$psParseErrs)
+        if ($psParseErrs.Count -gt 0) {
+            $errText = ($psParseErrs | ForEach-Object { $_.Message }) -join '; '
+            $inlinePsErrors += "Block#$($mIdx+1): PS AST error: $errText"
+        }
+    }
+    $inlinePsOk = ($inlinePsCount -ge 7 -and $inlinePsErrors.Count -eq 0)
+    Add-TestResult -Name 'NSIS Inline PowerShell Escaping, AST & MaxStrLen Check' -Passed $inlinePsOk -Detail ($(if ($inlinePsOk) { "Verified $inlinePsCount inline PowerShell blocks (0 unescaped vars, 0 AST errors, all < 950 chars)" } else { "count=$inlinePsCount; " + ($inlinePsErrors -join ' | ') }))
+
+    # Check wizard mode does NOT double-launch PrismDesk.exe and launches de-elevated via explorer.exe
+    $noDoubleLaunchOk = (
+        $nsiRaw -match 'MUI_FINISHPAGE_RUN_FUNCTION "LaunchPrismDeskDeElevated"' -and
+        $nsiRaw -match 'Function LaunchPrismDeskDeElevated' -and
+        $nsiRaw -match 'Function \.onInstSuccess[\s\S]{0,400}\$\{If\} \$\{Silent\}'
+    )
+    Add-TestResult -Name 'NSIS Single De-Elevated Relaunch Guard' -Passed $noDoubleLaunchOk -Detail 'Interactive wizard uses MUI_FINISHPAGE_RUN_FUNCTION; .onInstSuccess relaunches only under ${Silent}'
+
+    # Check Uninstall section stops PrismDesk.exe (and prismdesk-net.exe) BEFORE deleting PrismDesk.exe
+    $idxUninstSection = $nsiRaw.IndexOf('Section "Uninstall"')
+    $uninstSlice = if ($idxUninstSection -ge 0) { $nsiRaw.Substring($idxUninstSection) } else { '' }
+    $idxUninstStopApp = $uninstSlice.IndexOf('Get-Process -Name PrismDesk,prismdesk-net')
+    $idxUninstDelApp = $uninstSlice.IndexOf('Delete "$INSTDIR\PrismDesk.exe"')
+    $uninstCleanupOk = (
+        $idxUninstStopApp -gt 0 -and
+        $idxUninstDelApp -gt $idxUninstStopApp -and
+        $uninstSlice -match 'RMDir /r "\$INSTDIR\\icons"'
+    )
+    Add-TestResult -Name 'NSIS Uninstaller Process Stop & Icon Cleanup' -Passed $uninstCleanupOk -Detail "uninstStopIdx=$idxUninstStopApp < uninstDelIdx=$idxUninstDelApp, removes icons\"
+
     # Check BOM & Unified Architecture Docs exist and cover key requirements
     $docsExist = (Test-Path -LiteralPath $unifiedDocPath -PathType Leaf) -and (Test-Path -LiteralPath $readmePath -PathType Leaf)
     $unifiedRaw = if ($docsExist) { Get-Content -LiteralPath $unifiedDocPath -Raw -Encoding UTF8 } else { '' }
@@ -308,7 +407,7 @@ try {
     # 4h. configure-firewall.ps1 -Action Apply / Remove / Audit -DryRun
     $r6 = Invoke-ScriptCapture -ScriptPath (Join-Path $scriptsDir 'configure-firewall.ps1') -Arguments @('-Action', 'Apply', '-OwnershipManifestPath', $mockOwnershipValid, '-DryRun')
     $j6 = $r6.Output | ConvertFrom-Json
-    $ok6 = ($r6.ExitCode -eq 0 -and $j6.webui_ports_opened -eq $false -and $j6.planned_rules.Count -eq 4)
+    $ok6 = ($r6.ExitCode -eq 0 -and $j6.webui_ports_opened -eq $false -and $j6.planned_rules.Count -eq 5)
     Add-TestResult -Name 'DryRun: configure-firewall.ps1 -Action Apply' -Passed $ok6 -Detail "exit=$($r6.ExitCode), rules=$($j6.planned_rules.Count), webuiOpened=$($j6.webui_ports_opened)"
 
     $r7 = Invoke-ScriptCapture -ScriptPath (Join-Path $scriptsDir 'configure-firewall.ps1') -Arguments @('-Action', 'Remove', '-OwnershipManifestPath', $mockOwnershipValid, '-DryRun')
@@ -318,14 +417,23 @@ try {
 
     $r8 = Invoke-ScriptCapture -ScriptPath (Join-Path $scriptsDir 'configure-firewall.ps1') -Arguments @('-Action', 'Audit', '-DryRun')
     $j8 = $r8.Output | ConvertFrom-Json
-    $ok8 = ($r8.ExitCode -eq 0 -and $j8.status -eq 'audited' -and $j8.rules.Count -eq 4 -and $j8.webui_ports_opened -eq $false)
+    $ok8 = ($r8.ExitCode -eq 0 -and $j8.status -eq 'audited' -and $j8.rules.Count -eq 5 -and $j8.webui_ports_opened -eq $false)
     Add-TestResult -Name 'DryRun: configure-firewall.ps1 -Action Audit' -Passed $ok8 -Detail "exit=$($r8.ExitCode), rulesChecked=$($j8.rules.Count)"
 
     # 4i. build-installer.ps1 -DryRun
     $r9 = Invoke-ScriptCapture -ScriptPath (Join-Path $installerRoot 'build-installer.ps1') -Arguments @('-DryRun')
     $j9 = $r9.Output | ConvertFrom-Json
-    $ok9 = ($r9.ExitCode -eq 0 -and $j9.status -eq 'dry_run_plan' -and $j9.architecture -eq 'unified_4in1_single_product' -and ($null -ne $j9.virtual_audio_payload))
-    Add-TestResult -Name 'DryRun: build-installer.ps1' -Passed $ok9 -Detail "exit=$($r9.ExitCode), arch=$($j9.architecture), audioPayloadFound=$($j9.virtual_audio_payload.found), source=$($j9.virtual_audio_payload.source)"
+    $expectedIconHash = (Get-FileHash -LiteralPath (Join-Path $repoRoot 'src-tauri\icons\icon.ico') -Algorithm SHA256).Hash.ToLowerInvariant().Substring(0, 8)
+    $stepsJoined = ($j9.planned_steps -join "`n")
+    $ok9 = (
+        $r9.ExitCode -eq 0 -and
+        $j9.status -eq 'dry_run_plan' -and
+        $j9.architecture -eq 'unified_4in1_single_product' -and
+        ($null -ne $j9.virtual_audio_payload) -and
+        $j9.icon_hash -eq $expectedIconHash -and
+        $stepsJoined -match ("/DICON_HASH=" + [Regex]::Escape($expectedIconHash))
+    )
+    Add-TestResult -Name 'DryRun: build-installer.ps1' -Passed $ok9 -Detail "exit=$($r9.ExitCode), arch=$($j9.architecture), iconHash=$($j9.icon_hash), audioPayloadFound=$($j9.virtual_audio_payload.found), source=$($j9.virtual_audio_payload.source)"
 
     # 4j. install-virtual-audio.ps1 -DryRun (Managed mode with mock ROOT\SteamStreamingSpeakers INF in payload\)
     $mockAudioDir = Join-Path $tempTestDir 'driver-audio'

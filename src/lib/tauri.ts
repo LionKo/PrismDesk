@@ -61,6 +61,7 @@ rules:
   - PROCESS-NAME,tailscaled.exe,DIRECT
   - PROCESS-NAME,PrismDesk.exe,DIRECT
   - PROCESS-NAME,PrismDeskService.exe,DIRECT
+  - PROCESS-NAME,prismdesk-net.exe,DIRECT
   - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve`;
 
 const DEMO_PRESETS: QualityPreset[] = [
@@ -264,6 +265,12 @@ const DEMO_SHORTCUTS: ShortcutItem[] = [
     description:
       "在顶部悬浮条实时显示 RTT / 解码耗时 / 帧率 / 码率 / 队列深度，便于验证低延迟与流畅度。",
   },
+  {
+    keys: "Ctrl + Alt + Shift + N",
+    action: "快速切换下一块显示器",
+    description:
+      "在远端物理屏与虚拟屏之间循环切换；也支持 Ctrl+Alt+Shift+1~4 直接跳转，或在顶部 HUD 栏一键点击切换。",
+  },
 ];
 
 const DEMO_TAILSCALE_STATUS: TailscaleStatus = {
@@ -351,6 +358,8 @@ const DEMO_TAILSCALE_STATUS: TailscaleStatus = {
   tun_capable: true,
   tun_blocked_reason: null,
   system_tailscale_service_running: false,
+  backend_state: "Running",
+  needs_login: false,
 };
 
 let demoActiveSessions: ActiveSession[] = [];
@@ -1461,6 +1470,23 @@ export async function subscribeUpdateDownloadProgress(
     "prismdesk://update-progress",
     (event) => {
       handler(event.payload);
+    }
+  );
+  return unlisten;
+}
+
+export async function subscribeTrayQuickConnect(
+  handler: (hostIp: string) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  const unlisten = await listen<string>(
+    "prismdesk://tray-quick-connect",
+    (event) => {
+      if (typeof event.payload === "string" && event.payload.trim()) {
+        handler(event.payload.trim());
+      }
     }
   );
   return unlisten;

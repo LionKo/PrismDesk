@@ -660,6 +660,12 @@ pub fn parse_tailscale_status_json(
         tun_capable: false,
         tun_blocked_reason: None,
         system_tailscale_service_running: false,
+        backend_state: if backend_state.is_empty() {
+            None
+        } else {
+            Some(backend_state.to_string())
+        },
+        needs_login: backend_state == "NeedsLogin",
     })
 }
 
@@ -741,6 +747,8 @@ pub fn query_tailscale_status_sync() -> TailscaleStatus {
             tun_capable: false,
             tun_blocked_reason: None,
             system_tailscale_service_running: false,
+            backend_state: None,
+            needs_login: false,
         };
     };
 
@@ -778,6 +786,8 @@ pub fn query_tailscale_status_sync() -> TailscaleStatus {
                 tun_capable: false,
                 tun_blocked_reason: None,
                 system_tailscale_service_running: false,
+                backend_state: None,
+                needs_login: false,
             };
         }
     };
@@ -816,6 +826,8 @@ pub fn query_tailscale_status_sync() -> TailscaleStatus {
             tun_capable: false,
             tun_blocked_reason: None,
             system_tailscale_service_running: false,
+            backend_state: None,
+            needs_login: false,
         };
     }
 
@@ -852,6 +864,8 @@ pub fn query_tailscale_status_sync() -> TailscaleStatus {
             tun_capable: false,
             tun_blocked_reason: None,
             system_tailscale_service_running: false,
+            backend_state: None,
+            needs_login: false,
         };
     }
 
@@ -892,6 +906,8 @@ pub fn query_tailscale_status_sync() -> TailscaleStatus {
                 tun_capable: false,
                 tun_blocked_reason: None,
                 system_tailscale_service_running: false,
+                backend_state: None,
+                needs_login: false,
             }
         }
     }

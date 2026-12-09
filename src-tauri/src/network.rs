@@ -11,6 +11,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -35,6 +36,11 @@ pub const NET_IPC_PIPE_NAME: &str = r"\\.\pipe\PrismDeskNetIPC";
 
 const DEFAULT_HTTP_PORT: u16 = 47989;
 const DEFAULT_HTTPS_PORT: u16 = 47984;
+const SERVICE_TUN_GRACE_WINDOW: Duration = Duration::from_secs(12);
+const SERVICE_TUN_RECOVERY_COOLDOWN: Duration = Duration::from_secs(5);
+
+static SERVICE_TUN_AWAIT_STARTED: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+static SERVICE_TUN_LAST_RECOVERY: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedTransportEndpoint {
@@ -57,7 +63,11 @@ struct NetDaemonStatusPayload {
     running: bool,
     logged_in: bool,
     #[serde(default)]
+    needs_login: bool,
+    #[serde(default)]
     needs_approval: bool,
+    #[serde(default)]
+    backend_state: String,
     #[serde(default)]
     provider_mode: String,
     #[serde(default)]
@@ -161,6 +171,219 @@ pub fn has_persisted_embedded_state(control_url: Option<&str>) -> bool {
         .is_file()
 }
 
+pub fn default_service_program_data_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        std::env::var_os("ProgramData")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+            .join("PrismDesk")
+    }
+    #[cfg(not(windows))]
+    {
+        config::prismdesk_data_dir()
+    }
+}
+
+/// Read-only check of `%ProgramData%\PrismDesk\net-tun.json` to see if `PrismDeskService`
+/// owns Wintun OS-level TUN mode (`prismdesk-net.exe --tun`).
+pub fn is_service_tun_configured_in(program_data_dir: &std::path::Path) -> bool {
+    let path = program_data_dir.join("net-tun.json");
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    val.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+pub fn is_service_tun_configured_sync() -> bool {
+    is_service_tun_configured_in(&default_service_program_data_dir())
+}
+
+/// Returns `true` only when `PrismDesk.exe` is allowed to spawn a user-space `prismdesk-net.exe`
+/// backed by `%LOCALAPPDATA%\PrismDesk\tsnet-state`.
+/// When Wintun OS-level TUN mode is configured (either in `prismdesk.json` or `%ProgramData%\PrismDesk\net-tun.json`),
+/// `PrismDeskService` owns `prismdesk-net.exe --tun` on `%ProgramData%\PrismDesk\tsnet-state`,
+/// so `PrismDesk.exe` must NOT race it by spawning a competing user-space daemon.
+pub fn should_spawn_userspace_net_daemon(
+    cfg: &crate::models::AppConfig,
+    service_tun_configured: bool,
+) -> bool {
+    !cfg.embedded_tun_mode && !service_tun_configured
+}
+
+pub fn wait_for_service_tun_ipc_sync(timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if is_net_daemon_running() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    is_net_daemon_running()
+}
+
+pub(crate) fn is_within_service_tun_grace_window(
+    started_at: Instant,
+    now: Instant,
+    grace: Duration,
+) -> bool {
+    now.saturating_duration_since(started_at) < grace
+}
+
+pub(crate) fn should_attempt_service_tun_recovery(
+    last_attempt: Option<Instant>,
+    now: Instant,
+    cooldown: Duration,
+) -> bool {
+    match last_attempt {
+        None => true,
+        Some(prev) => now.saturating_duration_since(prev) >= cooldown,
+    }
+}
+
+/// Strictly fail-CLOSED decision for whether the tray UI may send `"shutdown"` to `prismdesk-net.exe`
+/// on app exit. Only returns `true` when TUN mode is NOT configured (neither `prismdesk.json` nor
+/// `net-tun.json`) AND `get_status` explicitly confirmed `tun_active == Some(false)`.
+pub(crate) fn should_shutdown_net_daemon_on_app_exit(
+    cfg: &crate::models::AppConfig,
+    service_tun_configured: bool,
+    daemon_tun_active: Option<bool>,
+) -> bool {
+    if cfg.embedded_tun_mode || service_tun_configured {
+        return false;
+    }
+    matches!(daemon_tun_active, Some(false))
+}
+
+fn service_tun_await_slot() -> &'static Mutex<Option<Instant>> {
+    SERVICE_TUN_AWAIT_STARTED.get_or_init(|| Mutex::new(None))
+}
+
+fn service_tun_recovery_slot() -> &'static Mutex<Option<Instant>> {
+    SERVICE_TUN_LAST_RECOVERY.get_or_init(|| Mutex::new(None))
+}
+
+fn reset_service_tun_await_window() {
+    if let Ok(mut guard) = service_tun_await_slot().lock() {
+        *guard = None;
+    }
+}
+
+fn mark_or_check_service_tun_grace_window() -> bool {
+    let now = Instant::now();
+    let Ok(mut guard) = service_tun_await_slot().lock() else {
+        return false;
+    };
+    let started = *guard.get_or_insert(now);
+    is_within_service_tun_grace_window(started, now, SERVICE_TUN_GRACE_WINDOW)
+}
+
+/// Self-heals a missing `prismdesk-net.exe --tun` process by asking the running `PrismDeskService`
+/// over `\\.\pipe\PrismDeskHostIPC` (`SetEmbeddedTunMode { enabled: true }`) to (re)start it.
+/// Rate-limited by `SERVICE_TUN_RECOVERY_COOLDOWN` unless `force == true`.
+pub fn ensure_service_tun_running_via_host_sync(
+    control_url: Option<&str>,
+    force: bool,
+) -> Result<bool, String> {
+    if is_net_daemon_running() {
+        reset_service_tun_await_window();
+        return Ok(true);
+    }
+
+    let now = Instant::now();
+    {
+        let mut last_guard = service_tun_recovery_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !force
+            && !should_attempt_service_tun_recovery(
+                *last_guard,
+                now,
+                SERVICE_TUN_RECOVERY_COOLDOWN,
+            )
+        {
+            return Ok(false);
+        }
+        *last_guard = Some(now);
+    }
+
+    if force {
+        if let Ok(mut await_guard) = service_tun_await_slot().lock() {
+            *await_guard = Some(now);
+        }
+    }
+
+    let seed_dir = config::prismdesk_data_dir().join("tsnet-state");
+    let seed_str = seed_dir
+        .is_dir()
+        .then(|| seed_dir.to_string_lossy().to_string());
+    let cleaned_ctrl = control_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    match crate::host_ipc::try_delegate_embedded_tun_to_service_sync(
+        true,
+        cleaned_ctrl,
+        seed_str,
+        None,
+    ) {
+        Ok(Some(_)) => {
+            if wait_for_service_tun_ipc_sync(Duration::from_secs(4)) {
+                reset_service_tun_await_window();
+                logger::log_entry(
+                    LogLevel::Info,
+                    LogComponent::Network,
+                    "prismdesk::network",
+                    "已通过 PrismDeskService 自动恢复系统级 Wintun 组网引擎 (prismdesk-net --tun)",
+                );
+                Ok(true)
+            } else {
+                Err("PrismDeskService 已收到拉起指令，但 prismdesk-net IPC 在 4 秒内未就绪".to_string())
+            }
+        }
+        Ok(None) => Err(
+            "PrismDeskService 系统服务当前未运行，无法自动拉起系统级 Wintun 组网引擎".to_string(),
+        ),
+        Err(err) => Err(err),
+    }
+}
+
+/// Strictly validates an OAuth/login browser URL returned by `core-net` / Headscale before passing
+/// it to `rundll32 url.dll,FileProtocolHandler`, blocking `file://`, UNC paths, and arbitrary schemes.
+pub fn validate_auth_browser_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("登录授权链接为空".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace() || c == '"' || c == '\'') {
+        return Err("安全拦截：登录授权链接包含非法字符".to_string());
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| "安全拦截：无效的登录授权链接格式".to_string())?;
+    if !matches!(parsed.scheme(), "https" | "http") {
+        return Err(format!(
+            "安全拦截：拒绝打开非 HTTP(S) 登录链接（scheme={}）",
+            parsed.scheme()
+        ));
+    }
+    if parsed.host_str().is_none() {
+        return Err("安全拦截：登录授权链接缺少有效主机名".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn format_socket_addr_for_host_port(host_ip: &str, port: u16) -> Result<SocketAddr, String> {
+    let ip: IpAddr = host_ip
+        .trim()
+        .parse()
+        .map_err(|e| format!("无效的目标 IP 地址 {host_ip}: {e}"))?;
+    Ok(SocketAddr::new(ip, port))
+}
+
 #[cfg(windows)]
 pub fn call_net_ipc(method: &str, params: Option<Value>) -> Result<Value, String> {
     let mut last_err = String::new();
@@ -231,6 +454,31 @@ pub fn ensure_net_daemon_running_sync(
         return Ok(());
     }
 
+    // Never race PrismDeskService by spawning a competing user-space prismdesk-net.exe on
+    // %LOCALAPPDATA% while service-managed Wintun TUN mode is configured; wait briefly for boot
+    // IPC and then actively ask PrismDeskService to (re)start prismdesk-net --tun.
+    let cfg = config::get_config_snapshot();
+    if !should_spawn_userspace_net_daemon(&cfg, is_service_tun_configured_sync()) {
+        if wait_for_service_tun_ipc_sync(Duration::from_millis(1200)) {
+            reset_service_tun_await_window();
+            return Ok(());
+        }
+        match ensure_service_tun_running_via_host_sync(control_url, true) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {
+                return Err(
+                    "系统级 Wintun 组网服务正在启动或未就绪，请稍候 2–3 秒重试（或确认 PrismDeskService 服务已运行）。"
+                        .to_string(),
+                );
+            }
+            Err(err) => {
+                return Err(format!(
+                    "系统级 Wintun 组网引擎未就绪，自动恢复失败（{err}）。请确认 PrismDeskService 服务已启动，或在组网设置中暂时关闭整机虚拟网卡模式。"
+                ));
+            }
+        }
+    }
+
     let exe = find_net_daemon_exe().ok_or_else(|| {
         "未找到内置组网组件 prismdesk-net.exe，请先运行 core-net/build.ps1 或重新安装 PrismDesk。"
             .to_string()
@@ -278,12 +526,18 @@ pub fn ensure_net_daemon_running_sync(
 }
 
 pub fn shutdown_net_daemon_if_running() {
+    let cfg = config::get_config_snapshot();
+    let service_tun_configured = is_service_tun_configured_sync();
+    // Preserve OS-level Wintun daemon whenever service/TUN mode is configured (fail-closed:
+    // PrismDeskService owns prismdesk-net --tun, so tray quit must NEVER kill it).
+    if cfg.embedded_tun_mode || service_tun_configured {
+        return;
+    }
     if !is_net_daemon_running() {
         return;
     }
-    // Preserve OS-level Wintun daemon when active (so NAS access & remote host stay online
-    // even if the user quits the tray UI; PrismDeskService manages its lifecycle cleanly).
-    if is_embedded_tun_active_sync() {
+    let daemon_tun_active = query_embedded_tun_active_strict();
+    if !should_shutdown_net_daemon_on_app_exit(&cfg, service_tun_configured, daemon_tun_active) {
         return;
     }
     let _ = call_net_ipc("shutdown", None);
@@ -320,11 +574,31 @@ pub fn has_wintun_dll_for_net_daemon() -> bool {
         .unwrap_or(false)
 }
 
-pub fn is_embedded_tun_active_sync() -> bool {
+pub(crate) fn query_embedded_tun_active_strict() -> Option<bool> {
     call_net_ipc("get_status", None)
         .ok()
         .and_then(|v| v.get("tun_active").and_then(|b| b.as_bool()))
-        .unwrap_or(false)
+}
+
+pub fn is_embedded_tun_active_sync() -> bool {
+    query_embedded_tun_active_strict().unwrap_or(false)
+}
+
+/// Fast, non-blocking lookup of a peer's current connection type (`Direct` / `Derp` / etc.)
+/// from the running embedded `prismdesk-net` daemon, used to skip pre-connect Disco warmup
+/// when a direct P2P path is already active.
+pub fn query_peer_connection_type_sync(host_ip: &str) -> Option<ConnectionType> {
+    let target = host_ip.trim();
+    if target.is_empty() || !is_net_daemon_running() {
+        return None;
+    }
+    let val = call_net_ipc("get_status", None).ok()?;
+    let payload = serde_json::from_value::<NetDaemonStatusPayload>(val).ok()?;
+    payload
+        .peers
+        .into_iter()
+        .find(|p| p.tailscale_ip.eq_ignore_ascii_case(target))
+        .map(|p| p.connection_type)
 }
 
 /// Synchronizes host inbound relay state (`tsnet -> 127.0.0.1:core-host`) whenever the embedded
@@ -385,6 +659,81 @@ fn local_computer_name() -> String {
         .unwrap_or_else(|| "This-PC".to_string())
 }
 
+fn map_daemon_status_payload_to_tailscale_status(
+    mut payload: NetDaemonStatusPayload,
+    configured: NetworkProviderMode,
+    control_url: Option<&str>,
+    sys_installed: bool,
+    sys_logged_in: bool,
+    paired_ips: &[String],
+    has_wintun: bool,
+) -> TailscaleStatus {
+    enrich_paired_flags(&mut payload.peers, paired_ips);
+    if let Some(ref mut sn) = payload.self_node {
+        sn.is_self = true;
+    }
+    let active_mode = if payload.provider_mode == "headscale"
+        || !payload.control_url.trim().is_empty()
+    {
+        NetworkProviderMode::Headscale
+    } else {
+        NetworkProviderMode::EmbeddedTsnet
+    };
+    let ui_tun_capable = !payload.system_tailscale_service_running && has_wintun;
+    let ui_tun_blocked = if payload.system_tailscale_service_running {
+        payload.tun_blocked_reason.clone().or_else(|| {
+            Some(
+                "检测到官方 Tailscale 系统服务正在运行，请先退出/停止（或卸载）后再启用整机虚拟网卡模式。"
+                    .to_string(),
+            )
+        })
+    } else if !has_wintun {
+        Some("未找到官方签名 wintun.dll，无法创建 Wintun 整机虚拟网卡。".to_string())
+    } else {
+        None
+    };
+    let trimmed_backend = payload.backend_state.trim().to_string();
+    let backend_state = if trimmed_backend.is_empty() {
+        None
+    } else {
+        Some(trimmed_backend.clone())
+    };
+    let needs_login = payload.needs_login || trimmed_backend == "NeedsLogin";
+
+    TailscaleStatus {
+        installed: true,
+        running: payload.running,
+        logged_in: payload.logged_in,
+        needs_approval: payload.needs_approval,
+        unattended_enabled: Some(true),
+        tailnet_name: payload.tailnet_name,
+        self_node: payload.self_node,
+        peers: payload.peers,
+        error: payload.error,
+        active_provider: active_mode,
+        configured_provider: configured,
+        embedded_available: true,
+        embedded_running: true,
+        system_tailscale_installed: sys_installed,
+        system_tailscale_logged_in: sys_logged_in,
+        auth_url: payload.auth_url,
+        account_email: payload.account_email,
+        control_url: if payload.control_url.trim().is_empty() {
+            control_url.map(ToOwned::to_owned)
+        } else {
+            Some(payload.control_url)
+        },
+        host_relay_active: payload.host_relay_active,
+        tun_active: payload.tun_active,
+        tun_adapter_name: payload.tun_adapter_name,
+        tun_capable: ui_tun_capable,
+        tun_blocked_reason: ui_tun_blocked,
+        system_tailscale_service_running: payload.system_tailscale_service_running,
+        backend_state,
+        needs_login,
+    }
+}
+
 fn query_embedded_status_sync(
     configured: NetworkProviderMode,
     effective: NetworkProviderMode,
@@ -395,11 +744,24 @@ fn query_embedded_status_sync(
 ) -> TailscaleStatus {
     let embedded_available = find_net_daemon_exe().is_some();
     let persisted = has_persisted_embedded_state(control_url);
+    let cfg = config::get_config_snapshot();
+    let service_tun_configured = is_service_tun_configured_sync();
+    let allow_userspace_spawn = should_spawn_userspace_net_daemon(&cfg, service_tun_configured);
 
-    // Auto-launch background daemon if user already signed in previously so devices appear immediately.
-    if embedded_available && !is_net_daemon_running() && persisted {
-        let cfg = config::get_config_snapshot();
-        let _ = ensure_net_daemon_running_sync(control_url, true, cfg.allow_remote_control);
+    if is_net_daemon_running() {
+        reset_service_tun_await_window();
+    } else if embedded_available {
+        if allow_userspace_spawn && persisted {
+            let _ = ensure_net_daemon_running_sync(control_url, true, cfg.allow_remote_control);
+        } else if !allow_userspace_spawn {
+            // Wintun TUN mode is managed by PrismDeskService; wait briefly for boot IPC and
+            // attempt rate-limited self-healing via PrismDeskService if prismdesk-net --tun is absent.
+            if !wait_for_service_tun_ipc_sync(Duration::from_millis(500))
+                && !is_official_tailscale_service_running_sync()
+            {
+                let _ = ensure_service_tun_running_via_host_sync(control_url, false);
+            }
+        }
     }
 
     if !is_net_daemon_running() {
@@ -418,22 +780,34 @@ fn query_embedded_status_sync(
         } else {
             (embedded_available, None)
         };
+        let service_tun_expected = embedded_available && !allow_userspace_spawn && !sys_svc_running;
+        let awaiting_service_tun = service_tun_expected && mark_or_check_service_tun_grace_window();
+        let service_tun_timed_out = service_tun_expected && !awaiting_service_tun;
         return TailscaleStatus {
             installed: embedded_available,
-            running: false,
+            running: awaiting_service_tun,
             logged_in: false,
             needs_approval: false,
             unattended_enabled: Some(true),
             tailnet_name: None,
             self_node: None,
             peers: Vec::new(),
-            error: Some(if embedded_available {
-                "尚未登录内置 Tailscale，点击下方「使用 Tailscale 登录」即可免装外部软件一键接入。"
-                    .to_string()
+            error: if awaiting_service_tun {
+                None
+            } else if service_tun_timed_out {
+                Some(
+                    "系统级 Wintun 组网引擎 (prismdesk-net) 未启动或连接超时。请点击下方按钮重试自动拉起，或确认 PrismDeskService 服务正在运行。"
+                        .to_string(),
+                )
             } else {
-                "未找到内置组网组件 prismdesk-net.exe，可切换为系统级 Tailscale 或局域网直连。"
-                    .to_string()
-            }),
+                Some(if embedded_available {
+                    "尚未登录内置 Tailscale，点击下方「使用 Tailscale 登录」即可免装外部软件一键接入。"
+                        .to_string()
+                } else {
+                    "未找到内置组网组件 prismdesk-net.exe，可切换为系统级 Tailscale 或局域网直连。"
+                        .to_string()
+                })
+            },
             active_provider: effective,
             configured_provider: configured,
             embedded_available,
@@ -449,69 +823,29 @@ fn query_embedded_status_sync(
             tun_capable,
             tun_blocked_reason,
             system_tailscale_service_running: sys_svc_running,
+            backend_state: Some(if awaiting_service_tun {
+                "Starting".to_string()
+            } else if service_tun_timed_out {
+                "Error".to_string()
+            } else {
+                "Stopped".to_string()
+            }),
+            needs_login: !awaiting_service_tun && embedded_available,
         };
     }
 
     match call_net_ipc("get_status", None)
         .and_then(|val| serde_json::from_value::<NetDaemonStatusPayload>(val).map_err(|e| e.to_string()))
     {
-        Ok(mut payload) => {
-            enrich_paired_flags(&mut payload.peers, paired_ips);
-            if let Some(ref mut sn) = payload.self_node {
-                sn.is_self = true;
-            }
-            let active_mode = if payload.provider_mode == "headscale"
-                || !payload.control_url.trim().is_empty()
-            {
-                NetworkProviderMode::Headscale
-            } else {
-                NetworkProviderMode::EmbeddedTsnet
-            };
-            // Even if the currently running user-space prismdesk-net isn't elevated, UI CAN switch
-            // via PrismDeskService or UAC elevation as long as wintun.dll is present and official
-            // Tailscale service isn't running!
-            let ui_tun_capable = !payload.system_tailscale_service_running
-                && has_wintun_dll_for_net_daemon();
-            let ui_tun_blocked = if payload.system_tailscale_service_running {
-                payload.tun_blocked_reason.clone().or_else(|| {
-                    Some("检测到官方 Tailscale 系统服务正在运行，请先退出/停止（或卸载）后再启用整机虚拟网卡模式。".to_string())
-                })
-            } else if !has_wintun_dll_for_net_daemon() {
-                Some("未找到官方签名 wintun.dll，无法创建 Wintun 整机虚拟网卡。".to_string())
-            } else {
-                None
-            };
-            TailscaleStatus {
-                installed: true,
-                running: payload.running,
-                logged_in: payload.logged_in,
-                needs_approval: payload.needs_approval,
-                unattended_enabled: Some(true),
-                tailnet_name: payload.tailnet_name,
-                self_node: payload.self_node,
-                peers: payload.peers,
-                error: payload.error,
-                active_provider: active_mode,
-                configured_provider: configured,
-                embedded_available: true,
-                embedded_running: true,
-                system_tailscale_installed: sys_installed,
-                system_tailscale_logged_in: sys_logged_in,
-                auth_url: payload.auth_url,
-                account_email: payload.account_email,
-                control_url: if payload.control_url.trim().is_empty() {
-                    control_url.map(ToOwned::to_owned)
-                } else {
-                    Some(payload.control_url)
-                },
-                host_relay_active: payload.host_relay_active,
-                tun_active: payload.tun_active,
-                tun_adapter_name: payload.tun_adapter_name,
-                tun_capable: ui_tun_capable,
-                tun_blocked_reason: ui_tun_blocked,
-                system_tailscale_service_running: payload.system_tailscale_service_running,
-            }
-        }
+        Ok(payload) => map_daemon_status_payload_to_tailscale_status(
+            payload,
+            configured,
+            control_url,
+            sys_installed,
+            sys_logged_in,
+            paired_ips,
+            has_wintun_dll_for_net_daemon(),
+        ),
         Err(err) => TailscaleStatus {
             installed: embedded_available,
             running: false,
@@ -537,6 +871,8 @@ fn query_embedded_status_sync(
             tun_capable: false,
             tun_blocked_reason: None,
             system_tailscale_service_running: is_official_tailscale_service_running_sync(),
+            backend_state: Some("Error".to_string()),
+            needs_login: false,
         },
     }
 }
@@ -614,6 +950,8 @@ fn query_direct_lan_status_sync(
         tun_capable: false,
         tun_blocked_reason: None,
         system_tailscale_service_running: is_official_tailscale_service_running_sync(),
+        backend_state: Some("Running".to_string()),
+        needs_login: false,
     }
 }
 
@@ -627,7 +965,10 @@ pub fn resolve_effective_provider_sync(cfg: &crate::models::AppConfig) -> Networ
         NetworkProviderMode::Auto => {
             let embedded_available = find_net_daemon_exe().is_some();
             if embedded_available
-                && (is_net_daemon_running() || has_persisted_embedded_state(None))
+                && (is_net_daemon_running()
+                    || has_persisted_embedded_state(None)
+                    || cfg.embedded_tun_mode
+                    || is_service_tun_configured_sync())
             {
                 return NetworkProviderMode::EmbeddedTsnet;
             }
@@ -703,17 +1044,19 @@ fn ping_direct_lan_sync(host_ip: &str) -> PingResult {
     let mut reachable = false;
     let mut detail = String::new();
     for port in [DEFAULT_HTTP_PORT, DEFAULT_HTTPS_PORT] {
-        let addr_str = format!("{host_ip}:{port}");
-        if let Ok(sock_addr) = addr_str.parse::<SocketAddr>() {
-            match TcpStream::connect_timeout(&sock_addr, Duration::from_millis(1200)) {
+        match format_socket_addr_for_host_port(host_ip, port) {
+            Ok(sock_addr) => match TcpStream::connect_timeout(&sock_addr, Duration::from_millis(1200)) {
                 Ok(_) => {
                     reachable = true;
-                    detail = format!("TCP {addr_str} connected");
+                    detail = format!("TCP {sock_addr} connected");
                     break;
                 }
                 Err(e) => {
-                    detail = format!("TCP {addr_str}: {e}");
+                    detail = format!("TCP {sock_addr}: {e}");
                 }
+            },
+            Err(e) => {
+                detail = e;
             }
         }
     }
@@ -907,9 +1250,116 @@ pub async fn set_network_provider(
         format!("已切换组网与登录途径 -> {:?}", provider),
     );
 
-    tokio::task::spawn_blocking(query_network_status_sync)
-        .await
-        .map_err(|e| format!("刷新网络状态异常: {e}"))
+    let cleaned_url_for_bg = cleaned_url.clone();
+    tokio::task::spawn_blocking(move || {
+        let cfg = config::get_config_snapshot();
+        let user_state_root = config::prismdesk_data_dir().join("tsnet-state");
+        let user_state_str = Some(user_state_root.to_string_lossy().to_string());
+
+        match provider {
+            NetworkProviderMode::DirectLan | NetworkProviderMode::SystemTailscale => {
+                // Stop stale embedded daemon / TUN / host relay so old provider doesn't stay active
+                if is_embedded_tun_active_sync() || cfg.embedded_tun_mode || is_service_tun_configured_sync() {
+                    let _ = config::mutate_config(|c| {
+                        c.embedded_tun_mode = false;
+                    });
+                    let _ = crate::host_ipc::try_delegate_embedded_tun_to_service_sync(
+                        false,
+                        None,
+                        None,
+                        user_state_str,
+                    );
+                }
+                if is_net_daemon_running() {
+                    let _ = call_net_ipc("shutdown", None);
+                    let wait_dl = Instant::now() + Duration::from_secs(3);
+                    while Instant::now() < wait_dl && is_net_daemon_running() {
+                        std::thread::sleep(Duration::from_millis(80));
+                    }
+                }
+            }
+            NetworkProviderMode::EmbeddedTsnet | NetworkProviderMode::Headscale => {
+                let target_ctrl = if provider == NetworkProviderMode::Headscale {
+                    cleaned_url_for_bg
+                        .as_deref()
+                        .or(cfg.headscale_control_url.as_deref())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string()
+                } else {
+                    String::new()
+                };
+                let ctrl_opt = if target_ctrl.is_empty() {
+                    None
+                } else {
+                    Some(target_ctrl.as_str())
+                };
+                let daemon_running = is_net_daemon_running();
+                let tun_mode = is_embedded_tun_active_sync()
+                    || cfg.embedded_tun_mode
+                    || is_service_tun_configured_sync();
+                let cur_ctrl = if daemon_running {
+                    call_net_ipc("get_status", None)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("control_url")
+                                .and_then(|c| c.as_str())
+                                .map(|s| s.trim().to_string())
+                        })
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+
+                if tun_mode {
+                    if !daemon_running || cur_ctrl != target_ctrl {
+                        let delegated = matches!(
+                            crate::host_ipc::try_delegate_embedded_tun_to_service_sync(
+                                true,
+                                ctrl_opt.map(ToString::to_string),
+                                user_state_str.clone(),
+                                None,
+                            ),
+                            Ok(Some(_))
+                        );
+                        if !delegated && daemon_running {
+                            let _ = call_net_ipc(
+                                "set_tun_mode",
+                                Some(json!({
+                                    "enabled": true,
+                                    "control_url": target_ctrl,
+                                })),
+                            );
+                        }
+                    }
+                } else if daemon_running && cur_ctrl != target_ctrl {
+                    let _ = call_net_ipc("shutdown", None);
+                    let wait_dl = Instant::now() + Duration::from_secs(3);
+                    while Instant::now() < wait_dl && is_net_daemon_running() {
+                        std::thread::sleep(Duration::from_millis(80));
+                    }
+                    if find_net_daemon_exe().is_some()
+                        && has_persisted_embedded_state(ctrl_opt)
+                    {
+                        let _ = ensure_net_daemon_running_sync(
+                            ctrl_opt,
+                            true,
+                            cfg.allow_remote_control,
+                        );
+                        sync_embedded_host_relay_sync(
+                            cfg.allow_remote_control,
+                            cfg.host_listen_port,
+                        );
+                    }
+                }
+            }
+            NetworkProviderMode::Auto => {}
+        }
+
+        query_network_status_sync()
+    })
+    .await
+    .map_err(|e| format!("刷新网络状态异常: {e}"))
 }
 
 #[tauri::command]
@@ -1009,15 +1459,27 @@ pub async fn start_network_login(
                     .map(ToOwned::to_owned);
                 if open_browser && !already {
                     if let Some(ref url) = auth_url {
-                        #[cfg(windows)]
-                        {
-                            let mut cmd = Command::new("rundll32");
-                            cmd.args(["url.dll,FileProtocolHandler", url])
-                                .stdin(Stdio::null())
-                                .stdout(Stdio::null())
-                                .stderr(Stdio::null())
-                                .creation_flags(CREATE_NO_WINDOW);
-                            let _ = cmd.spawn();
+                        match validate_auth_browser_url(url) {
+                            Ok(safe_url) => {
+                                #[cfg(windows)]
+                                {
+                                    let mut cmd = Command::new("rundll32");
+                                    cmd.args(["url.dll,FileProtocolHandler", &safe_url])
+                                        .stdin(Stdio::null())
+                                        .stdout(Stdio::null())
+                                        .stderr(Stdio::null())
+                                        .creation_flags(CREATE_NO_WINDOW);
+                                    let _ = cmd.spawn();
+                                }
+                            }
+                            Err(err) => {
+                                logger::log_entry(
+                                    LogLevel::Warn,
+                                    LogComponent::Network,
+                                    "prismdesk::network",
+                                    format!("已阻止打开异常登录链接：{err}"),
+                                );
+                            }
                         }
                     }
                 }
@@ -1138,6 +1600,7 @@ pub async fn set_embedded_tun_mode(enabled: bool) -> Result<TailscaleStatus, Str
                 true,
                 control_url.clone(),
                 seed_str,
+                None,
             )? {
                 Some(true) => {
                     // Verify/boot the Wintun engine synchronously so any OS router/Wintun error is
@@ -1152,6 +1615,7 @@ pub async fn set_embedded_tun_mode(enabled: bool) -> Result<TailscaleStatus, Str
                         let _ = crate::host_ipc::try_delegate_embedded_tun_to_service_sync(
                             false,
                             control_url.clone(),
+                            None,
                             None,
                         );
                         return Err(format!("启用 Wintun 整机虚拟网卡失败：{err}"));
@@ -1232,6 +1696,7 @@ pub async fn set_embedded_tun_mode(enabled: bool) -> Result<TailscaleStatus, Str
                 false,
                 control_url.clone(),
                 None,
+                seed_str,
             );
             if is_net_daemon_running() {
                 let _ = call_net_ipc("shutdown", None);
@@ -1381,5 +1846,149 @@ mod tests {
         assert_eq!(status.peers.len(), 1);
         assert_eq!(status.peers[0].hostname, "Office-PC");
         assert!(status.peers[0].paired);
+        assert_eq!(status.backend_state.as_deref(), Some("Running"));
+        assert!(!status.needs_login);
+    }
+
+    #[test]
+    fn guards_userspace_daemon_spawn_when_service_tun_is_configured() {
+        let mut cfg = crate::models::AppConfig::default();
+        assert!(should_spawn_userspace_net_daemon(&cfg, false));
+        assert!(!should_spawn_userspace_net_daemon(&cfg, true));
+
+        cfg.embedded_tun_mode = true;
+        assert!(!should_spawn_userspace_net_daemon(&cfg, false));
+        assert!(!should_spawn_userspace_net_daemon(&cfg, true));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "prismdesk-net-tun-cfg-test-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        assert!(!is_service_tun_configured_in(&tmp));
+        std::fs::write(tmp.join("net-tun.json"), r#"{"enabled": true}"#).unwrap();
+        assert!(is_service_tun_configured_in(&tmp));
+        std::fs::write(tmp.join("net-tun.json"), r#"{"enabled": false}"#).unwrap();
+        assert!(!is_service_tun_configured_in(&tmp));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn maps_daemon_backend_state_distinguishing_starting_from_needs_login() {
+        let starting_payload: NetDaemonStatusPayload = serde_json::from_value(json!({
+            "running": true,
+            "logged_in": false,
+            "needs_login": false,
+            "backend_state": "Starting",
+            "provider_mode": "embedded_tsnet",
+            "tun_active": true,
+            "tun_adapter_name": "PrismDesk"
+        }))
+        .unwrap();
+        let starting = map_daemon_status_payload_to_tailscale_status(
+            starting_payload,
+            NetworkProviderMode::EmbeddedTsnet,
+            None,
+            false,
+            false,
+            &[],
+            true,
+        );
+        assert!(starting.running);
+        assert!(!starting.logged_in);
+        assert!(!starting.needs_login);
+        assert_eq!(starting.backend_state.as_deref(), Some("Starting"));
+
+        let needs_login_payload: NetDaemonStatusPayload = serde_json::from_value(json!({
+            "running": true,
+            "logged_in": false,
+            "needs_login": true,
+            "backend_state": "NeedsLogin",
+            "provider_mode": "embedded_tsnet"
+        }))
+        .unwrap();
+        let needs_login = map_daemon_status_payload_to_tailscale_status(
+            needs_login_payload,
+            NetworkProviderMode::EmbeddedTsnet,
+            None,
+            false,
+            false,
+            &[],
+            true,
+        );
+        assert!(needs_login.needs_login);
+        assert_eq!(needs_login.backend_state.as_deref(), Some("NeedsLogin"));
+    }
+
+    #[test]
+    fn validates_auth_browser_urls_and_formats_ipv6_socket_addrs() {
+        assert!(validate_auth_browser_url("https://login.tailscale.com/a/123456").is_ok());
+        assert!(validate_auth_browser_url("http://127.0.0.1:8080/register/abc").is_ok());
+        assert!(validate_auth_browser_url("file:///C:/Windows/System32/calc.exe").is_err());
+        assert!(validate_auth_browser_url(r"\\evil-server\share\payload.exe").is_err());
+        assert!(validate_auth_browser_url("javascript:alert(1)").is_err());
+        assert!(validate_auth_browser_url("https://login.tailscale.com/a/123 --evil").is_err());
+
+        let v4 = format_socket_addr_for_host_port("192.168.1.50", 47989).unwrap();
+        assert_eq!(v4.to_string(), "192.168.1.50:47989");
+        let v6 = format_socket_addr_for_host_port("fd7a:115c:a1e0::1", 47989).unwrap();
+        assert_eq!(v6.to_string(), "[fd7a:115c:a1e0::1]:47989");
+        assert!(format_socket_addr_for_host_port("not-an-ip", 47989).is_err());
+    }
+
+    #[test]
+    fn shutdown_net_daemon_is_strictly_fail_closed_for_service_tun() {
+        let mut cfg = crate::models::AppConfig::default();
+
+        // Confirmed user-space non-TUN daemon -> allowed to shut down on app exit
+        assert!(should_shutdown_net_daemon_on_app_exit(&cfg, false, Some(false)));
+
+        // Fail-closed when get_status fails (None) or TUN is active (Some(true))
+        assert!(!should_shutdown_net_daemon_on_app_exit(&cfg, false, None));
+        assert!(!should_shutdown_net_daemon_on_app_exit(&cfg, false, Some(true)));
+
+        // Never shut down when service net-tun.json is enabled
+        assert!(!should_shutdown_net_daemon_on_app_exit(&cfg, true, Some(false)));
+        assert!(!should_shutdown_net_daemon_on_app_exit(&cfg, true, None));
+
+        // Never shut down when prismdesk.json embedded_tun_mode is enabled
+        cfg.embedded_tun_mode = true;
+        assert!(!should_shutdown_net_daemon_on_app_exit(&cfg, false, Some(false)));
+        assert!(!should_shutdown_net_daemon_on_app_exit(&cfg, true, Some(true)));
+    }
+
+    #[test]
+    fn service_tun_grace_window_and_recovery_cooldown_prevent_infinite_spinner() {
+        let t0 = Instant::now();
+        let grace = Duration::from_secs(12);
+        assert!(is_within_service_tun_grace_window(t0, t0, grace));
+        assert!(is_within_service_tun_grace_window(
+            t0,
+            t0 + Duration::from_secs(11),
+            grace
+        ));
+        assert!(!is_within_service_tun_grace_window(
+            t0,
+            t0 + Duration::from_secs(12),
+            grace
+        ));
+        assert!(!is_within_service_tun_grace_window(
+            t0,
+            t0 + Duration::from_secs(60),
+            grace
+        ));
+
+        let cooldown = Duration::from_secs(5);
+        assert!(should_attempt_service_tun_recovery(None, t0, cooldown));
+        assert!(!should_attempt_service_tun_recovery(
+            Some(t0),
+            t0 + Duration::from_secs(2),
+            cooldown
+        ));
+        assert!(should_attempt_service_tun_recovery(
+            Some(t0),
+            t0 + Duration::from_secs(5),
+            cooldown
+        ));
     }
 }

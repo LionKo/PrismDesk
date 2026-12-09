@@ -140,7 +140,10 @@ pub enum IpcRequest {
         control_url: Option<String>,
         #[serde(default)]
         seed_state_dir: Option<String>,
+        #[serde(default)]
+        user_state_dir: Option<String>,
     },
+    ShutdownEmbeddedTun,
     GetRecentLogs {
         limit: usize,
     },
@@ -318,27 +321,55 @@ async fn handle_pipe_client(
             }
             let mut pair_rx = engine.pairing.subscribe_prompts();
             let mut log_rx = engine.logs.subscribe();
+            let mut pair_open = true;
+            let mut log_open = true;
             loop {
                 tokio::select! {
                     _ = shutdown.changed() => {
                         if *shutdown.borrow() { break; }
                     }
-                    Ok(prompt) = pair_rx.recv() => {
-                        let msg = IpcEnvelopeResponse::ok(
-                            0,
-                            IpcResponseData::Event(IpcEvent::PairingPrompt(prompt)),
-                        );
-                        if write_ndjson(&mut write_half, &msg).await.is_err() {
-                            break;
+                    res = pair_rx.recv(), if pair_open => {
+                        match res {
+                            Ok(prompt) => {
+                                let msg = IpcEnvelopeResponse::ok(
+                                    0,
+                                    IpcResponseData::Event(IpcEvent::PairingPrompt(prompt)),
+                                );
+                                if write_ndjson(&mut write_half, &msg).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                continue;
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                pair_open = false;
+                                if !log_open {
+                                    break;
+                                }
+                            }
                         }
                     }
-                    Ok(entry) = log_rx.recv() => {
-                        let msg = IpcEnvelopeResponse::ok(
-                            0,
-                            IpcResponseData::Event(IpcEvent::LogEntry(entry)),
-                        );
-                        if write_ndjson(&mut write_half, &msg).await.is_err() {
-                            break;
+                    res = log_rx.recv(), if log_open => {
+                        match res {
+                            Ok(entry) => {
+                                let msg = IpcEnvelopeResponse::ok(
+                                    0,
+                                    IpcResponseData::Event(IpcEvent::LogEntry(entry)),
+                                );
+                                if write_ndjson(&mut write_half, &msg).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                continue;
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                log_open = false;
+                                if !pair_open {
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
@@ -470,16 +501,29 @@ pub async fn dispatch_ipc_request(
             enabled,
             control_url,
             seed_state_dir,
+            user_state_dir,
         } => {
             let sup = engine.tun_supervisor.clone();
             let seed = seed_state_dir.map(std::path::PathBuf::from);
-            match tokio::task::spawn_blocking(move || sup.set_tun_mode(enabled, control_url, seed))
-                .await
+            let user = user_state_dir.map(std::path::PathBuf::from);
+            match tokio::task::spawn_blocking(move || {
+                sup.set_tun_mode(enabled, control_url, seed, user)
+            })
+            .await
             {
                 Ok(Ok(active)) => IpcEnvelopeResponse::ok(id, IpcResponseData::Bool(active)),
                 Ok(Err(err)) => IpcEnvelopeResponse::err(id, err),
                 Err(e) => {
                     IpcEnvelopeResponse::err(id, format!("SetEmbeddedTunMode task error: {e}"))
+                }
+            }
+        }
+        IpcRequest::ShutdownEmbeddedTun => {
+            let sup = engine.tun_supervisor.clone();
+            match tokio::task::spawn_blocking(move || sup.shutdown()).await {
+                Ok(()) => IpcEnvelopeResponse::ok(id, IpcResponseData::Bool(true)),
+                Err(e) => {
+                    IpcEnvelopeResponse::err(id, format!("ShutdownEmbeddedTun task error: {e}"))
                 }
             }
         }
@@ -796,6 +840,136 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(sync_resp.ok);
+
+        let _ = stop_tx.send(true);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), pipe_task).await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn set_embedded_tun_mode_serde_is_backward_compatible_with_optional_user_state_dir() {
+        let legacy_json = r#"{"id":7,"method":"SetEmbeddedTunMode","params":{"enabled":false,"control_url":null,"seed_state_dir":null}}"#;
+        let parsed: IpcEnvelopeRequest = serde_json::from_str(legacy_json).unwrap();
+        match parsed.request {
+            IpcRequest::SetEmbeddedTunMode {
+                enabled,
+                control_url,
+                seed_state_dir,
+                user_state_dir,
+            } => {
+                assert!(!enabled);
+                assert_eq!(control_url, None);
+                assert_eq!(seed_state_dir, None);
+                assert_eq!(user_state_dir, None);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        let new_json = r#"{"id":8,"method":"SetEmbeddedTunMode","params":{"enabled":false,"user_state_dir":"C:\\Users\\Demo\\AppData\\Local\\PrismDesk\\tsnet-state"}}"#;
+        let parsed2: IpcEnvelopeRequest = serde_json::from_str(new_json).unwrap();
+        match parsed2.request {
+            IpcRequest::SetEmbeddedTunMode {
+                enabled,
+                user_state_dir,
+                ..
+            } => {
+                assert!(!enabled);
+                assert_eq!(
+                    user_state_dir.as_deref(),
+                    Some(r"C:\Users\Demo\AppData\Local\PrismDesk\tsnet-state")
+                );
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        let shutdown_json = r#"{"id":9,"method":"ShutdownEmbeddedTun"}"#;
+        let parsed3: IpcEnvelopeRequest = serde_json::from_str(shutdown_json).unwrap();
+        assert!(matches!(parsed3.request, IpcRequest::ShutdownEmbeddedTun));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn subscribe_events_recovers_from_broadcast_lag_without_stalling() {
+        use tokio::net::windows::named_pipe::ClientOptions;
+
+        let tmp = std::env::temp_dir().join(format!("prismdesk-ipc-lag-{}", Uuid::new_v4()));
+        let pipe_name = format!(r"\\.\pipe\PrismDeskHostIPC-Lag-{}", Uuid::new_v4().simple());
+        let cfg = HostConfig {
+            pipe_name: pipe_name.clone(),
+            data_dir: tmp.clone(),
+            http_port: 0,
+            https_port: 0,
+            rtsp_port: 0,
+            video_port: 0,
+            control_port: 0,
+            audio_port: 0,
+            run_mode: "user_test".into(),
+            auto_start_streaming: false,
+            pair_wait_timeout_secs: 5,
+        };
+
+        let engine = Arc::new(HostEngine::new(cfg).unwrap());
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let pipe_task = tokio::spawn(serve_named_pipe(pipe_name.clone(), engine.clone(), stop_rx));
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+        let client = ClientOptions::new().open(&pipe_name).unwrap();
+        let (read_half, mut write_half) = tokio::io::split(client);
+        let mut reader = TokioBufReader::new(read_half);
+
+        let sub_req = serde_json::to_string(&IpcEnvelopeRequest {
+            id: 1,
+            request: IpcRequest::SubscribeEvents,
+        })
+        .unwrap();
+        write_half
+            .write_all(format!("{sub_req}\n").as_bytes())
+            .await
+            .unwrap();
+        write_half.flush().await.unwrap();
+
+        // Read initial HostStatus ack
+        let mut ack_line = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            reader.read_line(&mut ack_line),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(ack_line.contains("\"ok\":true"));
+
+        // Burst > 256 logs (exceeding HostLogRing's 256-slot broadcast buffer) to force RecvError::Lagged
+        for i in 0..400 {
+            engine.logs.info("burst", format!("burst-entry-{i}"));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        // Emit a post-lag sentinel log and verify SubscribeEvents keeps delivering without freezing!
+        engine.logs.info("sentinel", "post-lag-recovered-sentinel");
+
+        let mut saw_sentinel = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            let mut line = String::new();
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                reader.read_line(&mut line),
+            )
+            .await
+            {
+                Ok(Ok(n)) if n > 0 => {
+                    if line.contains("post-lag-recovered-sentinel") {
+                        saw_sentinel = true;
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        assert!(
+            saw_sentinel,
+            "SubscribeEvents must survive broadcast RecvError::Lagged and deliver subsequent logs"
+        );
 
         let _ = stop_tx.send(true);
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), pipe_task).await;

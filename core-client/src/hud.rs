@@ -57,6 +57,191 @@ pub enum LatencyLevel {
     Poor,     // >= 60ms
 }
 
+/// Snapshot of a remote display shown in the top HUD switcher bar & popup menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HudDisplayItem {
+    pub index: usize,
+    pub output_name: String,
+    pub monitor_name: String,
+    pub width: u32,
+    pub height: u32,
+    pub left: i32,
+    pub top: i32,
+    pub is_virtual: bool,
+    pub is_primary: bool,
+    pub is_active: bool,
+}
+
+impl HudDisplayItem {
+    /// Short label rendered directly inside the top HUD switcher pill (e.g. `"物理1"`, `"虚拟2"`, `"虚拟屏"`).
+    pub fn compact_tab_label(&self, total: usize) -> String {
+        if total <= 1 {
+            if self.is_virtual {
+                "虚拟屏".to_string()
+            } else {
+                "物理屏".to_string()
+            }
+        } else if self.is_virtual {
+            format!("虚拟{}", self.index)
+        } else {
+            format!("物理{}", self.index)
+        }
+    }
+
+    /// Rich label rendered inside the display dropdown / context menu.
+    pub fn detailed_menu_label(&self) -> String {
+        let kind = if self.is_virtual { "虚拟屏" } else { "物理屏" };
+        let pos = if self.is_primary {
+            "主屏"
+        } else if self.left < 0 {
+            "左侧"
+        } else if self.left > 0 {
+            "右侧"
+        } else {
+            "扩展"
+        };
+        let model = self.monitor_name.trim();
+        if model.is_empty() {
+            format!("屏{} · {} ({}×{} · {})", self.index, kind, self.width, self.height, pos)
+        } else {
+            format!(
+                "屏{} · {} · {} ({}×{} · {})",
+                self.index, kind, model, self.width, self.height, pos
+            )
+        }
+    }
+
+    /// Concise badge appended to the Win32 streaming window title bar.
+    pub fn window_title_badge(&self) -> String {
+        let kind = if self.is_virtual { "虚拟屏" } else { "物理屏" };
+        let model = self.monitor_name.trim();
+        if model.is_empty() {
+            format!("屏{} {} {}×{}", self.index, kind, self.width, self.height)
+        } else {
+            format!("{} · {} {}×{}", kind, model, self.width, self.height)
+        }
+    }
+}
+
+/// Snapshot of every HUD property that actually changes pixels rendered by `paint_hud_window`.
+/// Used to suppress redundant GDI `InvalidateRect` repaints on the 100ms/500ms timer ticks
+/// (especially when collapsed to the slim pull-tab where only `LatencyLevel` / active display kind affects drawing).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HudPaintSignature {
+    pub visual: HudVisualState,
+    pub latency_level: LatencyLevel,
+    pub active_display_virtual: Option<bool>,
+    pub expanded_detail: Option<HudExpandedPaintSignature>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HudExpandedPaintSignature {
+    pub metric_label: String,
+    pub action_feedback_error: Option<bool>,
+    pub displays_sig: Vec<(usize, bool, bool)>,
+    pub privacy_label: String,
+    pub privacy_active: bool,
+    pub privacy_supported: bool,
+    pub is_fullscreen: bool,
+    pub is_pinned: bool,
+    pub menu_open: bool,
+    pub show_perf_hud: bool,
+    pub hovered_button: Option<HudButton>,
+}
+
+impl HudPaintSignature {
+    pub fn from_state(state: &HudState) -> Self {
+        let visual = state.visual_state();
+        let latency_level = state.latency_level();
+        let active_display_virtual = state.active_display().map(|d| d.is_virtual);
+        let expanded_detail = match visual {
+            HudVisualState::CollapsedTab => None,
+            HudVisualState::Expanded => Some(HudExpandedPaintSignature {
+                metric_label: state.metric_slot_label(),
+                action_feedback_error: state.action_feedback.as_ref().map(|(_, is_err, _)| *is_err),
+                displays_sig: state
+                    .displays
+                    .iter()
+                    .map(|d| (d.index, d.is_virtual, d.is_active))
+                    .collect(),
+                privacy_label: state.privacy_button_label().to_string(),
+                privacy_active: state.privacy_active,
+                privacy_supported: state.privacy_supported,
+                is_fullscreen: state.is_fullscreen,
+                is_pinned: state.mode == HudVisibilityMode::Pinned,
+                menu_open: state.menu_open,
+                show_perf_hud: state.show_perf_hud,
+                hovered_button: state.hovered_button,
+            }),
+        };
+        Self {
+            visual,
+            latency_level,
+            active_display_virtual,
+            expanded_detail,
+        }
+    }
+}
+
+/// Computes the screen-space `(x, y, width, height)` for the owned `WS_POPUP` HUD window
+/// anchored to the top-center of the parent streaming window's client area.
+pub fn compute_hud_screen_rect(
+    client_origin_x: i32,
+    client_origin_y: i32,
+    client_width: i32,
+    visual: HudVisualState,
+    dpi_scale: f32,
+    show_perf_hud: bool,
+) -> (i32, i32, i32, i32) {
+    compute_hud_screen_rect_with_displays(
+        client_origin_x,
+        client_origin_y,
+        client_width,
+        visual,
+        dpi_scale,
+        show_perf_hud,
+        0,
+    )
+}
+
+/// Computes the screen-space `(x, y, width, height)` for the owned `WS_POPUP` HUD window,
+/// accounting for inline multi-display switcher tabs (`display_count`).
+pub fn compute_hud_screen_rect_with_displays(
+    client_origin_x: i32,
+    client_origin_y: i32,
+    client_width: i32,
+    visual: HudVisualState,
+    dpi_scale: f32,
+    show_perf_hud: bool,
+    display_count: usize,
+) -> (i32, i32, i32, i32) {
+    let cw = client_width.max(1);
+    match visual {
+        HudVisualState::CollapsedTab => {
+            let (l, t, r, b) = HudLayout::compute_tab_rect(cw, dpi_scale);
+            let w = (r - l).max(16);
+            let h = (b - t).max(4);
+            (client_origin_x + l, client_origin_y + t, w, h)
+        }
+        HudVisualState::Expanded => {
+            let layout = HudLayout::compute_scaled_with_perf_and_displays(
+                cw,
+                dpi_scale,
+                show_perf_hud,
+                display_count,
+            );
+            let w = (layout.pill_right - layout.pill_left).max(120);
+            let h = (layout.pill_bottom - layout.pill_top).max(24);
+            (
+                client_origin_x + layout.pill_left,
+                client_origin_y + layout.pill_top,
+                w,
+                h,
+            )
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct HudState {
     pub mode: HudVisibilityMode,
@@ -88,6 +273,8 @@ pub struct HudState {
     /// Transient feedback badge `(label, is_error, expires_at_ms)` rendered in the left metric slot
     /// for menu-triggered actions such as Remote Lock / Remote Shutdown.
     pub action_feedback: Option<(String, bool, u64)>,
+    /// Live snapshot of remote displays for the inline UU-style display switcher strip.
+    pub displays: Vec<HudDisplayItem>,
     collapse_deadline_ms: Option<u64>,
 }
 
@@ -130,8 +317,22 @@ impl HudState {
             privacy_supported: true,
             privacy_feedback: None,
             action_feedback: None,
+            displays: Vec::new(),
             collapse_deadline_ms: Some(HUD_INITIAL_PEEK_MS),
         }
+    }
+
+    /// Returns the currently active remote display item, if known.
+    pub fn active_display(&self) -> Option<&HudDisplayItem> {
+        self.displays
+            .iter()
+            .find(|d| d.is_active)
+            .or_else(|| self.displays.first())
+    }
+
+    /// Replaces the inline HUD display list and marks the active display.
+    pub fn set_displays(&mut self, displays: Vec<HudDisplayItem>) {
+        self.displays = displays;
     }
 
     /// Returns the effective visual state of the HUD child window right now.
@@ -425,11 +626,14 @@ impl HudState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HudButton {
+    DisplaySlot(usize),
     Fullscreen,
     Privacy,
     More,
     Disconnect,
 }
+
+pub const HUD_MAX_INLINE_DISPLAYS: usize = 3;
 
 #[derive(Debug, Clone, Copy)]
 pub struct HudLayout {
@@ -437,6 +641,9 @@ pub struct HudLayout {
     pub pill_top: i32,
     pub pill_right: i32,
     pub pill_bottom: i32,
+    pub display_count: usize,
+    pub display_btn_count: usize,
+    pub btn_displays: [(i32, i32, i32, i32); HUD_MAX_INLINE_DISPLAYS],
     pub btn_fullscreen: (i32, i32, i32, i32),
     pub btn_privacy: (i32, i32, i32, i32),
     pub btn_more: (i32, i32, i32, i32),
@@ -445,6 +652,17 @@ pub struct HudLayout {
 
 fn scale_px(logical: i32, scale: f32) -> i32 {
     ((logical as f32) * scale.clamp(1.0, 2.5)).round() as i32
+}
+
+/// Extra logical width (px) added to the top HUD pill for the inline display switcher strip.
+pub fn display_strip_extra_logical_width(display_count: usize) -> i32 {
+    match display_count {
+        0 => 0,
+        1 => 68,       // single 58px badge ("虚拟屏" / "物理屏") + 10px divider spacing
+        2 => 122,      // 2 × 54px tabs + 4px gap + 10px divider spacing
+        3 => 180,      // 3 × 54px tabs + 2 × 4px gap + 10px divider spacing
+        _ => 96,       // compact dropdown button (86px) + 10px divider spacing
+    }
 }
 
 impl HudLayout {
@@ -464,16 +682,25 @@ impl HudLayout {
     }
 
     pub fn compute_scaled(client_width: i32, scale: f32) -> Self {
-        Self::compute_scaled_with_perf(client_width, scale, false)
+        Self::compute_scaled_with_perf_and_displays(client_width, scale, false, 0)
     }
 
     pub fn compute_scaled_with_perf(client_width: i32, scale: f32, show_perf_hud: bool) -> Self {
+        Self::compute_scaled_with_perf_and_displays(client_width, scale, show_perf_hud, 0)
+    }
+
+    pub fn compute_scaled_with_perf_and_displays(
+        client_width: i32,
+        scale: f32,
+        show_perf_hud: bool,
+        display_count: usize,
+    ) -> Self {
         let s = scale.clamp(1.0, 2.5);
         let base_w = if show_perf_hud {
             Self::PERF_PILL_WIDTH
         } else {
             Self::PILL_WIDTH
-        };
+        } + display_strip_extra_logical_width(display_count);
         let desired_w = scale_px(base_w, s);
         let min_w = scale_px(224, s);
         let margin_x = scale_px(24, s);
@@ -481,16 +708,25 @@ impl HudLayout {
         let height = scale_px(Self::PILL_HEIGHT, s);
         let left = (client_width - width) / 2;
         let top = scale_px(Self::TOP_MARGIN, s);
-        Self::from_pill_rect_scaled(left, top, width, height, s)
+        Self::from_pill_rect_scaled(left, top, width, height, s, display_count)
     }
 
     /// Computes layout in local HUD child-window coordinates `(0, 0, pill_width, pill_height)`,
     /// avoiding double-insetting when `paint_hud_window` / `hud_wnd_proc` only have the child rect.
     pub fn compute_local(pill_width: i32, pill_height: i32) -> Self {
-        Self::compute_local_scaled(pill_width, pill_height, 1.0)
+        Self::compute_local_scaled_with_displays(pill_width, pill_height, 1.0, 0)
     }
 
     pub fn compute_local_scaled(pill_width: i32, pill_height: i32, scale: f32) -> Self {
+        Self::compute_local_scaled_with_displays(pill_width, pill_height, scale, 0)
+    }
+
+    pub fn compute_local_scaled_with_displays(
+        pill_width: i32,
+        pill_height: i32,
+        scale: f32,
+        display_count: usize,
+    ) -> Self {
         let s = scale.clamp(1.0, 2.5);
         Self::from_pill_rect_scaled(
             0,
@@ -498,6 +734,7 @@ impl HudLayout {
             pill_width.max(scale_px(120, s)),
             pill_height.max(scale_px(Self::PILL_HEIGHT, s)),
             s,
+            display_count,
         )
     }
 
@@ -519,7 +756,23 @@ impl HudLayout {
         x >= left && x <= left + hw && y >= 0 && y <= hh
     }
 
-    fn from_pill_rect_scaled(left: i32, top: i32, width: i32, height: i32, scale: f32) -> Self {
+    /// Left edge of the rightmost control/display region (used to bound the left latency metric text).
+    pub fn controls_left_edge(&self) -> i32 {
+        if self.display_btn_count > 0 {
+            self.btn_displays[0].0
+        } else {
+            self.btn_fullscreen.0
+        }
+    }
+
+    fn from_pill_rect_scaled(
+        left: i32,
+        top: i32,
+        width: i32,
+        height: i32,
+        scale: f32,
+        display_count: usize,
+    ) -> Self {
         let right = left + width;
         let bottom = top + height;
 
@@ -532,6 +785,7 @@ impl HudLayout {
         let priv_w = scale_px(46, scale);
         let fs_w = scale_px(38, scale);
         let gap = scale_px(4, scale);
+        let group_gap = scale_px(10, scale);
         let pad_r = scale_px(7, scale);
 
         let disc_r = right - pad_r;
@@ -546,11 +800,40 @@ impl HudLayout {
         let fs_r = priv_l - gap;
         let fs_l = fs_r - fs_w;
 
+        let mut btn_displays = [(0, 0, 0, 0); HUD_MAX_INLINE_DISPLAYS];
+        let mut display_btn_count = 0usize;
+
+        if display_count > 0 {
+            let group_right = fs_l - group_gap;
+            if display_count == 1 {
+                let w = scale_px(58, scale);
+                btn_displays[0] = (group_right - w, btn_top, group_right, btn_bottom);
+                display_btn_count = 1;
+            } else if display_count <= HUD_MAX_INLINE_DISPLAYS {
+                let tab_w = scale_px(54, scale);
+                let total_tabs_w =
+                    tab_w * (display_count as i32) + gap * ((display_count as i32) - 1);
+                let start_x = group_right - total_tabs_w;
+                for i in 0..display_count {
+                    let l = start_x + (i as i32) * (tab_w + gap);
+                    btn_displays[i] = (l, btn_top, l + tab_w, btn_bottom);
+                }
+                display_btn_count = display_count;
+            } else {
+                let w = scale_px(86, scale);
+                btn_displays[0] = (group_right - w, btn_top, group_right, btn_bottom);
+                display_btn_count = 1;
+            }
+        }
+
         Self {
             pill_left: left,
             pill_top: top,
             pill_right: right,
             pill_bottom: bottom,
+            display_count,
+            display_btn_count,
+            btn_displays,
             btn_fullscreen: (fs_l, btn_top, fs_r, btn_bottom),
             btn_privacy: (priv_l, btn_top, priv_r, btn_bottom),
             btn_more: (more_l, btn_top, more_r, btn_bottom),
@@ -572,6 +855,11 @@ impl HudLayout {
         } else if point_in_rect(x, y, self.btn_fullscreen) {
             Some(HudButton::Fullscreen)
         } else {
+            for i in 0..self.display_btn_count {
+                if point_in_rect(x, y, self.btn_displays[i]) {
+                    return Some(HudButton::DisplaySlot(i));
+                }
+            }
             None
         }
     }
@@ -747,8 +1035,29 @@ unsafe fn paint_collapsed_tab(
     SelectObject(hdc, grip_pen);
     let _ = RoundRect(hdc, gx0, gy0, gx0 + grip_w, gy0 + grip_h, 2, 2);
 
-    SelectObject(hdc, old_brush);
-    SelectObject(hdc, old_pen);
+    // Subtle side indicator dot on collapsed tab: Cyan = Virtual Display, Amber = Physical Display
+    if let Some(active_disp) = state.active_display() {
+        let disp_col = if active_disp.is_virtual {
+            COLORREF(0x00EED322) // #22D3EE cyan for virtual display
+        } else {
+            COLORREF(0x000B9EF5) // #F59E0B amber for physical display
+        };
+        let d_size = scale_px(3, s).max(3);
+        let dx = (gx0 - d_size - scale_px(4, s)).max(scale_px(4, s));
+        let dy = (h - d_size) / 2;
+        let d_brush = CreateSolidBrush(disp_col);
+        let d_pen = CreatePen(PS_SOLID, 1, disp_col);
+        SelectObject(hdc, d_brush);
+        SelectObject(hdc, d_pen);
+        let _ = Ellipse(hdc, dx, dy, dx + d_size, dy + d_size);
+        SelectObject(hdc, old_brush);
+        SelectObject(hdc, old_pen);
+        let _ = DeleteObject(d_brush);
+        let _ = DeleteObject(d_pen);
+    } else {
+        SelectObject(hdc, old_brush);
+        SelectObject(hdc, old_pen);
+    }
     let _ = DeleteObject(grip_brush);
     let _ = DeleteObject(grip_pen);
     let _ = DeleteObject(border_pen);
@@ -778,6 +1087,19 @@ unsafe fn paint_expanded_pill(
     let accent_cyan = COLORREF(0x00EED322); // #22D3EE cyan highlight
     let pin_active_bg = COLORREF(0x00423117); // subtle cyan-tinted dark surface
     let pin_active_border = COLORREF(0x008A7422);
+
+    // Virtual vs Physical display pill accents (instant visual distinction)
+    let virt_active_bg = COLORREF(0x003D3113); // deep cyan-obsidian (#13313D)
+    let virt_active_hover_bg = COLORREF(0x00524119);
+    let virt_active_border = COLORREF(0x00D4B51C); // crisp cyan border
+    let virt_active_fg = COLORREF(0x00FFFAE0); // bright ice-cyan text
+    let virt_dot_col = COLORREF(0x00EED322); // #22D3EE cyan
+
+    let phys_active_bg = COLORREF(0x00132A3D); // deep amber-obsidian (#3D2A13)
+    let phys_active_hover_bg = COLORREF(0x00193750);
+    let phys_active_border = COLORREF(0x001297E0); // crisp warm amber border
+    let phys_active_fg = COLORREF(0x00C7F3FE); // warm cream-amber text
+    let phys_dot_col = COLORREF(0x000B9EF5); // #F59E0B amber
 
     let privacy_active_bg = COLORREF(0x00263A17); // deep emerald-obsidian surface
     let privacy_active_hover_bg = COLORREF(0x00304B1D);
@@ -845,7 +1167,7 @@ unsafe fn paint_expanded_pill(
     let old_font = SelectObject(hdc, metric_font);
     SetBkMode(hdc, TRANSPARENT);
 
-    let layout = HudLayout::compute_local_scaled(w, h, s);
+    let layout = HudLayout::compute_local_scaled_with_displays(w, h, s, state.displays.len());
 
     // 1. Live latency indicator dot
     let dot_d = scale_px(6, s);
@@ -863,8 +1185,9 @@ unsafe fn paint_expanded_pill(
     let _ = DeleteObject(dot_pen);
 
     // 2. Concise latency (`6ms`) or transient action feedback (`已锁屏` / `关机中`)
+    let controls_left = layout.controls_left_edge();
     let text_left = dot_l + dot_d + scale_px(5, s);
-    let text_right = (layout.btn_fullscreen.0 - scale_px(8, s)).max(text_left + 16);
+    let text_right = (controls_left - scale_px(8, s)).max(text_left + 16);
     let mut text_rect = RECT {
         left: text_left,
         top: 0,
@@ -885,15 +1208,20 @@ unsafe fn paint_expanded_pill(
         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
     );
 
-    // 3. Hairline vertical divider between metric and controls
-    let div_x = layout.btn_fullscreen.0 - scale_px(5, s);
+    // 3. Hairline vertical dividers separating [metric] | [displays] | [actions]
     let div_pad_y = scale_px(6, s);
-    let div_pen = CreatePen(PS_SOLID, 1, divider_color);
-    let prev_dp = SelectObject(hdc, div_pen);
-    let _ = MoveToEx(hdc, div_x, div_pad_y, None);
-    let _ = LineTo(hdc, div_x, h - div_pad_y);
-    SelectObject(hdc, prev_dp);
-    let _ = DeleteObject(div_pen);
+    let draw_divider = |div_x: i32| {
+        let div_pen = CreatePen(PS_SOLID, 1, divider_color);
+        let prev_dp = SelectObject(hdc, div_pen);
+        let _ = MoveToEx(hdc, div_x, div_pad_y, None);
+        let _ = LineTo(hdc, div_x, h - div_pad_y);
+        SelectObject(hdc, prev_dp);
+        let _ = DeleteObject(div_pen);
+    };
+    draw_divider(controls_left - scale_px(5, s));
+    if layout.display_btn_count > 0 {
+        draw_divider(layout.btn_fullscreen.0 - scale_px(5, s));
+    }
 
     // 4. Crisp compact action buttons with hover highlights
     let btn_r = scale_px(6, s);
@@ -929,7 +1257,123 @@ unsafe fn paint_expanded_pill(
         );
     };
 
+    let draw_display_btn = |rect: (i32, i32, i32, i32),
+                            label: &str,
+                            is_virtual: bool,
+                            is_active: bool,
+                            is_hov: bool| {
+        let (fill, outline, fg) = if is_active {
+            if is_virtual {
+                (
+                    if is_hov { virt_active_hover_bg } else { virt_active_bg },
+                    virt_active_border,
+                    virt_active_fg,
+                )
+            } else {
+                (
+                    if is_hov { phys_active_hover_bg } else { phys_active_bg },
+                    phys_active_border,
+                    phys_active_fg,
+                )
+            }
+        } else {
+            let hov_outline = if is_hov {
+                if is_virtual {
+                    virt_active_border
+                } else {
+                    phys_active_border
+                }
+            } else {
+                btn_border
+            };
+            (
+                if is_hov { btn_hover_bg } else { btn_bg },
+                hov_outline,
+                if is_hov { text_primary } else { text_secondary },
+            )
+        };
+
+        let b_brush = CreateSolidBrush(fill);
+        let b_pen = CreatePen(PS_SOLID, 1, outline);
+        let pb = SelectObject(hdc, b_brush);
+        let pp = SelectObject(hdc, b_pen);
+        let _ = RoundRect(hdc, rect.0, rect.1, rect.2, rect.3, btn_r, btn_r);
+        SelectObject(hdc, pb);
+        SelectObject(hdc, pp);
+        let _ = DeleteObject(b_brush);
+        let _ = DeleteObject(b_pen);
+
+        // Color-coded status dot on the left inside each display tab:
+        // Bright Cyan/Amber when active, muted dot when inactive for quick virtual vs physical cue.
+        let dot_sz = scale_px(if is_active { 5 } else { 4 }, s);
+        let dx = rect.0 + scale_px(5, s);
+        let dy = rect.1 + ((rect.3 - rect.1) - dot_sz) / 2;
+        let dcol = if is_virtual {
+            if is_active { virt_dot_col } else { COLORREF(0x008A7422) }
+        } else if is_active {
+            phys_dot_col
+        } else {
+            COLORREF(0x001E5A8A)
+        };
+        let db = CreateSolidBrush(dcol);
+        let dp = CreatePen(PS_SOLID, 1, dcol);
+        let pb2 = SelectObject(hdc, db);
+        let pp2 = SelectObject(hdc, dp);
+        let _ = Ellipse(hdc, dx, dy, dx + dot_sz, dy + dot_sz);
+        SelectObject(hdc, pb2);
+        SelectObject(hdc, pp2);
+        let _ = DeleteObject(db);
+        let _ = DeleteObject(dp);
+
+        let mut brect = RECT {
+            left: dx + dot_sz + scale_px(2, s),
+            top: rect.1,
+            right: rect.2 - scale_px(3, s),
+            bottom: rect.3,
+        };
+        SelectObject(hdc, btn_font);
+        SetTextColor(hdc, fg);
+        let mut wlabel: Vec<u16> = label.encode_utf16().collect();
+        DrawTextW(
+            hdc,
+            &mut wlabel,
+            &mut brect,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+    };
+
     let hovered = state.hovered_button;
+
+    // Inline UU-style display switcher buttons (1-click switch + instant virtual vs physical color)
+    let total_displays = state.displays.len();
+    if total_displays > 0 && layout.display_btn_count > 0 {
+        if total_displays <= HUD_MAX_INLINE_DISPLAYS {
+            for i in 0..layout.display_btn_count.min(total_displays) {
+                let d = &state.displays[i];
+                let lbl = d.compact_tab_label(total_displays);
+                draw_display_btn(
+                    layout.btn_displays[i],
+                    &lbl,
+                    d.is_virtual,
+                    d.is_active,
+                    hovered == Some(HudButton::DisplaySlot(i)),
+                );
+            }
+        } else if let Some(active) = state.active_display() {
+            let lbl = format!(
+                "{} · {}屏▾",
+                active.compact_tab_label(total_displays),
+                total_displays
+            );
+            draw_display_btn(
+                layout.btn_displays[0],
+                &lbl,
+                active.is_virtual,
+                true,
+                hovered == Some(HudButton::DisplaySlot(0)),
+            );
+        }
+    }
 
     // Fullscreen / Windowed
     let fs_label = if state.is_fullscreen { "窗口" } else { "全屏" };
@@ -1231,5 +1675,118 @@ mod tests {
         assert!((dpi_to_scale(144) - 1.5).abs() < 1e-5);
         assert!((dpi_to_scale(192) - 2.0).abs() < 1e-5);
         assert!((dpi_to_scale(0) - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn hud_paint_signature_suppresses_redundant_repaints_and_tracks_popup_screen_coords() {
+        let mut state = sample_state();
+        state.rtt_ms = Some(6);
+        state.expanded = false; // CollapsedTab
+
+        // Collapsed pull-tab only changes color on LatencyLevel tier transitions (<25ms stays Good)
+        let sig_good_6 = HudPaintSignature::from_state(&state);
+        state.rtt_ms = Some(12);
+        let sig_good_12 = HudPaintSignature::from_state(&state);
+        assert_eq!(
+            sig_good_6, sig_good_12,
+            "collapsed pull-tab must NOT repaint on 500ms timer ticks within the same LatencyLevel"
+        );
+
+        state.rtt_ms = Some(40); // Moderate tier -> dot/grip color changes -> must repaint
+        let sig_mod_40 = HudPaintSignature::from_state(&state);
+        assert_ne!(sig_good_12, sig_mod_40);
+
+        // Expanded pill repaints when displayed RTT text changes, not when identical
+        state.expanded = true;
+        let sig_exp_40 = HudPaintSignature::from_state(&state);
+        let sig_exp_40_again = HudPaintSignature::from_state(&state);
+        assert_eq!(sig_exp_40, sig_exp_40_again);
+        state.rtt_ms = Some(41);
+        assert_ne!(sig_exp_40, HudPaintSignature::from_state(&state));
+
+        // Screen-space owned-popup placement offsets cleanly from parent client origin
+        let (sx, sy, sw, sh) =
+            compute_hud_screen_rect(100, 50, 1920, HudVisualState::Expanded, 1.0, false);
+        assert_eq!(sw, HudLayout::PILL_WIDTH);
+        assert_eq!(sh, HudLayout::PILL_HEIGHT);
+        assert_eq!(sx, 100 + (1920 - HudLayout::PILL_WIDTH) / 2);
+        assert_eq!(sy, 50 + HudLayout::TOP_MARGIN);
+
+        let (tx, ty, tw, th) =
+            compute_hud_screen_rect(100, 50, 1920, HudVisualState::CollapsedTab, 1.0, false);
+        assert_eq!(tw, HudLayout::TAB_WIDTH);
+        assert_eq!(th, HudLayout::TAB_HEIGHT);
+        assert_eq!(tx, 100 + (1920 - HudLayout::TAB_WIDTH) / 2);
+        assert_eq!(ty, 50);
+    }
+
+    #[test]
+    fn multi_display_switcher_layout_labels_and_signature_work() {
+        let phys = HudDisplayItem {
+            index: 1,
+            output_name: r"\\.\DISPLAY1".to_string(),
+            monitor_name: "DELL U2414H".to_string(),
+            width: 1920,
+            height: 1080,
+            left: -1920,
+            top: 0,
+            is_virtual: false,
+            is_primary: false,
+            is_active: false,
+        };
+        let virt = HudDisplayItem {
+            index: 2,
+            output_name: r"\\.\DISPLAY28".to_string(),
+            monitor_name: "PrismDesk2K".to_string(),
+            width: 2560,
+            height: 1440,
+            left: 0,
+            top: 0,
+            is_virtual: true,
+            is_primary: true,
+            is_active: true,
+        };
+
+        assert_eq!(phys.compact_tab_label(1), "物理屏");
+        assert_eq!(virt.compact_tab_label(1), "虚拟屏");
+        assert_eq!(phys.compact_tab_label(2), "物理1");
+        assert_eq!(virt.compact_tab_label(2), "虚拟2");
+        assert_eq!(
+            phys.detailed_menu_label(),
+            "屏1 · 物理屏 · DELL U2414H (1920×1080 · 左侧)"
+        );
+        assert_eq!(
+            virt.detailed_menu_label(),
+            "屏2 · 虚拟屏 · PrismDesk2K (2560×1440 · 主屏)"
+        );
+        assert_eq!(virt.window_title_badge(), "虚拟屏 · PrismDesk2K 2560×1440");
+
+        // 2-display inline switcher layout: non-overlapping tabs + exact hit testing
+        let w2 = HudLayout::PILL_WIDTH + display_strip_extra_logical_width(2);
+        let l2 = HudLayout::compute_local_scaled_with_displays(w2, HudLayout::PILL_HEIGHT, 1.0, 2);
+        assert_eq!(l2.display_btn_count, 2);
+        assert!(l2.btn_displays[0].2 < l2.btn_displays[1].0);
+        assert!(l2.btn_displays[1].2 < l2.btn_fullscreen.0);
+        let c0x = (l2.btn_displays[0].0 + l2.btn_displays[0].2) / 2;
+        let c0y = (l2.btn_displays[0].1 + l2.btn_displays[0].3) / 2;
+        let c1x = (l2.btn_displays[1].0 + l2.btn_displays[1].2) / 2;
+        let c1y = (l2.btn_displays[1].1 + l2.btn_displays[1].3) / 2;
+        assert_eq!(l2.hit_test_button(c0x, c0y), Some(HudButton::DisplaySlot(0)));
+        assert_eq!(l2.hit_test_button(c1x, c1y), Some(HudButton::DisplaySlot(1)));
+
+        // Paint signature changes when active display switches between virtual and physical
+        let mut state = sample_state();
+        state.set_displays(vec![phys.clone(), virt.clone()]);
+        let sig_virt = HudPaintSignature::from_state(&state);
+        assert_eq!(sig_virt.active_display_virtual, Some(true));
+
+        let mut phys_active = phys;
+        let mut virt_inactive = virt;
+        phys_active.is_active = true;
+        virt_inactive.is_active = false;
+        state.set_displays(vec![phys_active, virt_inactive]);
+        let sig_phys = HudPaintSignature::from_state(&state);
+        assert_eq!(sig_phys.active_display_virtual, Some(false));
+        assert_ne!(sig_virt, sig_phys);
     }
 }

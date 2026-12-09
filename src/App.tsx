@@ -61,6 +61,7 @@ import {
   setHostAutoPairSameTailnet,
   startHostService,
   stopHostService,
+  subscribeTrayQuickConnect,
   subscribeUpdateDownloadProgress,
   updateAppConfig,
   updateHostPrivacyPolicy,
@@ -681,6 +682,40 @@ export function App() {
     };
   }, []);
 
+  // Fast-poll Tailscale status every 1.5s while reconnecting on startup/upgrade
+  // (BackendState Starting/NoState or service TUN booting) so devices appear immediately.
+  const isNetworkReconnecting = Boolean(
+    tailscaleStatus &&
+      !tailscaleStatus.logged_in &&
+      !tailscaleStatus.needs_login &&
+      (tailscaleStatus.backend_state === "Starting" ||
+        tailscaleStatus.backend_state === "NoState")
+  );
+
+  useEffect(() => {
+    if (!isNetworkReconnecting) return;
+    let disposed = false;
+    let inFlight = false;
+    const timer = window.setInterval(async () => {
+      if (disposed || inFlight) return;
+      inFlight = true;
+      try {
+        const next = await getTailscaleStatus();
+        if (!disposed) {
+          setTailscaleStatus(next);
+        }
+      } catch {
+        // ignore transient boot polling errors
+      } finally {
+        inFlight = false;
+      }
+    }, 1500);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+    };
+  }, [isNetworkReconnecting]);
+
   // Countdown tick for Remote Shutdown / Reboot Undo Toast
   useEffect(() => {
     if (!powerUndoToast || powerUndoToast.cancelling) return;
@@ -858,17 +893,78 @@ export function App() {
         );
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        setConnectionError({
-          hostIp: ip,
-          hostName: peer.hostname,
-          message,
-        });
+        if (message.includes("已取消建立串流连接")) {
+          setConnectionError(null);
+          notify(`已取消连接 ${peer.hostname}`, "info");
+        } else {
+          setConnectionError({
+            hostIp: ip,
+            hostName: peer.hostname,
+            message,
+          });
+        }
       } finally {
         setConnectingIps((prev) => ({ ...prev, [ip]: false }));
       }
     },
     [getOptionsForPeer, notify]
   );
+
+  const handleConnectPeerRef = useRef(handleConnectPeer);
+  handleConnectPeerRef.current = handleConnectPeer;
+  const mergedTailscaleStatusRef = useRef<TailscaleStatus | null>(null);
+  mergedTailscaleStatusRef.current = mergedTailscaleStatus;
+  const pairedHostsRef = useRef<PairedHost[]>([]);
+  pairedHostsRef.current = pairedHosts;
+
+  // Handle "快速连接最近设备" clicks from the Windows system tray menu
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    let disposed = false;
+    subscribeTrayQuickConnect((hostIp) => {
+      if (disposed) return;
+      const existingPeer = mergedTailscaleStatusRef.current?.peers.find(
+        (p) => p.tailscale_ip.toLowerCase() === hostIp.toLowerCase()
+      );
+      if (existingPeer) {
+        void handleConnectPeerRef.current(existingPeer);
+        return;
+      }
+      const pairedMatch = pairedHostsRef.current.find(
+        (h) => h.host_ip.toLowerCase() === hostIp.toLowerCase()
+      );
+      const fallbackPeer: TailscalePeer = {
+        id: `tray-${hostIp}`,
+        hostname: pairedMatch?.host_name || hostIp,
+        dns_name: "",
+        tailscale_ip: hostIp,
+        os: "windows",
+        online: true,
+        connection_type: "unknown",
+        relay: null,
+        tailscale_rtt_ms: null,
+        is_self: false,
+        taildrop_capable: false,
+        paired: Boolean(pairedMatch),
+        last_seen: null,
+      };
+      void handleConnectPeerRef.current(fallbackPeer);
+    })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      if (unlisten) {
+        unlisten();
+      }
+    };
+  }, []);
 
   const handleDisconnectPeer = useCallback(
     async (hostIp: string) => {
@@ -1262,7 +1358,7 @@ export function App() {
       try {
         await installDownloadedUpdate({
           installerPath: downloadedUpdate.installer_path,
-          expectedSha256: updateCheck?.expected_sha256 ?? downloadedUpdate.sha256,
+          expectedSha256: updateCheck?.expected_sha256 ?? null,
           silent,
         });
         notify(

@@ -1449,6 +1449,33 @@ impl SessionCleanupReason {
     }
 }
 
+/// Determines whether it is safe to encode a synthetic obsidian placeholder frame.
+/// Once at least one real desktop frame has been captured (`has_real_frame == true`), we must
+/// NEVER inject `&placeholder_nv12` during transient `AccessLost`/reopen recovery or GPU->CPU
+/// fallback, because doing so causes visible mid-stream black frame flashes.
+pub fn should_encode_placeholder_keepalive(
+    has_real_frame: bool,
+    has_gpu_tex: bool,
+    has_cpu_nv12: bool,
+) -> bool {
+    !has_real_frame && !has_gpu_tex && !has_cpu_nv12
+}
+
+/// Maps an ENet control `service()` failure to the appropriate session cleanup reason:
+/// if a client peer was already connected, treat it as `ClientDisconnected` (honoring
+/// `lock_on_disconnect`); if no peer ever connected, treat it as `AbandonedBeforeConnect`.
+pub fn cleanup_reason_for_enet_error(ever_connected: bool) -> SessionCleanupReason {
+    if ever_connected {
+        SessionCleanupReason::ClientDisconnected
+    } else {
+        SessionCleanupReason::AbandonedBeforeConnect
+    }
+}
+
+/// Default timeout between HTTPS `/launch` and `RTSP SETUP` before an abandoned launch
+/// automatically restores VDA blackout, host audio privacy, and local input guard.
+pub const DEFAULT_LAUNCH_ABANDONMENT_TIMEOUT_SECS: u64 = 25;
+
 /// Manages the active streaming session (real ENet control + UDP video/audio pipelines + capture/encode/input).
 #[derive(Clone)]
 pub struct StreamingSessionManager {
@@ -1458,6 +1485,10 @@ pub struct StreamingSessionManager {
 
 struct ActiveStreamState {
     session_gen: u64,
+    launch_gen: u64,
+    launch_abandonment_timeout: Duration,
+    launch_watchdog_task: Option<tokio::task::JoinHandle<()>>,
+    simulate_enet_error: Arc<AtomicBool>,
     active_config: Option<StreamSessionConfig>,
     rtsp_session_id: String,
     client_video_addr: Option<SocketAddr>,
@@ -1490,6 +1521,12 @@ impl StreamingSessionManager {
         Self {
             inner: Arc::new(Mutex::new(ActiveStreamState {
                 session_gen: 0,
+                launch_gen: 0,
+                launch_abandonment_timeout: Duration::from_secs(
+                    DEFAULT_LAUNCH_ABANDONMENT_TIMEOUT_SECS,
+                ),
+                launch_watchdog_task: None,
+                simulate_enet_error: Arc::new(AtomicBool::new(false)),
                 active_config: None,
                 rtsp_session_id: "PRISMDESK01".to_string(),
                 client_video_addr: None,
@@ -1552,6 +1589,106 @@ impl StreamingSessionManager {
             .and_then(|g| g.active_config.as_ref().map(|c| (c.width, c.height, c.fps)))
     }
 
+    /// Returns a snapshot of the active `StreamSessionConfig` (used by `/resume` to preserve
+    /// resolution/FPS/app/HDR when query parameters are omitted).
+    pub fn active_session_config(&self) -> Option<StreamSessionConfig> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.active_config.clone())
+    }
+
+    /// Overrides the launch-to-RTSP abandonment watchdog timeout (used by automated tests).
+    pub fn set_launch_abandonment_timeout(&self, timeout: Duration) {
+        let mut guard = self.inner.lock().expect("stream mutex poisoned");
+        guard.launch_abandonment_timeout = timeout;
+    }
+
+    /// Signals the active ENet control loop to simulate an `enet_control.service()` error
+    /// (used by automated integration tests to verify teardown + stuck-key release).
+    pub fn trigger_simulated_enet_error_for_test(&self) {
+        let guard = self.inner.lock().expect("stream mutex poisoned");
+        guard.simulate_enet_error.store(true, Ordering::SeqCst);
+    }
+
+    /// Arms a launch-level abandonment watchdog immediately after `/launch` or `/resume`
+    /// activates privacy/VDA/audio/input-guard. Cancelled automatically when `RTSP SETUP`
+    /// binds transport (`ensure_transport_bound`) or when the session is stopped/replaced.
+    pub fn arm_launch_abandonment_watchdog(&self) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let mut guard = self.inner.lock().expect("stream mutex poisoned");
+        if let Some(prev) = guard.launch_watchdog_task.take() {
+            prev.abort();
+        }
+        let watch_launch_gen = guard.launch_gen;
+        let timeout = guard.launch_abandonment_timeout;
+        let mgr = self.clone();
+        let task = handle.spawn(async move {
+            tokio::time::sleep(timeout).await;
+            let still_abandoned = {
+                let g = mgr.inner.lock().expect("stream mutex poisoned");
+                g.launch_gen == watch_launch_gen
+                    && g.bound_ports.is_none()
+                    && g.active_config.is_some()
+            };
+            if still_abandoned {
+                mgr.logs.warn(
+                    "stream",
+                    format!(
+                        "No RTSP SETUP received within {}ms after /launch; auto-restoring displays/audio/input",
+                        timeout.as_millis()
+                    ),
+                );
+                mgr.stop_session_if_launch_gen_matches_async(
+                    watch_launch_gen,
+                    SessionCleanupReason::AbandonedBeforeConnect,
+                )
+                .await;
+            }
+        });
+        guard.launch_watchdog_task = Some(task);
+    }
+
+    async fn stop_session_if_launch_gen_matches_async(
+        &self,
+        expected_launch_gen: u64,
+        reason: SessionCleanupReason,
+    ) {
+        let handles = {
+            let mut guard = self.inner.lock().expect("stream mutex poisoned");
+            if guard.launch_gen != expected_launch_gen || guard.bound_ports.is_some() {
+                None
+            } else {
+                // Atomically check `launch_gen` / `bound_ports` and extract teardown handles
+                // under the same mutex lock (zero TOCTOU window against concurrent RTSP SETUP).
+                // Pass `abort_launch_watchdog = false` because this function runs inside the
+                // watchdog task itself and must not self-abort before `cleanup_hook` finishes.
+                Some(Self::take_teardown_handles_locked(&mut guard, true, false))
+            }
+        };
+        let Some((was_active, os_threads, async_tasks, cleanup_hook)) = handles else {
+            return;
+        };
+        for t in async_tasks {
+            let _ = tokio::time::timeout(Duration::from_millis(500), t).await;
+        }
+        if !os_threads.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || {
+                for h in os_threads {
+                    let _ = h.join();
+                }
+            })
+            .await;
+        }
+        if was_active {
+            if let Some(hook) = cleanup_hook {
+                let _ = tokio::task::spawn_blocking(move || hook(reason)).await;
+            }
+        }
+    }
+
     /// Updates the live DXGI capture target (e.g. during `/privacy?blackout=0|1`) so the video
     /// capture thread safely reopens Desktop Duplication on the switched monitor without crashing.
     pub fn update_capture_target(
@@ -1611,20 +1748,27 @@ impl StreamingSessionManager {
         Some(guard.telemetry.to_host_stream_telemetry())
     }
 
-    fn take_teardown_handles(
-        &self,
+    fn take_teardown_handles_locked(
+        guard: &mut ActiveStreamState,
         clear_config: bool,
+        abort_launch_watchdog: bool,
     ) -> (
         bool,
         Vec<std::thread::JoinHandle<()>>,
         Vec<tokio::task::JoinHandle<()>>,
         Option<Arc<dyn Fn(SessionCleanupReason) + Send + Sync>>,
     ) {
-        let mut guard = self.inner.lock().expect("stream mutex poisoned");
         let was_active = guard.running.load(Ordering::SeqCst)
             || guard.active_config.is_some()
             || guard.bound_ports.is_some();
         guard.session_gen = guard.session_gen.wrapping_add(1);
+        guard.launch_gen = guard.launch_gen.wrapping_add(1);
+        if let Some(wd) = guard.launch_watchdog_task.take() {
+            if abort_launch_watchdog {
+                wd.abort();
+            }
+        }
+        guard.simulate_enet_error.store(false, Ordering::SeqCst);
         if let Some(prev) = guard.shutdown_tx.take() {
             let _ = prev.send(true);
         }
@@ -1653,8 +1797,26 @@ impl StreamingSessionManager {
         (was_active, os_threads, async_tasks, cleanup_hook)
     }
 
+    fn take_teardown_handles(
+        &self,
+        clear_config: bool,
+    ) -> (
+        bool,
+        Vec<std::thread::JoinHandle<()>>,
+        Vec<tokio::task::JoinHandle<()>>,
+        Option<Arc<dyn Fn(SessionCleanupReason) + Send + Sync>>,
+    ) {
+        let mut guard = self.inner.lock().expect("stream mutex poisoned");
+        Self::take_teardown_handles_locked(&mut guard, clear_config, true)
+    }
+
     pub fn install_session_config(&self, mut config: StreamSessionConfig) {
         let mut guard = self.inner.lock().expect("stream mutex poisoned");
+        guard.launch_gen = guard.launch_gen.wrapping_add(1);
+        if let Some(wd) = guard.launch_watchdog_task.take() {
+            wd.abort();
+        }
+        guard.simulate_enet_error.store(false, Ordering::SeqCst);
         guard.telemetry = Arc::new(SessionTelemetry::default());
         config.inject_os_input = guard.default_inject_os_input && config.inject_os_input;
         config.enable_hardware_capture =
@@ -1850,6 +2012,7 @@ impl StreamingSessionManager {
             telemetry,
             observer,
             cleanup_hook,
+            simulate_enet_error_flag,
         ) = {
             let mut guard = self.inner.lock().expect("stream mutex poisoned");
             guard.session_gen = guard.session_gen.wrapping_add(1);
@@ -1866,6 +2029,7 @@ impl StreamingSessionManager {
             let (tx, rx) = watch::channel(false);
             guard.shutdown_tx = Some(tx);
             guard.running = Arc::new(AtomicBool::new(true));
+            guard.simulate_enet_error = Arc::new(AtomicBool::new(false));
             guard.idr_requested = Arc::new(AtomicBool::new(false));
             guard.desktop_switched = Arc::new(AtomicBool::new(false));
             guard.capture_reopen_requested = Arc::new(AtomicBool::new(false));
@@ -1888,6 +2052,7 @@ impl StreamingSessionManager {
                 guard.telemetry.clone(),
                 guard.input_observer.clone(),
                 guard.on_session_cleanup.clone(),
+                guard.simulate_enet_error.clone(),
             )
         };
 
@@ -1931,6 +2096,8 @@ impl StreamingSessionManager {
         let ctrl_telemetry = telemetry.clone();
         let ctrl_state_arc = self.inner.clone();
         let ctrl_cleanup_hook = cleanup_hook;
+        let ctrl_sim_enet_err = simulate_enet_error_flag;
+        let ctrl_default_inject_os = cfg.inject_os_input;
         let ctrl_handle = std::thread::Builder::new()
             .name("prismdesk-enet-control".to_string())
             .spawn(move || {
@@ -1941,66 +2108,117 @@ impl StreamingSessionManager {
 
                 let session_started_at = Instant::now();
                 let mut ever_connected = false;
+                let mut last_inject_os = ctrl_default_inject_os;
                 let mut first_input_logged = false;
                 let mut last_input_err_log: Option<Instant> = None;
                 let mut suppressed_input_errs: u64 = 0;
                 let mut last_decrypt_err_log: Option<Instant> = None;
                 let mut last_parse_err_log: Option<Instant> = None;
 
-                let trigger_auto_teardown = |reason_msg: &str, cleanup_reason: SessionCleanupReason| {
-                    ctrl_logs.info("control", reason_msg);
-                    let mut should_run_hook = false;
-                    let mut media_to_join = Vec::new();
-                    let mut tasks_to_abort = Vec::new();
-                    if let Ok(mut guard) = ctrl_state_arc.lock() {
-                        if guard.session_gen == session_gen {
-                            if let Some(tx) = guard.shutdown_tx.take() {
-                                let _ = tx.send(true);
+                let release_stuck_inputs =
+                    |inj: &mut Win32InputInjector, inject_os: bool| {
+                        let releases = if inject_os {
+                            inj.release_all_held()
+                        } else {
+                            inj.take_release_events()
+                        };
+                        if !releases.is_empty() {
+                            ctrl_logs.info(
+                                "input",
+                                format!(
+                                    "Released {} held key/mouse input(s) on session teardown",
+                                    releases.len()
+                                ),
+                            );
+                            if let Some(ref obs) = observer {
+                                for ev in releases {
+                                    obs(ev);
+                                }
                             }
-                            guard.running.store(false, Ordering::SeqCst);
-                            guard.bound_ports = None;
-                            guard.media_started = false;
-                            guard.video_tx = None;
-                            guard.audio_tx = None;
-                            guard.active_config = None;
-                            guard.client_video_addr = None;
-                            guard.client_audio_addr = None;
-                            media_to_join = std::mem::take(&mut guard.media_threads);
-                            tasks_to_abort = std::mem::take(&mut guard.async_tasks);
-                            should_run_hook = true;
                         }
-                    }
-                    // Strict teardown order: stop stream tasks & DXGI/WASAPI threads FIRST,
-                    // then run cleanup hook (displays -> audio -> input guard -> optional lock).
-                    for t in tasks_to_abort {
-                        t.abort();
-                    }
-                    for h in media_to_join {
-                        let _ = h.join();
-                    }
-                    if should_run_hook {
-                        if let Some(ref hook) = ctrl_cleanup_hook {
-                            hook(cleanup_reason);
+                    };
+
+                let trigger_auto_teardown =
+                    |inj: &mut Win32InputInjector,
+                     inject_os: bool,
+                     reason_msg: &str,
+                     cleanup_reason: SessionCleanupReason| {
+                        release_stuck_inputs(inj, inject_os);
+                        ctrl_logs.info("control", reason_msg);
+                        let mut should_run_hook = false;
+                        let mut media_to_join = Vec::new();
+                        let mut tasks_to_abort = Vec::new();
+                        if let Ok(mut guard) = ctrl_state_arc.lock() {
+                            if guard.session_gen == session_gen {
+                                if let Some(tx) = guard.shutdown_tx.take() {
+                                    let _ = tx.send(true);
+                                }
+                                guard.running.store(false, Ordering::SeqCst);
+                                guard.bound_ports = None;
+                                guard.media_started = false;
+                                guard.video_tx = None;
+                                guard.audio_tx = None;
+                                guard.active_config = None;
+                                guard.client_video_addr = None;
+                                guard.client_audio_addr = None;
+                                media_to_join = std::mem::take(&mut guard.media_threads);
+                                tasks_to_abort = std::mem::take(&mut guard.async_tasks);
+                                should_run_hook = true;
+                            }
                         }
-                    }
-                };
+                        // Strict teardown order: stop stream tasks & DXGI/WASAPI threads FIRST,
+                        // then run cleanup hook (displays -> audio -> input guard -> optional lock).
+                        for t in tasks_to_abort {
+                            t.abort();
+                        }
+                        for h in media_to_join {
+                            let _ = h.join();
+                        }
+                        if should_run_hook {
+                            if let Some(ref hook) = ctrl_cleanup_hook {
+                                hook(cleanup_reason);
+                            }
+                        }
+                    };
 
                 while ctrl_running.load(Ordering::Relaxed) {
                     if !ever_connected
                         && session_started_at.elapsed() >= Duration::from_secs(25)
                     {
                         trigger_auto_teardown(
+                            &mut injector,
+                            last_inject_os,
                             "No ENet control peer connected within 25s; tearing down abandoned session",
                             SessionCleanupReason::AbandonedBeforeConnect,
                         );
                         break;
                     }
 
-                    let ev = match enet_control.service(10) {
+                    let service_res = if ctrl_sim_enet_err.swap(false, Ordering::SeqCst) {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionReset,
+                            "simulated ENet control service error",
+                        ))
+                    } else {
+                        enet_control.service(10)
+                    };
+
+                    let ev = match service_res {
                         Ok(Some(ev)) => ev,
                         Ok(None) => continue,
                         Err(e) => {
-                            ctrl_logs.warn("control", format!("ENet control service error: {e}"));
+                            ctrl_telemetry
+                                .enet_peer_connected
+                                .store(false, Ordering::Release);
+                            let reason = cleanup_reason_for_enet_error(ever_connected);
+                            trigger_auto_teardown(
+                                &mut injector,
+                                last_inject_os,
+                                &format!(
+                                    "ENet control service error: {e}; tearing down active session ({reason:?})"
+                                ),
+                                reason,
+                            );
                             break;
                         }
                     };
@@ -2042,6 +2260,8 @@ impl StreamingSessionManager {
                                 .enet_peer_connected
                                 .store(false, Ordering::Release);
                             trigger_auto_teardown(
+                                &mut injector,
+                                last_inject_os,
                                 &format!(
                                     "ENet control peer {peer_id} disconnected ({peer_addr}); stopping active stream session"
                                 ),
@@ -2141,6 +2361,7 @@ impl StreamingSessionManager {
                                         if let Some(ref obs) = observer {
                                             obs(input_ev);
                                         }
+                                        last_inject_os = inject_os;
                                         if inject_os {
                                             let bounds = ctrl_monitor_bounds
                                                 .lock()
@@ -2172,6 +2393,10 @@ impl StreamingSessionManager {
                                                     suppressed_input_errs += 1;
                                                 }
                                             }
+                                        } else {
+                                            // Still track pressed keys/buttons in non-OS test mode
+                                            // so teardown releases are observable & verified.
+                                            injector.record_event_state(input_ev);
                                         }
                                     } else if msg.payload.len() >= 8 {
                                         let magic = u32::from_le_bytes([
@@ -2216,6 +2441,9 @@ impl StreamingSessionManager {
                         }
                     }
                 }
+                // Always release any remaining held keys/mouse buttons when the control loop exits
+                // (e.g. external /cancel, RTSP TEARDOWN, or ServiceStopping).
+                release_stuck_inputs(&mut injector, last_inject_os);
             })
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
 
@@ -2411,6 +2639,12 @@ impl StreamingSessionManager {
 
         {
             let mut guard = self.inner.lock().expect("stream mutex poisoned");
+            // Hand off launch-level abandonment watchdog to the ENet control thread now that
+            // transport sockets and ENet server are bound and running.
+            guard.launch_gen = guard.launch_gen.wrapping_add(1);
+            if let Some(wd) = guard.launch_watchdog_task.take() {
+                wd.abort();
+            }
             guard.control_thread = Some(ctrl_handle);
             guard.media_threads.push(vid_tx_handle);
             guard.async_tasks.push(vid_ping_task);
@@ -3019,6 +3253,31 @@ impl StreamingSessionManager {
                         }
 
                         if let Some(ref mut enc) = encoder {
+                            #[cfg(windows)]
+                            let has_gpu_tex = !gpu_path_failed
+                                && enc.is_d3d11_zero_copy()
+                                && last_gpu_nv12.is_some();
+                            #[cfg(not(windows))]
+                            let has_gpu_tex = false;
+                            let has_cpu_nv12 =
+                                has_real_frame && nv12_scratch.len() == placeholder_nv12.len();
+
+                            // Never inject obsidian black `&placeholder_nv12` frames once at least
+                            // one real desktop frame has been captured (prevents black-frame flashes
+                            // during transient DXGI AccessLost / display-switch recovery).
+                            if should_encode
+                                && !should_drain_only
+                                && !has_gpu_tex
+                                && !has_cpu_nv12
+                                && !should_encode_placeholder_keepalive(
+                                    has_real_frame,
+                                    has_gpu_tex,
+                                    has_cpu_nv12,
+                                )
+                            {
+                                continue;
+                            }
+
                             let first_after_peer = !peer_seen_live;
                             peer_seen_live = true;
 
@@ -3053,7 +3312,7 @@ impl StreamingSessionManager {
                                 enc.drain_ready_outputs(Duration::from_millis(4))
                             } else {
                                 #[cfg(windows)]
-                                let gpu_tex_opt = if !gpu_path_failed && enc.is_d3d11_zero_copy() {
+                                let gpu_tex_opt = if has_gpu_tex {
                                     last_gpu_nv12.as_ref()
                                 } else {
                                     None
@@ -3075,37 +3334,51 @@ impl StreamingSessionManager {
                                                 vid_telemetry
                                                     .d3d11_zero_copy
                                                     .store(false, Ordering::Relaxed);
-                                                let nv12_ref: &[u8] = if has_real_frame
-                                                    && nv12_scratch.len() == placeholder_nv12.len()
-                                                {
-                                                    nv12_scratch.as_slice()
+                                                if has_cpu_nv12 {
+                                                    enc.encode_nv12_all(
+                                                        nv12_scratch.as_slice(),
+                                                        pts_100ns,
+                                                    )
+                                                } else if should_encode_placeholder_keepalive(
+                                                    has_real_frame,
+                                                    false,
+                                                    false,
+                                                ) {
+                                                    enc.encode_nv12_all(
+                                                        &placeholder_nv12,
+                                                        pts_100ns,
+                                                    )
                                                 } else {
-                                                    &placeholder_nv12
-                                                };
-                                                enc.encode_nv12_all(nv12_ref, pts_100ns)
+                                                    force_idr_immediate = true;
+                                                    Ok(Vec::new())
+                                                }
                                             }
                                         }
+                                    } else if has_cpu_nv12 {
+                                        enc.encode_nv12_all(nv12_scratch.as_slice(), pts_100ns)
+                                    } else if should_encode_placeholder_keepalive(
+                                        has_real_frame,
+                                        false,
+                                        false,
+                                    ) {
+                                        enc.encode_nv12_all(&placeholder_nv12, pts_100ns)
                                     } else {
-                                        let nv12_ref: &[u8] = if has_real_frame
-                                            && nv12_scratch.len() == placeholder_nv12.len()
-                                        {
-                                            nv12_scratch.as_slice()
-                                        } else {
-                                            &placeholder_nv12
-                                        };
-                                        enc.encode_nv12_all(nv12_ref, pts_100ns)
+                                        Ok(Vec::new())
                                     }
                                 }
                                 #[cfg(not(windows))]
                                 {
-                                    let nv12_ref: &[u8] = if has_real_frame
-                                        && nv12_scratch.len() == placeholder_nv12.len()
-                                    {
-                                        nv12_scratch.as_slice()
+                                    if has_cpu_nv12 {
+                                        enc.encode_nv12_all(nv12_scratch.as_slice(), pts_100ns)
+                                    } else if should_encode_placeholder_keepalive(
+                                        has_real_frame,
+                                        false,
+                                        false,
+                                    ) {
+                                        enc.encode_nv12_all(&placeholder_nv12, pts_100ns)
                                     } else {
-                                        &placeholder_nv12
-                                    };
-                                    enc.encode_nv12_all(nv12_ref, pts_100ns)
+                                        Ok(Vec::new())
+                                    }
                                 }
                             };
 
@@ -3963,6 +4236,172 @@ mod tests {
         assert_eq!(
             pacer.on_static_tick(t_active + Duration::from_millis(25), start, true, 0),
             StaticStepAction::EncodeKeepalive
+        );
+    }
+
+    #[test]
+    fn placeholder_keepalive_is_never_encoded_after_real_frame_and_enet_error_reason_maps_cleanly() {
+        // Before any real desktop frame has ever arrived, placeholder keepalive is allowed.
+        assert!(should_encode_placeholder_keepalive(false, false, false));
+        // Once a real frame has been captured, placeholder MUST NEVER be injected even when
+        // both GPU texture and CPU NV12 scratch are temporarily unavailable (e.g. AccessLost recovery).
+        assert!(!should_encode_placeholder_keepalive(true, false, false));
+        assert!(!should_encode_placeholder_keepalive(true, true, false));
+        assert!(!should_encode_placeholder_keepalive(true, false, true));
+        assert!(!should_encode_placeholder_keepalive(false, true, false));
+        assert!(!should_encode_placeholder_keepalive(false, false, true));
+
+        assert_eq!(
+            cleanup_reason_for_enet_error(true),
+            SessionCleanupReason::ClientDisconnected
+        );
+        assert_eq!(
+            cleanup_reason_for_enet_error(false),
+            SessionCleanupReason::AbandonedBeforeConnect
+        );
+    }
+
+    #[tokio::test]
+    async fn enet_service_error_triggers_auto_teardown_and_releases_stuck_keys_and_buttons() {
+        let logs = HostLogRing::new(64, None);
+        let sessions = StreamingSessionManager::new(logs);
+
+        let observed: Arc<Mutex<Vec<InputEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let observed_cb = observed.clone();
+        sessions.configure_test_hooks(
+            false,
+            false,
+            Some(Arc::new(move |ev| {
+                observed_cb.lock().unwrap().push(ev);
+            })),
+        );
+
+        let cleanup_reasons: Arc<Mutex<Vec<SessionCleanupReason>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let reasons_cb = cleanup_reasons.clone();
+        sessions.set_cleanup_hook(Arc::new(move |reason| {
+            reasons_cb.lock().unwrap().push(reason);
+        }));
+
+        let mut cfg = StreamSessionConfig::default();
+        cfg.video_port = 0;
+        cfg.control_port = 0;
+        cfg.audio_port = 0;
+        cfg.control_encryption_v2 = false;
+        sessions.install_session_config(cfg);
+
+        let (_vp, cport, _ap) = sessions.ensure_transport_bound().await.unwrap();
+
+        // Connect a real ENet control peer, press LControl + Left Mouse Button without releasing
+        let client_task = tokio::task::spawn_blocking(move || {
+            let mut client = EnetServer::create_client(CTRL_CHANNEL_COUNT).unwrap();
+            let peer_id = client
+                .connect_ipv4("127.0.0.1", cport, CTRL_CHANNEL_COUNT, 0)
+                .unwrap();
+            let mut connected = false;
+            for _ in 0..200 {
+                if let Some(EnetEvent::Connect { .. }) = client.service(10).unwrap() {
+                    connected = true;
+                    break;
+                }
+            }
+            assert!(connected, "ENet control test client should connect");
+
+            // Build plaintext V1 control packet: [ptype: u16 LE, payload...]
+            let build_input_pkt = |payload: &[u8]| -> Vec<u8> {
+                let mut pkt = Vec::with_capacity(2 + payload.len());
+                pkt.extend_from_slice(&CTL_PTYPE_INPUT_GEN7.to_le_bytes());
+                pkt.extend_from_slice(payload);
+                pkt
+            };
+
+            // KeyDown LControl (VK 0xA2): len(BE 10) + magic(LE 0x03) + flags(0) + keyCode(LE 0xA2) + mod(0) + zero(2)
+            let mut key_down = Vec::with_capacity(14);
+            key_down.extend_from_slice(&10u32.to_be_bytes());
+            key_down.extend_from_slice(&KEY_DOWN_EVENT_MAGIC.to_le_bytes());
+            key_down.push(0);
+            key_down.extend_from_slice(&0x00A2u16.to_le_bytes());
+            key_down.push(0);
+            key_down.extend_from_slice(&[0, 0]);
+
+            // MouseButtonDown Left (button=1): len(BE 5) + magic(LE 0x08) + button(1)
+            let mut btn_down = Vec::with_capacity(9);
+            btn_down.extend_from_slice(&5u32.to_be_bytes());
+            btn_down.extend_from_slice(&MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5.to_le_bytes());
+            btn_down.push(1);
+
+            client
+                .send(peer_id, 0, &build_input_pkt(&key_down), true)
+                .unwrap();
+            client
+                .send(peer_id, 0, &build_input_pkt(&btn_down), true)
+                .unwrap();
+            client.flush();
+
+            // Pump briefly so reliable packets are ACKed by server
+            for _ in 0..20 {
+                let _ = client.service(10);
+            }
+            // Keep client alive until server triggers simulated ENet error
+            client
+        });
+
+        let _enet_client = client_task.await.unwrap();
+
+        // Wait until both press events are observed by host
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if observed.lock().unwrap().len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            observed.lock().unwrap().contains(&InputEvent::Key {
+                vk_code: 0xA2,
+                pressed: true
+            }),
+            "expected KeyDown LControl to be observed"
+        );
+        assert!(
+            observed.lock().unwrap().contains(&InputEvent::MouseButton {
+                button: MouseButton::Left,
+                pressed: true
+            }),
+            "expected MouseButtonDown Left to be observed"
+        );
+
+        // Simulate an ENet control `service()` error mid-session!
+        sessions.trigger_simulated_enet_error_for_test();
+
+        let teardown_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < teardown_deadline {
+            if !cleanup_reasons.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // Verify trigger_auto_teardown ran with ClientDisconnected AND released both stuck inputs!
+        assert_eq!(
+            cleanup_reasons.lock().unwrap().as_slice(),
+            &[SessionCleanupReason::ClientDisconnected]
+        );
+        assert_eq!(sessions.active_client_count(), 0);
+        let all_events = observed.lock().unwrap().clone();
+        assert!(
+            all_events.contains(&InputEvent::Key {
+                vk_code: 0xA2,
+                pressed: false
+            }),
+            "stuck LControl key must be auto-released on ENet error teardown; got {all_events:?}"
+        );
+        assert!(
+            all_events.contains(&InputEvent::MouseButton {
+                button: MouseButton::Left,
+                pressed: false
+            }),
+            "stuck Left mouse button must be auto-released on ENet error teardown; got {all_events:?}"
         );
     }
 }

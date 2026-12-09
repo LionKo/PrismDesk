@@ -168,8 +168,9 @@ mod windows_impl {
         }
 
         fn graceful_stop_then_terminate(&self, pipe_name: &str, timeout_ms: u32) {
-            // Best-effort graceful stop over Named Pipe so the worker can stop listeners and
-            // restore physical displays before process termination.
+            // Best-effort graceful stop over Named Pipe so the worker can stop listeners,
+            // restore physical displays, and gracefully shut down prismdesk-net --tun
+            // (flushing Wintun/NRPT/tailscaled.state) before process termination.
             let _ = crate::ipc::send_ipc_request_sync(
                 pipe_name,
                 crate::ipc::IpcRequest::StopStreamingHost,
@@ -178,6 +179,17 @@ mod windows_impl {
                 pipe_name,
                 crate::ipc::IpcRequest::RestorePhysicalDisplays,
             );
+            let tun_stopped_via_worker = crate::ipc::send_ipc_request_sync(
+                pipe_name,
+                crate::ipc::IpcRequest::ShutdownEmbeddedTun,
+            )
+            .is_ok();
+            if !tun_stopped_via_worker {
+                // Fallback directly over \\.\pipe\PrismDeskNetIPC in case the worker IPC pipe
+                // was already down, so prismdesk-net --tun still flushes state cleanly before
+                // Job Object / TerminateProcess kills it.
+                crate::net_tun::shutdown_existing_net_ipc_daemon();
+            }
             unsafe {
                 let _ = TerminateProcess(self.process.raw(), 0);
                 let _ = WaitForSingleObject(self.process.raw(), timeout_ms);

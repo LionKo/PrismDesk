@@ -60,6 +60,25 @@ type WintunEngineConfig struct {
 	Logf        logger.Logf
 }
 
+func wintunLocalBackendLoginFlags() controlclient.LoginFlags {
+	// LocalBackendStartKeyOSNeutral ensures Windows profileManager loads
+	// ipn.CurrentProfileStateKey ("_current-profile") on restart/upgrade —
+	// matching tsnet.Server (tailscale/tailscale#6973) and recovering existing
+	// credentials seamlessly across version updates and reboots.
+	return controlclient.LoginDefault | controlclient.LocalBackendStartKeyOSNeutral
+}
+
+func buildWintunInitialPrefs(cfg WintunEngineConfig) *ipn.Prefs {
+	prefs := ipn.NewPrefs()
+	prefs.Hostname = cfg.Hostname
+	prefs.WantRunning = true
+	prefs.ForceDaemon = true
+	prefs.ControlURL = cfg.ControlURL
+	prefs.CorpDNS = true
+	prefs.RouteAll = true
+	return prefs
+}
+
 func StartWintunEngine(cfg WintunEngineConfig) (*WintunEngine, error) {
 	capable, blockedReason, _ := CheckTunPrerequisites()
 	if !capable {
@@ -86,7 +105,8 @@ func StartWintunEngine(cfg WintunEngineConfig) (*WintunEngine, error) {
 	}
 	sys.Set(netMon)
 
-	dialer := &tsdial.Dialer{Logf: logf}
+	dialer := tsdial.NewDialer(netMon)
+	dialer.Logf = logf
 	dialer.SetBus(sys.Bus.Get())
 	sys.Set(dialer)
 
@@ -97,6 +117,7 @@ func StartWintunEngine(cfg WintunEngineConfig) (*WintunEngine, error) {
 		sys.Bus.Get().Close()
 		return nil, fmt.Errorf("创建 Wintun 虚拟网卡 %q 失败: %w", adapterName, err)
 	}
+	dialer.SetTUNName(devName)
 
 	r, err := router.New(logf, dev, netMon, sys.HealthTracker.Get(), sys.Bus.Get())
 	if err != nil {
@@ -168,7 +189,7 @@ func StartWintunEngine(cfg WintunEngineConfig) (*WintunEngine, error) {
 	}
 
 	var logID logid.PublicID
-	lb, err := ipnlocal.NewLocalBackend(logf, logID, sys, controlclient.LoginDefault)
+	lb, err := ipnlocal.NewLocalBackend(logf, logID, sys, wintunLocalBackendLoginFlags())
 	if err != nil {
 		eng.Close()
 		_ = dnsCfg.Close()
@@ -180,12 +201,7 @@ func StartWintunEngine(cfg WintunEngineConfig) (*WintunEngine, error) {
 	}
 	lb.SetVarRoot(cfg.StateDir)
 
-	prefs := ipn.NewPrefs()
-	prefs.Hostname = cfg.Hostname
-	prefs.WantRunning = true
-	prefs.ControlURL = cfg.ControlURL
-	prefs.CorpDNS = true
-	prefs.RouteAll = true
+	prefs := buildWintunInitialPrefs(cfg)
 
 	if err := lb.Start(ipn.Options{
 		UpdatePrefs: prefs,

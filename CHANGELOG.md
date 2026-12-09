@@ -4,6 +4,21 @@
 
 ---
 
+## [v0.1.9] — 2026-12-09
+
+### 新增
+- **UU 远程风格多屏直切栏与虚/实屏直观区分 (`core-host/src/capture.rs`, `nvhttp.rs`, `core-client/src/hud.rs`, `window.rs`, `session.rs`, `input.rs`)**：
+  - **精准识别独立显卡托管的虚拟屏与真实显示器型号**：联合 GDI `EnumDisplayDevicesW` 与 CCD `QueryDisplayConfig` 读取真实适配器名、PnP ID 与 EDID 型号（如 `PrismDesk2K`、`DELL U2414H`），彻底修复 SudoVDA 绑定独显渲染时被误判为普通物理屏的问题；`/prismdesk/displays` 按桌面左右空间顺序稳定编号并自动回填当前 `active_output`。
+  - **顶部 HUD 一键直切多屏标签**：2~3 块屏时在顶部悬浮条直接平铺可点击切屏标签（如 `物理1` | `虚拟2`），虚拟屏使用青色高亮+圆点、物理屏使用琥珀色高亮+圆点，一眼分辨当前屏幕类型；单屏时直接展示 `虚拟屏` / `物理屏` 状态徽章，折叠拉条同步保留虚/实屏提示点，串流窗口标题栏同步显示当前屏幕型号与分辨率。
+  - **显示器详情弹窗、热键与自动刷新**：点击当前激活屏（或 4 屏及以上）弹出完整型号/分辨率/位置菜单与「刷新显示器列表」；新增 **`Ctrl + Alt + Shift + N`** 循环切屏与 **`Ctrl + Alt + Shift + 1~4`** 直达指定屏幕；开关隐私黑屏后自动刷新远端屏幕拓扑。
+
+### 修复与优化
+- **三缓冲无撕裂 DXGI 呈现与 D3D11VA 防闪烁加固 (`core-client/src/decoder.rs`, `window.rs`)**：采用三缓冲 Flip-Discard SwapChain、严格配对等待句柄及 D3D11VA 解码纹理独立复制，消除 Windows 11 MPO / VRR 场景下偶发闪烁。
+- **WASAPI 音频输出热插拔自动恢复 (`core-client/src/audio.rs`)**：检测 `AUDCLNT_E_DEVICE_INVALIDATED` 后按节流冷却自动重建默认播放设备，切换耳机/扬声器不断音。
+- **内嵌网络与安装包升级稳定性加固 (`core-host/src/net_tun.rs`, `src-tauri/src/network.rs`, `updater.rs`, `installer/prismdesk.nsi`)**：强化服务托管 Wintun 隧道、升级时安全停服与锁文件回退及图标自动刷新。
+
+---
+
 ## [v0.1.8] — 2026-12-08
 
 ### 修复

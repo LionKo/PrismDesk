@@ -63,6 +63,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
       tailscaleStatus?.running &&
       tailscaleStatus?.logged_in
   );
+  const tsReconnecting = Boolean(
+    tailscaleStatus &&
+      !tailscaleStatus.logged_in &&
+      !tailscaleStatus.needs_login &&
+      (tailscaleStatus.backend_state === "Starting" ||
+        tailscaleStatus.backend_state === "NoState")
+  );
   const selfIp = tailscaleStatus?.self_node?.tailscale_ip ?? null;
   const diagOverall = preflightReport?.overall ?? null;
   const activeProvider = tailscaleStatus?.active_provider ?? "embedded_tsnet";
@@ -274,6 +281,24 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 {tailscaleStatus?.account_email ?? selfIp}
               </div>
             )}
+          </button>
+        ) : tsReconnecting ? (
+          <button
+            type="button"
+            onClick={onOpenTailscaleLogin}
+            className="flex w-full items-center justify-between rounded-xl border border-blue-200/80 bg-blue-50/70 px-3 py-2.5 text-left transition hover:bg-blue-100/70 dark:border-blue-500/25 dark:bg-blue-500/10 dark:hover:bg-blue-500/15"
+          >
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5">
+                <RefreshCw className="h-3 w-3 animate-spin text-blue-600 dark:text-blue-400" />
+                <span className="text-[11px] font-semibold text-blue-800 dark:text-blue-300">
+                  正在恢复连接…
+                </span>
+              </div>
+              <p className="mt-0.5 truncate text-[10px] text-blue-700/80 dark:text-blue-400/80">
+                点击打开登录 / 网络设置
+              </p>
+            </div>
           </button>
         ) : (
           <button

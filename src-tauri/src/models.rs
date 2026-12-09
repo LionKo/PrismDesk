@@ -115,6 +115,10 @@ pub struct TailscaleStatus {
     pub tun_blocked_reason: Option<String>,
     #[serde(default)]
     pub system_tailscale_service_running: bool,
+    #[serde(default)]
+    pub backend_state: Option<String>,
+    #[serde(default)]
+    pub needs_login: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

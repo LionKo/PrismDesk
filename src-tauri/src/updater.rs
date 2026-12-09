@@ -224,6 +224,37 @@ pub fn apply_mirror_prefix(download_url: &str, channel_url: Option<&str>) -> Str
     format!("{}{}", prefix, download_url)
 }
 
+pub fn is_github_token_eligible_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    matches!(parsed.host_str(), Some("github.com") | Some("api.github.com"))
+}
+
+pub fn require_expected_sha256(expected_sha256: Option<&str>) -> Result<String, String> {
+    expected_sha256
+        .and_then(parse_sha256_digest)
+        .ok_or_else(|| {
+            "安全拦截：缺少有效的安装包 SHA-256 校验值，已拒绝下载或执行提权安装。请重新检查更新或前往 Release 页面手动下载校验。"
+                .to_string()
+        })
+}
+
+pub fn require_verified_installer_sha256(
+    path: &Path,
+    expected_sha256: Option<&str>,
+) -> Result<String, String> {
+    let expected = require_expected_sha256(expected_sha256)?;
+    let (actual, _) = compute_file_sha256(path)?;
+    if !actual.eq_ignore_ascii_case(&expected) {
+        return Err("安装前二次 SHA-256 校验失败，已中止更新执行".to_string());
+    }
+    Ok(actual)
+}
+
 pub fn validate_remote_url(url: &str) -> Result<(), String> {
     let trimmed = url.trim();
     if trimmed.starts_with("https://") {
@@ -395,7 +426,7 @@ async fn check_via_custom_manifest(
     let client = build_http_client(20, true)?;
     let mut req = client.get(manifest_url).header(ACCEPT, "application/json");
     if let Some(tok) = token {
-        if manifest_url.contains("github") {
+        if is_github_token_eligible_url(manifest_url) {
             req = req.header(AUTHORIZATION, format!("Bearer {}", tok));
         }
     }
@@ -450,6 +481,11 @@ async fn check_via_custom_manifest(
     })
 }
 
+pub fn parse_sha256_from_latest_json(json_text: &str) -> Option<String> {
+    let manifest = serde_json::from_str::<CustomUpdateManifest>(json_text).ok()?;
+    manifest.sha256.as_deref().and_then(parse_sha256_digest)
+}
+
 async fn fetch_sha256_sums_text(
     client: &reqwest::Client,
     asset: &GitHubReleaseAsset,
@@ -457,10 +493,15 @@ async fn fetch_sha256_sums_text(
     channel_url: Option<&str>,
 ) -> Option<String> {
     let req = if let (Some(tok), Some(api_url)) = (token, asset.url.as_deref()) {
-        client
-            .get(api_url)
-            .header(ACCEPT, "application/octet-stream")
-            .header(AUTHORIZATION, format!("Bearer {}", tok))
+        if is_github_token_eligible_url(api_url) {
+            client
+                .get(api_url)
+                .header(ACCEPT, "application/octet-stream")
+                .header(AUTHORIZATION, format!("Bearer {}", tok))
+        } else {
+            let dl = apply_mirror_prefix(&asset.browser_download_url, channel_url);
+            client.get(dl)
+        }
     } else {
         let dl = apply_mirror_prefix(&asset.browser_download_url, channel_url);
         client.get(dl)
@@ -658,6 +699,16 @@ async fn check_via_github_api(
         }
     }
 
+    if expected_sha256.is_none() {
+        if let Some(manifest_asset) = find_asset_by_name(&release.assets, "latest.json") {
+            if let Some(manifest_text) =
+                fetch_sha256_sums_text(&client, manifest_asset, token, channel_url).await
+            {
+                expected_sha256 = parse_sha256_from_latest_json(&manifest_text);
+            }
+        }
+    }
+
     let download_url = installer.map(|a| {
         if token.is_some() {
             a.browser_download_url.clone()
@@ -805,9 +856,7 @@ pub async fn download_update(
     let _active_guard = DownloadActiveGuard;
     DOWNLOAD_CANCELLED.store(false, Ordering::Release);
 
-    let expected_norm = expected_sha256
-        .as_deref()
-        .and_then(parse_sha256_digest);
+    let expected_norm = require_expected_sha256(expected_sha256.as_deref())?;
 
     let cache_dir = updates_cache_dir();
     fs::create_dir_all(&cache_dir)
@@ -818,9 +867,8 @@ pub async fn download_update(
 
     // Reuse already-downloaded verified installer if present
     if final_path.exists() {
-        if let Some(ref expected) = expected_norm {
-            if let Ok((existing_hash, existing_size)) = compute_file_sha256(&final_path) {
-                if existing_hash.eq_ignore_ascii_case(expected) && existing_size > 0 {
+        if let Ok((existing_hash, existing_size)) = compute_file_sha256(&final_path) {
+            if existing_hash.eq_ignore_ascii_case(&expected_norm) && existing_size > 0 {
                     let _ = app.emit(
                         UPDATE_PROGRESS_EVENT,
                         UpdateDownloadProgress {
@@ -850,7 +898,6 @@ pub async fn download_update(
                         sha256_verified: true,
                         reused_cached: true,
                     });
-                }
             }
         }
     }
@@ -882,7 +929,7 @@ pub async fn download_update(
         USER_AGENT,
         format!("PrismDesk/{}", current_app_version()),
     );
-    if use_api_asset {
+    if use_api_asset && is_github_token_eligible_url(&effective_url) {
         if let Some(ref tok) = token {
             req = req
                 .header(ACCEPT, "application/octet-stream")
@@ -988,24 +1035,20 @@ pub async fn download_update(
     );
 
     let actual_sha256 = hex::encode(hasher.finalize());
-    let sha256_verified = if let Some(ref expected) = expected_norm {
-        if !actual_sha256.eq_ignore_ascii_case(expected) {
-            let _ = fs::remove_file(&part_path);
-            logger::log_entry(
-                LogLevel::Error,
-                LogComponent::App,
-                "prismdesk::updater",
-                format!(
-                    "安装包 {} SHA-256 校验失败（期望={}，实际={}），已删除损坏文件",
-                    installer_name, expected, actual_sha256
-                ),
-            );
-            return Err("安装包 SHA-256 完整性校验失败，文件可能已损坏，请重试下载。".to_string());
-        }
-        true
-    } else {
-        false
-    };
+    if !actual_sha256.eq_ignore_ascii_case(&expected_norm) {
+        let _ = fs::remove_file(&part_path);
+        logger::log_entry(
+            LogLevel::Error,
+            LogComponent::App,
+            "prismdesk::updater",
+            format!(
+                "安装包 {} SHA-256 校验失败（期望={}，实际={}），已删除损坏文件",
+                installer_name, expected_norm, actual_sha256
+            ),
+        );
+        return Err("安装包 SHA-256 完整性校验失败，文件可能已损坏，请重试下载。".to_string());
+    }
+    let sha256_verified = true;
 
     if final_path.exists() {
         let _ = fs::remove_file(&final_path);
@@ -1120,12 +1163,7 @@ pub fn install_downloaded_update(
 ) -> Result<bool, String> {
     let safe_path = ensure_path_inside_updates_dir(Path::new(&installer_path))?;
 
-    if let Some(expected) = expected_sha256.as_deref().and_then(parse_sha256_digest) {
-        let (actual, _) = compute_file_sha256(&safe_path)?;
-        if !actual.eq_ignore_ascii_case(&expected) {
-            return Err("安装前二次 SHA-256 校验失败，已中止更新执行".to_string());
-        }
-    }
+    require_verified_installer_sha256(&safe_path, expected_sha256.as_deref())?;
 
     let silent_mode = silent.unwrap_or(true);
     let args = if silent_mode {
@@ -1321,5 +1359,66 @@ b9b9bbc3b3b9b0e7944c76383fcf444fae11b0926fdaec65212ff44ea45a9547  PrismDeskServi
         assert_eq!(info.version, env!("CARGO_PKG_VERSION"));
         assert_eq!(info.tag, format!("v{}", env!("CARGO_PKG_VERSION")));
         assert_eq!(info.product_name, "PrismDesk");
+    }
+
+    #[test]
+    fn github_token_attached_only_for_exact_github_https_hosts() {
+        assert!(is_github_token_eligible_url(
+            "https://api.github.com/repos/LionKo/PrismDesk/releases/latest"
+        ));
+        assert!(is_github_token_eligible_url(
+            "https://github.com/LionKo/PrismDesk/releases/download/v0.1.8/latest.json"
+        ));
+        assert!(!is_github_token_eligible_url(
+            "http://api.github.com/repos/LionKo/PrismDesk/releases/latest"
+        ));
+        assert!(!is_github_token_eligible_url(
+            "https://proxy.example.com/https://github.com/LionKo/PrismDesk/latest.json"
+        ));
+        assert!(!is_github_token_eligible_url(
+            "https://evil-github.com/latest.json"
+        ));
+        assert!(!is_github_token_eligible_url(
+            "https://github.com.evil.org/latest.json"
+        ));
+    }
+
+    #[test]
+    fn installer_sha256_verification_rejects_missing_or_mismatched_digests() {
+        let tmp = std::env::temp_dir().join(format!(
+            "prismdesk-updater-require-sha-{}.exe",
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        fs::write(&tmp, b"fake-installer-bytes").expect("write tmp");
+        let good = hex::encode(Sha256::digest(b"fake-installer-bytes"));
+
+        assert!(require_verified_installer_sha256(&tmp, None).is_err());
+        assert!(require_verified_installer_sha256(&tmp, Some("not-a-sha")).is_err());
+        assert!(require_verified_installer_sha256(
+            &tmp,
+            Some("0000000000000000000000000000000000000000000000000000000000000000")
+        )
+        .is_err());
+        assert_eq!(
+            require_verified_installer_sha256(&tmp, Some(&good)).unwrap(),
+            good
+        );
+        assert_eq!(
+            require_verified_installer_sha256(&tmp, Some(&format!("sha256:{good}"))).unwrap(),
+            good
+        );
+        assert!(require_expected_sha256(None).is_err());
+        assert_eq!(
+            parse_sha256_from_latest_json(&format!(
+                r#"{{"version":"0.1.9","sha256":"sha256:{good}"}}"#
+            )),
+            Some(good)
+        );
+        assert_eq!(
+            parse_sha256_from_latest_json(r#"{"version":"0.1.9"}"#),
+            None
+        );
+
+        let _ = fs::remove_file(&tmp);
     }
 }

@@ -521,7 +521,7 @@ dependencies = [
 
 [[package]]
 name = "core-opus"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "cc",
 ]
@@ -2778,7 +2778,7 @@ checksum = "925383efa346730478fb4838dbe9137d2a47675ad789c546d150a6e1dd4ab31c"
 
 [[package]]
 name = "prismdesk"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "chrono",
  "dirs 5.0.1",
@@ -2801,7 +2801,7 @@ dependencies = [
 
 [[package]]
 name = "prismdesk-client"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "aes",
  "cc",
@@ -2825,7 +2825,7 @@ dependencies = [
 
 [[package]]
 name = "prismdesk-host"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "aes",
  "cbc",

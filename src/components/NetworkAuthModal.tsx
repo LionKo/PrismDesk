@@ -1,22 +1,15 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   Check,
-  CheckCircle2,
-  Cloud,
   Copy,
   ExternalLink,
-  Globe,
-  HardDrive,
   KeyRound,
   Loader2,
   LogIn,
   LogOut,
   Plus,
   RefreshCw,
-  Server,
-  ShieldCheck,
   Trash2,
-  Wifi,
   X,
 } from "lucide-react";
 import type {
@@ -60,6 +53,13 @@ function providerToTab(mode?: NetworkProviderMode): ModalTab {
   }
 }
 
+const TABS: { id: ModalTab; label: string }[] = [
+  { id: "embedded_tsnet", label: "Tailscale" },
+  { id: "system_tailscale", label: "系统 Tailscale" },
+  { id: "headscale", label: "Headscale" },
+  { id: "direct_lan", label: "局域网" },
+];
+
 export const NetworkAuthModal: React.FC<NetworkAuthModalProps> = ({
   open,
   tailscaleStatus,
@@ -96,7 +96,23 @@ export const NetworkAuthModal: React.FC<NetworkAuthModalProps> = ({
       setLoginResult(null);
     }
     wasOpenRef.current = open;
-  }, [open, tailscaleStatus?.active_provider, appConfig?.headscale_control_url, tailscaleStatus?.control_url]);
+  }, [
+    open,
+    tailscaleStatus?.active_provider,
+    appConfig?.headscale_control_url,
+    tailscaleStatus?.control_url,
+  ]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !busy) {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, busy, onClose]);
 
   // Poll status while waiting for browser OAuth completion
   const activeAuthUrl = loginResult?.auth_url || tailscaleStatus?.auth_url || null;
@@ -150,13 +166,13 @@ export const NetworkAuthModal: React.FC<NetworkAuthModalProps> = ({
       onRefreshAll();
       onNotify(
         nextEnabled
-          ? "已启用 Wintun 整机虚拟网卡模式：可直接通过资源管理器 SMB (\\\\100.x.y.z)、浏览器与 SSH 访问 NAS！"
-          : "已关闭整机虚拟网卡模式，已恢复应用隔离模式",
+          ? "已启用整机虚拟网卡 (Wintun)"
+          : "已关闭整机虚拟网卡模式",
         "success"
       );
     } catch (err) {
       onNotify(
-        `${nextEnabled ? "启用" : "关闭"}整机虚拟网卡模式失败：${
+        `${nextEnabled ? "启用" : "关闭"}整机虚拟网卡失败：${
           err instanceof Error ? err.message : String(err)
         }`,
         "error"
@@ -168,7 +184,7 @@ export const NetworkAuthModal: React.FC<NetworkAuthModalProps> = ({
 
   const handleEmbeddedLogin = async (provider: "embedded_tsnet" | "headscale") => {
     if (provider === "headscale" && !headscaleUrl.trim()) {
-      onNotify("请先填写 Headscale 控制面地址（例如 https://hs.example.com）", "error");
+      onNotify("请先填写 Headscale 控制面地址", "error");
       return;
     }
     setBusy(true);
@@ -176,7 +192,10 @@ export const NetworkAuthModal: React.FC<NetworkAuthModalProps> = ({
       const res = await startNetworkLogin({
         provider,
         control_url: provider === "headscale" ? headscaleUrl.trim() : null,
-        auth_key: provider === "headscale" && headscaleAuthKey.trim() ? headscaleAuthKey.trim() : null,
+        auth_key:
+          provider === "headscale" && headscaleAuthKey.trim()
+            ? headscaleAuthKey.trim()
+            : null,
         open_browser: true,
       });
       setLoginResult(res);
@@ -220,11 +239,11 @@ export const NetworkAuthModal: React.FC<NetworkAuthModalProps> = ({
       onStatusUpdated(next);
       onRefreshAll();
       const labels: Record<NetworkProviderMode, string> = {
-        auto: "智能自动模式",
-        embedded_tsnet: "内置 Tailscale 引擎",
-        system_tailscale: "系统级 Tailscale",
-        headscale: "Headscale 自建控制面",
-        direct_lan: "局域网直连模式",
+        auto: "自动模式",
+        embedded_tsnet: "Tailscale",
+        system_tailscale: "系统 Tailscale",
+        headscale: "Headscale",
+        direct_lan: "局域网",
       };
       onNotify(`已切换至「${labels[mode]}」`, "success");
     } catch (err) {
@@ -248,7 +267,7 @@ export const NetworkAuthModal: React.FC<NetworkAuthModalProps> = ({
       onRefreshAll();
     } catch (err) {
       onNotify(
-        `唤起系统 Tailscale 失败：${err instanceof Error ? err.message : String(err)}`,
+        `打开系统 Tailscale 失败：${err instanceof Error ? err.message : String(err)}`,
         "error"
       );
     } finally {
@@ -309,176 +328,208 @@ export const NetworkAuthModal: React.FC<NetworkAuthModalProps> = ({
     try {
       await navigator.clipboard.writeText(url);
       setCopiedUrl(true);
-      onNotify("已复制登录授权链接", "success");
+      onNotify("已复制授权链接", "success");
       window.setTimeout(() => setCopiedUrl(false), 1800);
     } catch {
       onNotify("剪贴板不可用", "error");
     }
   };
 
-  const tabs: {
-    id: ModalTab;
-    title: string;
-    subtitle: string;
-    icon: React.ComponentType<{ className?: string }>;
-    badge?: string;
-  }[] = [
-    {
-      id: "embedded_tsnet",
-      title: "Tailscale 登录",
-      subtitle: "内置引擎 · 免装第二个软件",
-      icon: Cloud,
-      badge: "推荐",
-    },
-    {
-      id: "system_tailscale",
-      title: "系统 Tailscale",
-      subtitle: "复用本机已装客户端",
-      icon: HardDrive,
-    },
-    {
-      id: "headscale",
-      title: "Headscale 自建",
-      subtitle: "自定义私有控制面",
-      icon: Server,
-    },
-    {
-      id: "direct_lan",
-      title: "局域网直连",
-      subtitle: "免登录 · 手动 IP",
-      icon: Wifi,
-    },
-  ];
-
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-sm">
-      <div className="w-full max-w-2xl overflow-hidden rounded-2xl border border-[#E5E9F0] bg-white shadow-2xl dark:border-white/[0.1] dark:bg-[#171A21]">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/40 p-4 backdrop-blur-[2px] dark:bg-black/65"
+      onClick={() => {
+        if (!busy) onClose();
+      }}
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="network-auth-modal-title"
+    >
+      <div
+        className="w-full max-w-xl overflow-hidden rounded-xl border border-slate-900/[0.07] bg-white shadow-modal dark:border-white/[0.07] dark:bg-[#161922]"
+        onClick={(e) => e.stopPropagation()}
+      >
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-[#E5E9F0] px-6 py-4 dark:border-white/[0.08]">
-          <div className="flex items-center gap-3">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-blue-50 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400">
-              <Globe className="h-5 w-5" />
-            </div>
-            <div>
-              <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                账号登录与组网途径
-              </h2>
-              <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                选择一个登录或组网方式，PrismDesk 会自动发现设备并建立加密隧道
-              </p>
-            </div>
-          </div>
+        <div className="flex items-center justify-between px-5 pt-4 pb-3">
+          <h2
+            id="network-auth-modal-title"
+            className="text-[14px] font-semibold text-slate-900 dark:text-slate-100"
+          >
+            账号与组网
+          </h2>
           <button
             type="button"
             onClick={onClose}
             aria-label="关闭弹窗"
-            className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-white/[0.08] dark:hover:text-slate-200"
+            className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-900/[0.04] hover:text-slate-700 dark:hover:bg-white/[0.06] dark:hover:text-slate-200"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        {/* Pathway Selector Cards */}
-        <div className="grid grid-cols-2 gap-2.5 border-b border-[#E5E9F0] bg-slate-50/70 px-6 py-3.5 sm:grid-cols-4 dark:border-white/[0.07] dark:bg-[#12151D]">
-          {tabs.map((t) => {
-            const Icon = t.icon;
-            const selected = selectedTab === t.id;
-            const isActiveNow = activeProvider === t.id;
-            return (
-              <button
-                key={t.id}
-                type="button"
-                onClick={() => setSelectedTab(t.id)}
-                className={`relative flex flex-col items-start rounded-xl border p-3 text-left transition ${
-                  selected
-                    ? "border-blue-500 bg-white shadow-sm ring-2 ring-blue-500/15 dark:border-blue-500/70 dark:bg-[#1B202C]"
-                    : "border-[#E5E9F0] bg-white/80 hover:border-slate-300 dark:border-white/[0.07] dark:bg-[#171A21] dark:hover:border-white/[0.15]"
-                }`}
-              >
-                <div className="flex w-full items-center justify-between gap-1">
-                  <Icon
-                    className={`h-4 w-4 ${
-                      selected
-                        ? "text-blue-600 dark:text-blue-400"
-                        : "text-slate-400 dark:text-slate-500"
-                    }`}
-                  />
-                  {isActiveNow ? (
-                    <span className="rounded-full bg-emerald-50 px-1.5 py-0.5 text-[9px] font-semibold text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">
-                      当前
-                    </span>
-                  ) : t.badge ? (
-                    <span className="rounded-full bg-blue-50 px-1.5 py-0.5 text-[9px] font-semibold text-blue-600 dark:bg-blue-500/15 dark:text-blue-300">
-                      {t.badge}
-                    </span>
-                  ) : null}
-                </div>
-                <span className="mt-2 text-xs font-semibold text-slate-900 dark:text-slate-100">
-                  {t.title}
-                </span>
-                <span className="mt-0.5 text-[10px] leading-tight text-slate-500 dark:text-slate-400">
-                  {t.subtitle}
-                </span>
-              </button>
-            );
-          })}
+        {/* Single-row 4-Segment Tab Bar */}
+        <div className="border-b border-slate-900/[0.07] px-5 pb-3.5 dark:border-white/[0.07]">
+          <div className="pd-inset grid grid-cols-4 gap-1 p-1">
+            {TABS.map((t) => {
+              const selected = selectedTab === t.id;
+              const isActiveNow = activeProvider === t.id;
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setSelectedTab(t.id)}
+                  className={`flex items-center justify-center gap-1.5 rounded-md px-2 py-1.5 text-xs font-medium transition ${
+                    selected
+                      ? "bg-white text-slate-900 shadow-sm dark:bg-[#232836] dark:text-slate-100 dark:shadow-none"
+                      : "text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
+                  }`}
+                >
+                  {isActiveNow && (
+                    <span
+                      className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500"
+                      title="当前生效"
+                    />
+                  )}
+                  <span className="truncate">{t.label}</span>
+                </button>
+              );
+            })}
+          </div>
         </div>
 
         {/* Selected Pathway Panel */}
-        <div className="space-y-4 px-6 py-5">
+        <div className="p-5">
           {selectedTab === "embedded_tsnet" && (
             <div className="space-y-4">
-              <div className="rounded-xl border border-blue-200/80 bg-blue-50/60 p-4 dark:border-blue-500/25 dark:bg-blue-500/[0.08]">
-                <div className="flex items-start gap-3">
-                  <ShieldCheck className="mt-0.5 h-5 w-5 shrink-0 text-blue-600 dark:text-blue-400" />
-                  <div className="space-y-1 text-xs">
-                    <p className="font-semibold text-slate-900 dark:text-slate-100">
-                      单软件一体化体验 · 无需额外安装或启动 Tailscale 客户端
-                    </p>
-                    <p className="leading-relaxed text-slate-600 dark:text-slate-300">
-                      PrismDesk 内置官方开源 <code className="rounded bg-white/80 px-1 font-mono text-[11px] dark:bg-black/30">tsnet</code> 引擎，
-                      点击登录将通过浏览器完成 Tailscale OAuth 授权（支持 Google / GitHub / Microsoft 等）。
-                      独立状态隔离，不修改系统路由，不与已装软件或 Clash TUN 冲突。
-                    </p>
-                  </div>
-                </div>
-              </div>
-
               {!embeddedAvailable && (
-                <div className="rounded-xl border border-amber-200 bg-amber-50/80 p-3.5 text-xs text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
-                  未检测到内置引擎 <code className="font-mono">prismdesk-net.exe</code>。开发环境请先运行{" "}
-                  <code className="font-mono">core-net/build.ps1</code>，或先切换至「系统 Tailscale / 局域网直连」。
+                <div className="rounded-lg bg-amber-500/[0.08] px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200">
+                  未检测到内置引擎 <code className="font-mono">prismdesk-net.exe</code>，请先构建或切换其他组网方式。
                 </div>
               )}
 
-              {/* Wintun System-Wide Virtual Adapter Toggle (Full NAS / SMB / Browser / SSH Replacement) */}
+              {/* Block 1: Account Status / Login Primary Area */}
+              {activeProvider === "embedded_tsnet" && isEmbeddedLoggedIn ? (
+                <div className="pd-inset flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex items-center gap-2 text-[13px] font-medium text-slate-900 dark:text-slate-100">
+                      <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" />
+                      <span className="truncate">
+                        {tailscaleStatus?.account_email || "已登录 Tailscale"}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                      {tailscaleStatus?.self_node?.tailscale_ip && (
+                        <span className="tabular-metric font-mono text-[11.5px]">
+                          {tailscaleStatus.self_node.tailscale_ip}
+                        </span>
+                      )}
+                      {tailscaleStatus?.tailnet_name && (
+                        <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                          · {tailscaleStatus.tailnet_name}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleLogoutEmbedded}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-900/[0.09] bg-white px-3 py-1.5 text-xs font-medium text-rose-600 transition hover:bg-rose-50 disabled:opacity-50 dark:border-white/[0.1] dark:bg-white/[0.04] dark:text-rose-400 dark:hover:bg-rose-500/15"
+                  >
+                    {busy ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <LogOut className="h-3.5 w-3.5" />
+                    )}
+                    <span>退出登录</span>
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {activeAuthUrl && (
+                    <div className="pd-inset space-y-1.5 px-3.5 py-3">
+                      <div className="flex items-center justify-between gap-2 text-xs font-medium text-slate-700 dark:text-slate-200">
+                        <span className="flex items-center gap-1.5">
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-600 dark:text-blue-400" />
+                          <span>等待浏览器完成授权…</span>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleCopyAuthUrl(activeAuthUrl)}
+                          className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium text-blue-600 transition hover:bg-blue-500/10 dark:text-blue-400"
+                        >
+                          {copiedUrl ? (
+                            <Check className="h-3 w-3 text-emerald-500" />
+                          ) : (
+                            <Copy className="h-3 w-3" />
+                          )}
+                          <span>复制链接</span>
+                        </button>
+                      </div>
+                      <p className="truncate font-mono text-[11px] text-slate-400 dark:text-slate-500">
+                        {activeAuthUrl}
+                      </p>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={busy || !embeddedAvailable}
+                      onClick={() => handleEmbeddedLogin("embedded_tsnet")}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white transition hover:bg-blue-700 disabled:opacity-50 dark:bg-blue-500 dark:hover:bg-blue-400"
+                    >
+                      {busy ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <LogIn className="h-3.5 w-3.5" />
+                      )}
+                      <span>
+                        {activeAuthUrl ? "重新打开授权页" : "使用 Tailscale 登录"}
+                      </span>
+                    </button>
+
+                    {activeProvider !== "embedded_tsnet" && embeddedAvailable && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => handleSwitchProvider("embedded_tsnet")}
+                        className="rounded-lg border border-slate-900/[0.09] bg-white px-3.5 py-2 text-xs font-medium text-slate-700 transition hover:bg-slate-50 disabled:opacity-50 dark:border-white/[0.1] dark:bg-white/[0.04] dark:text-slate-200 dark:hover:bg-white/[0.08]"
+                      >
+                        仅切换模式
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Block 2: Clean Single-Row Wintun Toggle */}
               {embeddedAvailable && (
-                <div
-                  className={`rounded-xl border p-3.5 transition ${
-                    tunActive
-                      ? "border-emerald-200 bg-emerald-50/50 dark:border-emerald-500/30 dark:bg-emerald-500/[0.08]"
-                      : "border-[#E5E9F0] bg-slate-50/70 dark:border-white/[0.08] dark:bg-[#12151D]"
-                  }`}
-                >
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="space-y-1 text-xs">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-semibold text-slate-900 dark:text-slate-100">
-                          整机虚拟网卡模式（直接访问 NAS / SMB / 全系统直连）
+                <div className="border-t border-slate-900/[0.06] pt-3.5 dark:border-white/[0.06]">
+                  <div className="flex items-start justify-between gap-4">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="text-[13px] font-medium text-slate-900 dark:text-slate-100">
+                          整机虚拟网卡 (Wintun)
                         </span>
                         {tunActive && (
-                          <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300">
-                            Wintun 已激活 ({tailscaleStatus?.tun_adapter_name || "PrismDesk"})
+                          <span
+                            title={tailscaleStatus?.tun_adapter_name || "PrismDesk"}
+                            className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-600 dark:text-emerald-400"
+                          >
+                            <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                            <span>已激活</span>
                           </span>
                         )}
                       </div>
-                      <p className="leading-relaxed text-slate-500 dark:text-slate-400">
-                        开启后将创建 Wintun 系统虚拟网卡并接管 <code className="font-mono text-[11px]">100.64.0.0/10</code> 与 MagicDNS。
-                        即使彻底卸载官方 Tailscale，资源管理器（<code className="font-mono text-[11px]">\\100.x.y.z</code>）、浏览器、SSH 均可原生直连 NAS，且电脑重启锁屏前即保持在线。
+                      <p className="mt-0.5 text-[11.5px] text-slate-500 dark:text-slate-400">
+                        支持资源管理器 SMB 与全系统直连
                       </p>
                       {!tunActive && (sysTsServiceRunning || tunBlockedReason) && (
-                        <p className="mt-1 text-[11px] font-medium text-amber-700 dark:text-amber-300">
-                          ⚠ {tunBlockedReason ?? "检测到官方 Tailscale 正在运行，请先退出/停止（或卸载）后再开启整机模式。"}
+                        <p className="mt-1 text-[11px] text-amber-600 dark:text-amber-400">
+                          {tunBlockedReason ??
+                            "检测到官方 Tailscale 正在运行，请先停止后再开启"}
                         </p>
                       )}
                     </div>
@@ -489,16 +540,16 @@ export const NetworkAuthModal: React.FC<NetworkAuthModalProps> = ({
                       aria-checked={tunActive}
                       disabled={busy || (!tunActive && !tunCapable)}
                       onClick={() => handleToggleTunMode(!tunActive)}
-                      className={`relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                      className={`relative mt-0.5 inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
                         tunActive
-                          ? "bg-emerald-600 dark:bg-emerald-500"
-                          : "bg-slate-300 dark:bg-slate-700"
+                          ? "bg-blue-600 dark:bg-blue-500"
+                          : "bg-slate-200 dark:bg-slate-700"
                       }`}
                       title={
                         tunActive
-                          ? "点击关闭整机虚拟网卡模式"
+                          ? "关闭整机虚拟网卡模式"
                           : tunCapable
-                            ? "点击开启 Wintun 整机虚拟网卡模式"
+                            ? "开启整机虚拟网卡模式"
                             : tunBlockedReason ?? "暂不可用"
                       }
                     >
@@ -511,155 +562,55 @@ export const NetworkAuthModal: React.FC<NetworkAuthModalProps> = ({
                   </div>
                 </div>
               )}
-
-              {activeProvider === "embedded_tsnet" && isEmbeddedLoggedIn ? (
-                <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 p-4 dark:border-emerald-500/25 dark:bg-emerald-500/[0.08]">
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div className="space-y-1">
-                      <div className="flex items-center gap-2 text-xs font-semibold text-emerald-800 dark:text-emerald-300">
-                        <CheckCircle2 className="h-4 w-4" />
-                        <span>已通过内置 Tailscale 登录并在线</span>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
-                        {tailscaleStatus?.account_email && (
-                          <span className="font-medium">{tailscaleStatus.account_email}</span>
-                        )}
-                        {tailscaleStatus?.self_node?.tailscale_ip && (
-                          <span className="tabular-metric rounded-md bg-white/80 px-2 py-0.5 font-mono text-[11px] dark:bg-black/30">
-                            {tailscaleStatus.self_node.tailscale_ip}
-                          </span>
-                        )}
-                        {tailscaleStatus?.tailnet_name && (
-                          <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                            ({tailscaleStatus.tailnet_name})
-                          </span>
-                        )}
-                      </div>
-                    </div>
-
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={handleLogoutEmbedded}
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 bg-white px-3.5 py-2 text-xs font-medium text-rose-600 transition hover:bg-rose-50 disabled:opacity-50 dark:border-rose-500/30 dark:bg-[#1B1F2A] dark:text-rose-300 dark:hover:bg-rose-500/15"
-                    >
-                      {busy ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <LogOut className="h-3.5 w-3.5" />
-                      )}
-                      <span>退出登录</span>
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <div className="space-y-3">
-                  {activeAuthUrl && (
-                    <div className="rounded-xl border border-blue-200 bg-slate-50 p-3.5 dark:border-blue-500/30 dark:bg-[#12151D]">
-                      <div className="flex items-center justify-between gap-2 text-xs font-medium text-blue-700 dark:text-blue-300">
-                        <span className="flex items-center gap-1.5">
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          <span>等待浏览器完成 OAuth 授权…</span>
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => handleCopyAuthUrl(activeAuthUrl)}
-                          className="inline-flex items-center gap-1 rounded-lg bg-white px-2 py-1 text-[11px] font-medium text-slate-700 shadow-sm hover:bg-slate-100 dark:bg-[#1E222E] dark:text-slate-200"
-                        >
-                          {copiedUrl ? (
-                            <Check className="h-3 w-3 text-emerald-500" />
-                          ) : (
-                            <Copy className="h-3 w-3" />
-                          )}
-                          <span>复制链接</span>
-                        </button>
-                      </div>
-                      <p className="mt-2 truncate font-mono text-[11px] text-slate-600 dark:text-slate-400">
-                        {activeAuthUrl}
-                      </p>
-                    </div>
-                  )}
-
-                  <div className="flex flex-wrap items-center gap-2.5">
-                    <button
-                      type="button"
-                      disabled={busy || !embeddedAvailable}
-                      onClick={() => handleEmbeddedLogin("embedded_tsnet")}
-                      className="inline-flex items-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-xs font-semibold text-white shadow-sm shadow-blue-600/25 transition hover:bg-blue-700 disabled:opacity-50"
-                    >
-                      {busy ? (
-                        <Loader2 className="h-4 w-4 animate-spin" />
-                      ) : (
-                        <LogIn className="h-4 w-4" />
-                      )}
-                      <span>
-                        {activeAuthUrl ? "重新打开浏览器授权" : "使用 Tailscale 账号登录"}
-                      </span>
-                    </button>
-
-                    {activeProvider !== "embedded_tsnet" && embeddedAvailable && (
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => handleSwitchProvider("embedded_tsnet")}
-                        className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-white/[0.1] dark:bg-[#1E222E] dark:text-slate-200"
-                      >
-                        <span>仅切换至内置引擎</span>
-                      </button>
-                    )}
-                  </div>
-                </div>
-              )}
             </div>
           )}
 
           {selectedTab === "system_tailscale" && (
             <div className="space-y-4">
-              <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-4 text-xs leading-relaxed text-slate-600 dark:border-white/[0.08] dark:bg-[#12151D] dark:text-slate-300">
-                <p className="font-semibold text-slate-900 dark:text-slate-100">
-                  零侵入复用系统级 Tailscale（Wintun 内核态直通）
-                </p>
-                <p className="mt-1">
-                  如果您的电脑已经安装并常驻官方 Tailscale（例如同时用于访问公司内网或 NAS），
-                  可选择此模式直接复用已有节点与路由，不创建额外设备节点。
-                </p>
-                <div className="mt-3 flex flex-wrap items-center gap-3 text-[11px]">
+              <div className="pd-inset flex items-center justify-between gap-3 px-4 py-3">
+                <div className="flex items-center gap-2 text-[13px] font-medium text-slate-800 dark:text-slate-200">
                   <span
-                    className={`rounded-full px-2.5 py-0.5 font-medium ${
+                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${
                       tailscaleStatus?.system_tailscale_installed
-                        ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300"
-                        : "bg-slate-200/80 text-slate-600 dark:bg-white/[0.08] dark:text-slate-400"
+                        ? "bg-emerald-500"
+                        : "bg-slate-400"
                     }`}
-                  >
+                  />
+                  <span>
                     {tailscaleStatus?.system_tailscale_installed
                       ? "已检测到系统 Tailscale"
                       : "未检测到系统 Tailscale"}
                   </span>
                 </div>
+                {activeProvider === "system_tailscale" && (
+                  <span className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                    使用中
+                  </span>
+                )}
               </div>
 
-              <div className="flex flex-wrap items-center gap-2.5">
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   disabled={busy}
                   onClick={() => handleSwitchProvider("system_tailscale")}
-                  className="inline-flex items-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-xs font-semibold text-white shadow-sm transition hover:bg-blue-700 disabled:opacity-50"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white transition hover:bg-blue-700 disabled:opacity-50 dark:bg-blue-500 dark:hover:bg-blue-400"
                 >
                   {busy ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   ) : (
                     <Check className="h-3.5 w-3.5" />
                   )}
-                  <span>使用系统级 Tailscale</span>
+                  <span>使用系统 Tailscale</span>
                 </button>
                 <button
                   type="button"
                   disabled={busy}
                   onClick={handleOpenSystemLogin}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-white/[0.1] dark:bg-[#1E222E] dark:text-slate-200"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-900/[0.09] bg-white px-3.5 py-2 text-xs font-medium text-slate-700 transition hover:bg-slate-50 disabled:opacity-50 dark:border-white/[0.1] dark:bg-white/[0.04] dark:text-slate-200 dark:hover:bg-white/[0.08]"
                 >
                   <ExternalLink className="h-3.5 w-3.5" />
-                  <span>唤起官方客户端登录</span>
+                  <span>打开客户端登录</span>
                 </button>
               </div>
             </div>
@@ -669,20 +620,20 @@ export const NetworkAuthModal: React.FC<NetworkAuthModalProps> = ({
             <div className="space-y-4">
               <div className="space-y-3">
                 <div>
-                  <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                    Headscale 控制面地址 (ControlURL)
+                  <label className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    控制面地址
                   </label>
                   <input
                     type="url"
                     value={headscaleUrl}
                     onChange={(e) => setHeadscaleUrl(e.target.value)}
                     placeholder="https://headscale.yourdomain.com"
-                    className="h-9 w-full rounded-xl border border-[#E5E9F0] bg-white px-3 text-xs text-slate-900 placeholder-slate-400 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500/15 dark:border-white/[0.1] dark:bg-[#12151D] dark:text-slate-100"
+                    className="h-9 w-full rounded-lg border border-slate-900/[0.1] bg-white px-3 text-xs text-slate-900 placeholder-slate-400 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/15 dark:border-white/[0.1] dark:bg-[#0D0F14] dark:text-slate-100"
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                    预授权密钥 AuthKey（可选，留空则走浏览器交互登录）
+                  <label className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    预授权密钥（可选）
                   </label>
                   <div className="relative">
                     <KeyRound className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
@@ -690,55 +641,55 @@ export const NetworkAuthModal: React.FC<NetworkAuthModalProps> = ({
                       type="password"
                       value={headscaleAuthKey}
                       onChange={(e) => setHeadscaleAuthKey(e.target.value)}
-                      placeholder="可选：hskey-auth-..."
-                      className="h-9 w-full rounded-xl border border-[#E5E9F0] bg-white pr-3 pl-9 text-xs text-slate-900 placeholder-slate-400 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500/15 dark:border-white/[0.1] dark:bg-[#12151D] dark:text-slate-100"
+                      placeholder="hskey-auth-..."
+                      className="h-9 w-full rounded-lg border border-slate-900/[0.1] bg-white pr-3 pl-9 text-xs text-slate-900 placeholder-slate-400 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/15 dark:border-white/[0.1] dark:bg-[#0D0F14] dark:text-slate-100"
                     />
                   </div>
                 </div>
               </div>
 
               {activeAuthUrl && (
-                <div className="rounded-xl border border-blue-200 bg-slate-50 p-3 text-xs dark:border-blue-500/30 dark:bg-[#12151D]">
-                  <div className="flex items-center justify-between gap-2 text-blue-700 dark:text-blue-300">
-                    <span className="font-medium">Headscale 注册链接已生成：</span>
+                <div className="pd-inset space-y-1.5 px-3.5 py-3">
+                  <div className="flex items-center justify-between gap-2 text-xs font-medium text-slate-700 dark:text-slate-200">
+                    <span>注册授权链接</span>
                     <button
                       type="button"
                       onClick={() => handleCopyAuthUrl(activeAuthUrl)}
-                      className="inline-flex items-center gap-1 rounded-lg bg-white px-2 py-1 text-[11px] font-medium text-slate-700 shadow-sm dark:bg-[#1E222E] dark:text-slate-200"
+                      className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium text-blue-600 transition hover:bg-blue-500/10 dark:text-blue-400"
                     >
-                      <Copy className="h-3 w-3" />
+                      {copiedUrl ? (
+                        <Check className="h-3 w-3 text-emerald-500" />
+                      ) : (
+                        <Copy className="h-3 w-3" />
+                      )}
                       <span>复制</span>
                     </button>
                   </div>
-                  <p className="mt-1.5 truncate font-mono text-[11px] text-slate-600 dark:text-slate-400">
+                  <p className="truncate font-mono text-[11px] text-slate-400 dark:text-slate-500">
                     {activeAuthUrl}
                   </p>
                 </div>
               )}
 
-              <div className="flex flex-wrap items-center gap-2.5">
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   disabled={busy || !embeddedAvailable}
                   onClick={() => handleEmbeddedLogin("headscale")}
-                  className="inline-flex items-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-xs font-semibold text-white shadow-sm transition hover:bg-blue-700 disabled:opacity-50"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white transition hover:bg-blue-700 disabled:opacity-50 dark:bg-blue-500 dark:hover:bg-blue-400"
                 >
-                  {busy ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                  ) : (
-                    <Server className="h-4 w-4" />
-                  )}
-                  <span>连接并登录 Headscale</span>
+                  {busy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  <span>连接并登录</span>
                 </button>
                 {activeProvider === "headscale" && isEmbeddedLoggedIn && (
                   <button
                     type="button"
                     disabled={busy}
                     onClick={handleLogoutEmbedded}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 bg-white px-3.5 py-2.5 text-xs font-medium text-rose-600 transition hover:bg-rose-50 dark:border-rose-500/30 dark:bg-[#1E222E] dark:text-rose-300"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-900/[0.09] bg-white px-3.5 py-2 text-xs font-medium text-rose-600 transition hover:bg-rose-50 disabled:opacity-50 dark:border-white/[0.1] dark:bg-white/[0.04] dark:text-rose-400 dark:hover:bg-rose-500/15"
                   >
                     <LogOut className="h-3.5 w-3.5" />
-                    <span>断开当前节点</span>
+                    <span>断开节点</span>
                   </button>
                 )}
               </div>
@@ -747,48 +698,51 @@ export const NetworkAuthModal: React.FC<NetworkAuthModalProps> = ({
 
           {selectedTab === "direct_lan" && (
             <div className="space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50/80 px-4 py-3 text-xs dark:border-white/[0.08] dark:bg-[#12151D]">
-                <span className="text-slate-600 dark:text-slate-300">
-                  无需任何云账号，直接通过局域网 IP 连接并走原生 PIN 配对。
-                </span>
-                {activeProvider !== "direct_lan" && (
+              {activeProvider !== "direct_lan" && (
+                <div className="pd-inset flex items-center justify-between gap-2 px-3.5 py-2.5 text-xs">
+                  <span className="text-slate-600 dark:text-slate-300">
+                    免账号，通过局域网 IP 与 PIN 配对直连
+                  </span>
                   <button
                     type="button"
                     disabled={busy}
                     onClick={() => handleSwitchProvider("direct_lan")}
-                    className="rounded-lg bg-blue-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-blue-700"
+                    className="shrink-0 rounded-md bg-blue-600 px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-blue-700 disabled:opacity-50 dark:bg-blue-500 dark:hover:bg-blue-400"
                   >
-                    切换到局域网模式
+                    切换模式
                   </button>
-                )}
-              </div>
+                </div>
+              )}
 
-              <form onSubmit={handleAddLanPeer} className="grid grid-cols-1 gap-2 sm:grid-cols-12">
+              <form
+                onSubmit={handleAddLanPeer}
+                className="grid grid-cols-1 gap-2 sm:grid-cols-12"
+              >
                 <input
                   type="text"
                   value={lanHostname}
                   onChange={(e) => setLanHostname(e.target.value)}
-                  placeholder="设备名（如 卧室主机）"
-                  className="h-9 rounded-xl border border-[#E5E9F0] bg-white px-3 text-xs text-slate-900 placeholder-slate-400 outline-none focus:border-blue-500 sm:col-span-4 dark:border-white/[0.1] dark:bg-[#12151D] dark:text-slate-100"
+                  placeholder="设备名"
+                  className="h-9 rounded-lg border border-slate-900/[0.1] bg-white px-3 text-xs text-slate-900 placeholder-slate-400 outline-none focus:border-blue-500 sm:col-span-4 dark:border-white/[0.1] dark:bg-[#0D0F14] dark:text-slate-100"
                 />
                 <input
                   type="text"
                   value={lanIp}
                   onChange={(e) => setLanIp(e.target.value)}
-                  placeholder="局域网 IP（如 192.168.1.50）"
-                  className="h-9 rounded-xl border border-[#E5E9F0] bg-white px-3 font-mono text-xs text-slate-900 placeholder-slate-400 outline-none focus:border-blue-500 sm:col-span-4 dark:border-white/[0.1] dark:bg-[#12151D] dark:text-slate-100"
+                  placeholder="局域网 IP（192.168.1.50）"
+                  className="h-9 rounded-lg border border-slate-900/[0.1] bg-white px-3 font-mono text-xs text-slate-900 placeholder-slate-400 outline-none focus:border-blue-500 sm:col-span-4 dark:border-white/[0.1] dark:bg-[#0D0F14] dark:text-slate-100"
                 />
                 <input
                   type="text"
                   value={lanNotes}
                   onChange={(e) => setLanNotes(e.target.value)}
-                  placeholder="备注（可选）"
-                  className="h-9 rounded-xl border border-[#E5E9F0] bg-white px-3 text-xs text-slate-900 placeholder-slate-400 outline-none focus:border-blue-500 sm:col-span-2 dark:border-white/[0.1] dark:bg-[#12151D] dark:text-slate-100"
+                  placeholder="备注"
+                  className="h-9 rounded-lg border border-slate-900/[0.1] bg-white px-3 text-xs text-slate-900 placeholder-slate-400 outline-none focus:border-blue-500 sm:col-span-2 dark:border-white/[0.1] dark:bg-[#0D0F14] dark:text-slate-100"
                 />
                 <button
                   type="submit"
                   disabled={busy}
-                  className="inline-flex h-9 items-center justify-center gap-1 rounded-xl bg-blue-600 px-3 text-xs font-semibold text-white transition hover:bg-blue-700 disabled:opacity-50 sm:col-span-2"
+                  className="inline-flex h-9 items-center justify-center gap-1 rounded-lg bg-blue-600 px-3 text-xs font-medium text-white transition hover:bg-blue-700 disabled:opacity-50 sm:col-span-2 dark:bg-blue-500 dark:hover:bg-blue-400"
                 >
                   <Plus className="h-3.5 w-3.5" />
                   <span>添加</span>
@@ -796,28 +750,30 @@ export const NetworkAuthModal: React.FC<NetworkAuthModalProps> = ({
               </form>
 
               {lanPeers.length > 0 ? (
-                <div className="max-h-40 space-y-1.5 overflow-y-auto">
+                <div className="max-h-40 divide-y divide-slate-900/[0.06] overflow-y-auto border-t border-slate-900/[0.06] dark:divide-white/[0.06] dark:border-white/[0.06]">
                   {lanPeers.map((peer) => (
                     <div
                       key={peer.ip}
-                      className="flex items-center justify-between rounded-xl border border-[#E5E9F0] bg-white px-3.5 py-2 text-xs dark:border-white/[0.07] dark:bg-[#12151D]"
+                      className="flex items-center justify-between gap-2 py-2.5 text-xs"
                     >
-                      <div className="flex items-center gap-2.5">
-                        <span className="font-semibold text-slate-900 dark:text-slate-100">
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <span className="truncate font-medium text-slate-900 dark:text-slate-100">
                           {peer.hostname}
                         </span>
-                        <span className="tabular-metric rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-600 dark:bg-white/[0.07] dark:text-slate-300">
+                        <span className="tabular-metric shrink-0 font-mono text-[11.5px] text-slate-500 dark:text-slate-400">
                           {peer.ip}
                         </span>
                         {peer.notes && (
-                          <span className="text-[11px] text-slate-400">{peer.notes}</span>
+                          <span className="truncate text-[11px] text-slate-400 dark:text-slate-500">
+                            {peer.notes}
+                          </span>
                         )}
                       </div>
                       <button
                         type="button"
                         disabled={busy}
                         onClick={() => handleRemoveLanPeer(peer.ip)}
-                        className="rounded-lg p-1 text-slate-400 transition hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-500/15 dark:hover:text-rose-400"
+                        className="rounded-md p-1 text-slate-400 transition hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-400"
                         title="移除设备"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
@@ -826,8 +782,8 @@ export const NetworkAuthModal: React.FC<NetworkAuthModalProps> = ({
                   ))}
                 </div>
               ) : (
-                <p className="text-center text-xs text-slate-400 dark:text-slate-500">
-                  暂无手动添加的局域网设备，填写上方 IP 后即可在「远程设备」列表直连。
+                <p className="py-2 text-center text-xs text-slate-400 dark:text-slate-500">
+                  暂无手动添加的局域网设备
                 </p>
               )}
             </div>
@@ -835,7 +791,7 @@ export const NetworkAuthModal: React.FC<NetworkAuthModalProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="flex items-center justify-between border-t border-[#E5E9F0] bg-slate-50/70 px-6 py-3 dark:border-white/[0.07] dark:bg-[#12151D]">
+        <div className="flex items-center justify-between border-t border-slate-900/[0.07] px-5 py-3 dark:border-white/[0.07]">
           <button
             type="button"
             disabled={busy}
@@ -848,7 +804,7 @@ export const NetworkAuthModal: React.FC<NetworkAuthModalProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-xl border border-slate-200 bg-white px-4 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-white/[0.1] dark:bg-[#1E222E] dark:text-slate-200"
+            className="rounded-lg border border-slate-900/[0.09] bg-white px-3.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-white/[0.1] dark:bg-white/[0.04] dark:text-slate-200 dark:hover:bg-white/[0.08]"
           >
             完成
           </button>

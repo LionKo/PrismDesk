@@ -1,14 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
-  ArrowUpCircle,
   FileText,
   KeyRound,
   Loader2,
   Power,
   RefreshCw,
   RotateCcw,
-  ShieldCheck,
   Undo2,
   X,
 } from "lucide-react";
@@ -322,7 +320,6 @@ export function App() {
     useState<DownloadedUpdateInfo | null>(null);
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
-  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
   const lastUpdateCheckAtRef = useRef<number>(0);
   const checkingUpdateRef = useRef(false);
 
@@ -383,6 +380,8 @@ export function App() {
   hasActiveSessionRef.current = activeSessions.length > 0;
   const activeTabRef = useRef<NavTab>(activeTab);
   activeTabRef.current = activeTab;
+  const settingsSubTabRef = useRef<SettingsSubTab>(settingsSubTab);
+  settingsSubTabRef.current = settingsSubTab;
 
   const notify = useCallback((message: string, kind: ToastKind = "info") => {
     setToast({ message, kind });
@@ -612,7 +611,8 @@ export function App() {
         const needHostPoll =
           !streaming ||
           activeTabRef.current === "host" ||
-          activeTabRef.current === "diagnostics";
+          (activeTabRef.current === "settings" &&
+            settingsSubTabRef.current === "diagnostics");
         const [sessions, host, telemetry] = await Promise.all([
           getActiveSessions().catch(() => null),
           needHostPoll ? getUnifiedHostStatus().catch(() => null) : Promise.resolve(null),
@@ -701,18 +701,19 @@ export function App() {
   const preflightOverallRef = useRef<PreflightReport["overall"] | null>(null);
   preflightOverallRef.current = preflightReport?.overall ?? null;
 
-  // Also refresh diagnostics once when entering the Diagnostics tab if the cached report is still
+  // Also refresh diagnostics once when entering Settings -> Diagnostics if the cached report is still
   // showing a transient error or initializing state (never loop on preflightReport updates).
   useEffect(() => {
     if (
-      activeTab === "diagnostics" &&
+      activeTab === "settings" &&
+      settingsSubTab === "diagnostics" &&
       (!preflightOverallRef.current ||
         preflightOverallRef.current === "error" ||
         preflightOverallRef.current === "info")
     ) {
       refreshDiagnostics();
     }
-  }, [activeTab, refreshDiagnostics]);
+  }, [activeTab, settingsSubTab, refreshDiagnostics]);
 
   // Fast-poll Tailscale status every 1.5s while reconnecting on startup/upgrade
   // (BackendState Starting/NoState or service TUN booting) so devices appear immediately.
@@ -1260,7 +1261,6 @@ export function App() {
         setUpdateCheck(res);
         setUpdateError(null);
         if (res.update_available) {
-          setUpdateBannerDismissed(false);
           if (!silent) {
             notify(`发现新版本 PrismDesk v${res.latest_version}`, "success");
           }
@@ -1479,7 +1479,7 @@ export function App() {
   const isDemoMode = !isTauriRuntime();
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[#F6F8FB] text-slate-900 dark:bg-[#0F1117] dark:text-slate-100">
+    <div className="flex h-screen w-screen overflow-hidden bg-[#F7F8FA] text-slate-900 dark:bg-[#0D0F14] dark:text-slate-100">
       {/* Left Sidebar Rail */}
       <Sidebar
         activeTab={activeTab}
@@ -1507,57 +1507,22 @@ export function App() {
 
       {/* Main Content Workspace */}
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        <div className="flex-1 overflow-y-auto px-6 py-6 lg:px-8">
-          <div className="mx-auto max-w-[1160px] space-y-5">
-            {/* Global Non-Intrusive Update Available Banner */}
-            {availableUpdateVersion && !updateBannerDismissed && (
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-blue-200 bg-blue-50/90 px-4 py-2.5 dark:border-blue-500/30 dark:bg-blue-500/10">
-                <div className="flex flex-wrap items-center gap-2 text-xs">
-                  <ArrowUpCircle className="h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" />
-                  <span className="font-semibold text-blue-900 dark:text-blue-200">
-                    发现新版本 PrismDesk v{availableUpdateVersion}
-                  </span>
-                  {versionInfo && (
-                    <span className="tabular-metric rounded-md bg-white/80 px-2 py-0.5 font-mono text-[11px] font-medium text-slate-600 dark:bg-black/30 dark:text-slate-300">
-                      当前 v{versionInfo.version}
-                    </span>
-                  )}
-                </div>
-
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setUpdateModalOpen(true)}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-blue-700"
-                  >
-                    <span>查看并更新</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setUpdateBannerDismissed(true)}
-                    aria-label="稍后提醒更新"
-                    className="rounded-lg p-1 text-blue-500 transition hover:bg-blue-100 dark:text-blue-300 dark:hover:bg-blue-500/20"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              </div>
-            )}
-
+        <div className="flex-1 overflow-y-auto px-7 py-6">
+          <div className="mx-auto max-w-[1040px] space-y-5">
             {/* Global Incoming Pair Request Banner (non-intrusive, visible from any tab) */}
             {pendingPairs.length > 0 && activeTab !== "host" && (
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50/90 px-4 py-2.5 dark:border-amber-500/30 dark:bg-amber-500/10">
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/20 bg-amber-500/[0.07] px-3.5 py-2 dark:border-amber-400/20 dark:bg-amber-500/10">
                 <div className="flex flex-wrap items-center gap-2 text-xs">
-                  <KeyRound className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
-                  <span className="font-semibold text-amber-900 dark:text-amber-200">
-                    收到来自「{pendingPairs[0].client_name}」的配对请求
+                  <KeyRound className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <span className="font-medium text-amber-900 dark:text-amber-200">
+                    收到「{pendingPairs[0].client_name}」的配对请求
                   </span>
-                  <span className="tabular-metric rounded-md bg-white/80 px-2 py-0.5 font-mono text-[11px] font-medium text-slate-700 dark:bg-black/30 dark:text-slate-200">
+                  <span className="tabular-metric font-mono text-[11px] text-slate-600 dark:text-slate-300">
                     {pendingPairs[0].client_ip}
                   </span>
                   {pendingPairs.length > 1 && (
                     <span className="text-[11px] text-amber-700/80 dark:text-amber-300/80">
-                      +{pendingPairs.length - 1} 条待审批
+                      +{pendingPairs.length - 1}
                     </span>
                   )}
                 </div>
@@ -1565,10 +1530,9 @@ export function App() {
                 <button
                   type="button"
                   onClick={() => setReviewingPairRequest(pendingPairs[0])}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-amber-500 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-amber-600 dark:bg-amber-400 dark:text-slate-950 dark:hover:bg-amber-300"
+                  className="inline-flex items-center rounded-lg bg-amber-500 px-3 py-1 text-xs font-medium text-white transition hover:bg-amber-600 dark:bg-amber-400 dark:text-slate-950 dark:hover:bg-amber-300"
                 >
-                  <ShieldCheck className="h-3.5 w-3.5" />
-                  <span>审批请求</span>
+                  审批
                 </button>
               </div>
             )}
@@ -1577,7 +1541,7 @@ export function App() {
             {connectionError && (
               <div
                 role="alert"
-                className="flex flex-wrap items-start justify-between gap-3 rounded-2xl border border-rose-200 bg-rose-50/90 px-4 py-3 dark:border-rose-500/30 dark:bg-rose-500/10"
+                className="flex flex-wrap items-start justify-between gap-3 rounded-xl border border-rose-500/20 bg-rose-500/[0.06] px-4 py-3 dark:border-rose-500/25 dark:bg-rose-500/10"
               >
                 <div className="flex min-w-0 flex-1 items-start gap-2.5">
                   <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
@@ -1689,20 +1653,21 @@ export function App() {
               />
             )}
 
-            {activeTab === "diagnostics" && (
-              <DiagnosticsView
-                report={preflightReport}
-                sessionTelemetry={sessionTelemetry}
-                hostStreamTelemetry={hostStatus?.stream_telemetry ?? null}
-                loading={diagLoading}
-                onRefresh={() => refreshDiagnostics()}
-                onNotify={(msg) => notify(msg, "success")}
-              />
-            )}
-
             {activeTab === "settings" && (
               <SettingsView
-                initialSubTab={settingsSubTab}
+                subTab={settingsSubTab}
+                onSelectSubTab={setSettingsSubTab}
+                diagnosticsSeverity={preflightReport?.overall ?? null}
+                diagnosticsSlot={
+                  <DiagnosticsView
+                    report={preflightReport}
+                    sessionTelemetry={sessionTelemetry}
+                    hostStreamTelemetry={hostStatus?.stream_telemetry ?? null}
+                    loading={diagLoading}
+                    onRefresh={() => refreshDiagnostics()}
+                    onNotify={(msg) => notify(msg, "success")}
+                  />
+                }
                 appConfig={appConfig}
                 versionInfo={versionInfo}
                 updateCheck={updateCheck}
@@ -1712,7 +1677,6 @@ export function App() {
                 downloadProgress={downloadProgress}
                 downloadedUpdate={downloadedUpdate}
                 installingUpdate={installingUpdate}
-                presets={presets}
                 shortcuts={shortcuts}
                 theme={theme}
                 onSetTheme={setTheme}
@@ -1870,9 +1834,9 @@ export function App() {
       {powerUndoToast && (
         <div
           role="alert"
-          className="fixed right-5 bottom-5 z-50 flex items-center gap-3 rounded-2xl border border-rose-200 bg-white px-4 py-3 shadow-popover dark:border-rose-500/35 dark:bg-[#1A1D26]"
+          className="fixed right-5 bottom-5 z-50 flex items-center gap-3 rounded-xl border border-rose-500/20 bg-white px-4 py-3 shadow-popover dark:border-rose-500/30 dark:bg-[#161922]"
         >
-          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-rose-50 text-rose-600 dark:bg-rose-500/15 dark:text-rose-400">
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-rose-500/10 text-rose-600 dark:bg-rose-500/15 dark:text-rose-400">
             {powerUndoToast.action === "shutdown" ? (
               <Power className="h-4 w-4" />
             ) : (
@@ -1897,7 +1861,7 @@ export function App() {
             type="button"
             disabled={powerUndoToast.cancelling}
             onClick={handleCancelScheduledPower}
-            className="ml-1 inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-rose-700 disabled:opacity-60"
+            className="ml-1 inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-rose-700 disabled:opacity-60"
           >
             {powerUndoToast.cancelling ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1915,12 +1879,12 @@ export function App() {
       {toast && !powerUndoToast && (
         <div
           role="status"
-          className={`fixed right-5 bottom-5 z-50 flex max-w-md items-center gap-2.5 rounded-xl border bg-white px-4 py-2.5 text-xs text-slate-800 shadow-popover dark:bg-[#1C202B] dark:text-slate-100 ${
+          className={`fixed right-5 bottom-5 z-50 flex max-w-md items-center gap-2.5 rounded-xl border bg-white px-4 py-2.5 text-xs text-slate-800 shadow-popover dark:bg-[#161922] dark:text-slate-100 ${
             toast.kind === "error"
-              ? "border-rose-200 dark:border-rose-500/35"
+              ? "border-rose-500/25 dark:border-rose-500/35"
               : toast.kind === "success"
-                ? "border-emerald-200 dark:border-emerald-500/35"
-                : "border-[#E5E9F0] dark:border-white/[0.1]"
+                ? "border-emerald-500/25 dark:border-emerald-500/35"
+                : "border-slate-900/[0.08] dark:border-white/[0.08]"
           }`}
         >
           <span

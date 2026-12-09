@@ -1,6 +1,5 @@
 import React from "react";
 import {
-  Activity,
   ArrowUpCircle,
   Laptop,
   LogIn,
@@ -16,9 +15,10 @@ import type {
   UnifiedHostStatus,
 } from "../types/prismdesk";
 
-const prismDeskIcon = new URL("../../src-tauri/icons/icon.svg", import.meta.url).href;
+const prismDeskIcon = new URL("../../src-tauri/icons/icon.svg", import.meta.url)
+  .href;
 
-export type NavTab = "devices" | "host" | "diagnostics" | "settings";
+export type NavTab = "devices" | "host" | "settings";
 export type ThemeMode = "light" | "dark";
 
 interface SidebarProps {
@@ -99,10 +99,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
       badge:
         onlinePeerCount > 0 ? (
           <span
-            className={`tabular-metric rounded-full px-2 py-0.5 text-[11px] font-medium ${
+            className={`tabular-metric text-[11px] font-medium ${
               activeTab === "devices"
-                ? "bg-blue-600/15 text-blue-700 dark:bg-blue-400/20 dark:text-blue-300"
-                : "bg-slate-100 text-slate-500 dark:bg-white/[0.06] dark:text-slate-400"
+                ? "text-blue-600/80 dark:text-blue-400/80"
+                : "text-slate-400 dark:text-slate-500"
             }`}
           >
             {onlinePeerCount}
@@ -115,92 +115,81 @@ export const Sidebar: React.FC<SidebarProps> = ({
       icon: Laptop,
       badge:
         pendingPairCount > 0 ? (
-          <span className="tabular-metric flex h-5 min-w-[20px] items-center justify-center rounded-full bg-amber-500 px-1.5 text-[10px] font-semibold text-white">
+          <span className="tabular-metric flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-semibold text-white">
             {pendingPairCount}
           </span>
         ) : hostRunning ? (
           <span
-            className="h-2 w-2 rounded-full bg-emerald-500"
+            className="h-1.5 w-1.5 rounded-full bg-emerald-500"
             title="本机可被控"
           />
         ) : undefined,
     },
     {
-      id: "diagnostics",
-      label: "网络体检",
-      icon: Activity,
+      id: "settings",
+      label: "设置",
+      icon: Settings,
       badge:
         diagOverall === "error" ? (
-          <span className="h-2 w-2 rounded-full bg-rose-500" title="存在异常项" />
+          <span className="h-1.5 w-1.5 rounded-full bg-rose-500" title="存在异常项" />
         ) : diagOverall === "warn" ? (
-          <span className="h-2 w-2 rounded-full bg-amber-500" title="存在提醒项" />
+          <span className="h-1.5 w-1.5 rounded-full bg-amber-500" title="存在提醒项" />
+        ) : availableUpdateVersion ? (
+          <span
+            className="h-1.5 w-1.5 rounded-full bg-blue-500"
+            title={`发现新版本 v${availableUpdateVersion}`}
+          />
         ) : undefined,
-    },
-    {
-      id: "settings",
-      label: "系统设置",
-      icon: Settings,
-      badge: availableUpdateVersion ? (
-        <span
-          className="rounded-full bg-blue-600 px-1.5 py-0.5 text-[10px] font-semibold text-white dark:bg-blue-500"
-          title={`发现新版本 v${availableUpdateVersion}`}
-        >
-          新
-        </span>
-      ) : undefined,
     },
   ];
 
   return (
-    <aside className="flex h-full w-[216px] shrink-0 flex-col border-r border-[#E5E9F0] bg-white select-none dark:border-white/[0.07] dark:bg-[#141720]">
+    <aside className="flex h-full w-[200px] shrink-0 flex-col border-r border-slate-900/[0.07] bg-[#F2F4F7] select-none dark:border-white/[0.06] dark:bg-[#11141B]">
       {/* Brand Header */}
-      <div className="flex items-center gap-2.5 px-4 pt-5 pb-5">
+      <div className="flex items-center gap-2.5 px-3.5 pt-4 pb-4">
         <img
           src={prismDeskIcon}
           alt=""
-          width={36}
-          height={36}
-          className="h-9 w-9 shrink-0"
+          width={28}
+          height={28}
+          className="h-7 w-7 shrink-0"
         />
-        <div className="min-w-0">
-          <div className="flex items-center gap-1.5">
-            <span className="text-[15px] font-bold tracking-tight text-slate-900 dark:text-slate-100">
-              PrismDesk
-            </span>
-            {appVersion && (
-              <button
-                type="button"
-                onClick={onOpenUpdate}
-                title={
-                  availableUpdateVersion
-                    ? `当前 v${appVersion} · 发现新版本 v${availableUpdateVersion}`
-                    : `当前版本 v${appVersion} · 点击检查更新`
-                }
-                className={`tabular-metric rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold transition ${
-                  availableUpdateVersion
-                    ? "bg-blue-600 text-white hover:bg-blue-700 dark:bg-blue-500 dark:hover:bg-blue-400"
-                    : "bg-slate-100 text-slate-500 hover:bg-slate-200/80 hover:text-slate-700 dark:bg-white/[0.07] dark:text-slate-400 dark:hover:bg-white/[0.12] dark:hover:text-slate-200"
-                }`}
-              >
-                v{appVersion}
-              </button>
-            )}
+        <div className="min-w-0 flex-1">
+          <div className="truncate text-[14px] leading-tight font-semibold tracking-[-0.015em] text-slate-900 dark:text-slate-100">
+            PrismDesk
           </div>
-          <div className="flex items-center gap-1.5">
-            <span className="truncate text-[11px] text-slate-400 dark:text-slate-500">
-              极速远程控制
-            </span>
-            {isDemoMode && (
-              <span className="rounded bg-blue-50 px-1 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-blue-600 dark:bg-blue-500/15 dark:text-blue-300">
-                Demo
-              </span>
-            )}
-          </div>
+          {(appVersion || isDemoMode) && (
+            <div className="mt-0.5 flex items-center gap-1.5">
+              {appVersion && (
+                <button
+                  type="button"
+                  onClick={onOpenUpdate}
+                  title={
+                    availableUpdateVersion
+                      ? `当前 v${appVersion} · 发现新版本 v${availableUpdateVersion}`
+                      : `当前版本 v${appVersion} · 点击检查更新`
+                  }
+                  className={`tabular-metric rounded font-mono text-[10.5px] leading-none font-medium transition-colors ${
+                    availableUpdateVersion
+                      ? "bg-blue-500/10 px-1 py-0.5 text-blue-600 hover:bg-blue-500/15 dark:bg-blue-500/15 dark:text-blue-400 dark:hover:bg-blue-500/25"
+                      : "text-slate-400 hover:text-slate-600 dark:text-slate-500 dark:hover:text-slate-300"
+                  }`}
+                >
+                  v{appVersion}
+                </button>
+              )}
+              {isDemoMode && (
+                <span className="rounded bg-slate-900/[0.06] px-1 py-[1px] text-[9px] leading-tight font-medium uppercase tracking-wide text-slate-500 dark:bg-white/[0.08] dark:text-slate-400">
+                  Demo
+                </span>
+              )}
+            </div>
+          )}
         </div>
       </div>
 
       {/* Primary Navigation */}
-      <nav className="flex-1 space-y-1 px-3" aria-label="主导航">
+      <nav className="flex-1 space-y-0.5 px-2.5" aria-label="主导航">
         {navItems.map((item) => {
           const Icon = item.icon;
           const active = activeTab === item.id;
@@ -209,15 +198,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
               key={item.id}
               type="button"
               onClick={() => onSelectTab(item.id)}
-              className={`group flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-[13px] font-medium transition-all duration-150 ${
+              className={`group flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-[13px] font-medium transition-colors duration-150 ${
                 active
-                  ? "bg-blue-50 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400"
-                  : "text-slate-600 hover:bg-slate-100/80 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-white/[0.05] dark:hover:text-slate-100"
+                  ? "bg-blue-600/[0.09] text-blue-600 dark:bg-blue-500/[0.14] dark:text-blue-400"
+                  : "text-slate-600 hover:bg-slate-900/[0.045] hover:text-slate-900 dark:text-slate-400 dark:hover:bg-white/[0.05] dark:hover:text-slate-100"
               }`}
             >
               <span className="flex items-center gap-2.5">
                 <Icon
-                  className={`h-[17px] w-[17px] transition-colors ${
+                  className={`h-4 w-4 transition-colors ${
                     active
                       ? "text-blue-600 dark:text-blue-400"
                       : "text-slate-400 group-hover:text-slate-600 dark:text-slate-500 dark:group-hover:text-slate-300"
@@ -232,52 +221,37 @@ export const Sidebar: React.FC<SidebarProps> = ({
       </nav>
 
       {/* Sidebar Footer */}
-      <div className="space-y-2.5 border-t border-[#E5E9F0] p-3 dark:border-white/[0.07]">
-        {/* Available Update Compact Pill */}
+      <div className="space-y-1.5 border-t border-slate-900/[0.07] p-2.5 dark:border-white/[0.06]">
+        {/* Available Update Single-Line Compact Pill */}
         {availableUpdateVersion && (
           <button
             type="button"
             onClick={onOpenUpdate}
-            className="flex w-full items-center justify-between gap-2 rounded-xl border border-blue-200 bg-blue-50/90 px-3 py-2 text-left transition hover:bg-blue-100/80 dark:border-blue-500/30 dark:bg-blue-500/15 dark:hover:bg-blue-500/20"
+            className="flex w-full items-center gap-2 rounded-lg bg-blue-600/[0.08] px-2.5 py-1.5 text-left transition-colors hover:bg-blue-600/[0.13] dark:bg-blue-500/[0.14] dark:hover:bg-blue-500/[0.2]"
           >
-            <div className="flex min-w-0 items-center gap-2">
-              <ArrowUpCircle className="h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" />
-              <div className="min-w-0">
-                <div className="truncate text-[11px] font-semibold text-blue-800 dark:text-blue-200">
-                  发现新版本 v{availableUpdateVersion}
-                </div>
-                <div className="truncate text-[10px] text-blue-600/85 dark:text-blue-300/80">
-                  点击查看并一键更新
-                </div>
-              </div>
-            </div>
+            <ArrowUpCircle className="h-3.5 w-3.5 shrink-0 text-blue-600 dark:text-blue-400" />
+            <span className="tabular-metric truncate text-[12px] font-medium text-blue-700 dark:text-blue-300">
+              新版本 v{availableUpdateVersion}
+            </span>
           </button>
         )}
 
-        {/* Compact Account / Network Pathway Status Card (always clickable to switch pathway or sign out) */}
+        {/* Compact Account / Network Pathway Status Row */}
         {tsReady ? (
           <button
             type="button"
             onClick={onOpenTailscaleLogin}
-            title="点击管理账号或切换组网登录途径"
-            className="w-full rounded-xl border border-slate-200/80 bg-slate-50/90 px-3 py-2.5 text-left transition hover:border-blue-300 hover:bg-blue-50/40 dark:border-white/[0.06] dark:bg-[#1B1F2A] dark:hover:border-blue-500/35"
+            title="管理账号或切换组网方式"
+            className="w-full rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-slate-900/[0.045] dark:hover:bg-white/[0.05]"
           >
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5">
-                <span className="relative flex h-2 w-2">
-                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-50" />
-                  <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-500" />
-                </span>
-                <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-200">
-                  {providerTitle}
-                </span>
-              </div>
-              <span className="tabular-metric text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
-                {onlinePeerCount} 台在线
+            <div className="flex items-center gap-2">
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" />
+              <span className="truncate text-[12px] font-medium text-slate-700 dark:text-slate-200">
+                {providerTitle}
               </span>
             </div>
             {(tailscaleStatus?.account_email || selfIp) && (
-              <div className="tabular-metric mt-1 truncate font-mono text-[11px] text-slate-500 dark:text-slate-400">
+              <div className="tabular-metric mt-0.5 truncate pl-3.5 font-mono text-[11px] text-slate-400 dark:text-slate-500">
                 {tailscaleStatus?.account_email ?? selfIp}
               </div>
             )}
@@ -286,57 +260,46 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <button
             type="button"
             onClick={onOpenTailscaleLogin}
-            className="flex w-full items-center justify-between rounded-xl border border-blue-200/80 bg-blue-50/70 px-3 py-2.5 text-left transition hover:bg-blue-100/70 dark:border-blue-500/25 dark:bg-blue-500/10 dark:hover:bg-blue-500/15"
+            title="管理账号或切换组网方式"
+            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-slate-900/[0.045] dark:hover:bg-white/[0.05]"
           >
-            <div className="min-w-0">
-              <div className="flex items-center gap-1.5">
-                <RefreshCw className="h-3 w-3 animate-spin text-blue-600 dark:text-blue-400" />
-                <span className="text-[11px] font-semibold text-blue-800 dark:text-blue-300">
-                  正在恢复连接…
-                </span>
-              </div>
-              <p className="mt-0.5 truncate text-[10px] text-blue-700/80 dark:text-blue-400/80">
-                点击打开登录 / 网络设置
-              </p>
-            </div>
+            <RefreshCw className="h-3 w-3 shrink-0 animate-spin text-blue-500 dark:text-blue-400" />
+            <span className="truncate text-[12px] font-medium text-slate-700 dark:text-slate-200">
+              正在恢复连接…
+            </span>
           </button>
         ) : (
           <button
             type="button"
             onClick={onOpenTailscaleLogin}
-            className="flex w-full items-center justify-between rounded-xl border border-amber-200 bg-amber-50/80 px-3 py-2.5 text-left transition hover:bg-amber-100/70 dark:border-amber-500/25 dark:bg-amber-500/10 dark:hover:bg-amber-500/15"
+            className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-slate-900/[0.045] dark:hover:bg-white/[0.05]"
           >
-            <div className="min-w-0">
-              <div className="flex items-center gap-1.5">
-                <span className="h-2 w-2 rounded-full bg-amber-500" />
-                <span className="text-[11px] font-semibold text-amber-800 dark:text-amber-300">
-                  登录 / 组网方式
-                </span>
-              </div>
-              <p className="mt-0.5 truncate text-[10px] text-amber-700/80 dark:text-amber-400/80">
-                内置 Tailscale 免装直连
-              </p>
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" />
+              <span className="truncate text-[12px] font-medium text-amber-700 dark:text-amber-300">
+                登录 / 组网
+              </span>
             </div>
-            <LogIn className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+            <LogIn className="h-3.5 w-3.5 shrink-0 text-slate-400 dark:text-slate-500" />
           </button>
         )}
 
-        {/* Bottom Action Row: Theme Toggle + Refresh */}
-        <div className="flex items-center gap-1.5">
+        {/* Bottom Action Row: Borderless Theme Toggle + Refresh */}
+        <div className="flex items-center justify-between gap-1 pt-0.5">
           <button
             type="button"
             onClick={onToggleTheme}
-            className="flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-[#E5E9F0] bg-white px-2.5 py-2 text-xs font-medium text-slate-600 transition hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900 dark:border-white/[0.08] dark:bg-[#1B1F2A] dark:text-slate-300 dark:hover:border-white/[0.15] dark:hover:text-white"
+            className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[12px] font-medium text-slate-500 transition-colors hover:bg-slate-900/[0.045] hover:text-slate-900 dark:text-slate-400 dark:hover:bg-white/[0.05] dark:hover:text-slate-100"
             title={theme === "light" ? "切换到深色模式" : "切换到浅色模式"}
           >
             {theme === "light" ? (
               <>
-                <Sun className="h-3.5 w-3.5 text-amber-500" />
+                <Sun className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400" />
                 <span>浅色</span>
               </>
             ) : (
               <>
-                <Moon className="h-3.5 w-3.5 text-blue-400" />
+                <Moon className="h-3.5 w-3.5 text-slate-400" />
                 <span>深色</span>
               </>
             )}
@@ -348,7 +311,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             disabled={isRefreshing}
             aria-label="刷新状态"
             title="刷新设备与网络状态"
-            className="flex h-[34px] w-[36px] shrink-0 items-center justify-center rounded-xl border border-[#E5E9F0] bg-white text-slate-500 transition hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900 disabled:opacity-50 dark:border-white/[0.08] dark:bg-[#1B1F2A] dark:text-slate-400 dark:hover:border-white/[0.15] dark:hover:text-white"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-500 transition-colors hover:bg-slate-900/[0.045] hover:text-slate-900 disabled:opacity-50 dark:text-slate-400 dark:hover:bg-white/[0.05] dark:hover:text-slate-100"
           >
             <RefreshCw
               className={`h-3.5 w-3.5 ${isRefreshing ? "animate-spin text-blue-600 dark:text-blue-400" : ""}`}

@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "PrismDesk",
-  "version": "0.1.11",
+  "version": "0.1.12",
   "identifier": "org.prismdesk.app",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -20,7 +20,7 @@
         "minHeight": 640,
         "resizable": true,
         "center": true,
-        "backgroundColor": "#F6F8FB"
+        "backgroundColor": "#F7F8FA"
       }
     ],
     "security": {

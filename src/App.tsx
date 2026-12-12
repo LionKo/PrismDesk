@@ -1,3 +1,5 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
@@ -320,6 +322,8 @@ export function App() {
     useState<UpdateDownloadProgress | null>(null);
   const [downloadedUpdate, setDownloadedUpdate] =
     useState<DownloadedUpdateInfo | null>(null);
+  const [installChoice, setInstallChoice] = useState<boolean | null>(null);
+  const [updateResume, setUpdateResume] = useState("");
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const lastUpdateCheckAtRef = useRef<number>(0);
@@ -398,6 +402,17 @@ export function App() {
       kind === "error" ? 5000 : 3200
     );
   }, []);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const subscriptions = [
+      listen<string>("prismdesk://update-resume", ({ payload }) => setUpdateResume(payload)),
+      listen<string>("prismdesk://update-resume-result", ({ payload }) => notify(payload)),
+    ];
+    return () => {
+      for (const subscription of subscriptions) void subscription.then((off) => off());
+    };
+  }, [notify]);
 
   const flushPendingConfigPatch = useCallback(() => {
     const patch = pendingPatchRef.current;
@@ -1832,7 +1847,7 @@ export function App() {
                 onCheckForUpdates={() => handleCheckForUpdates(false)}
                 onStartDownloadUpdate={handleStartDownloadUpdate}
                 onCancelDownloadUpdate={handleCancelDownloadUpdate}
-                onInstallUpdate={handleInstallUpdate}
+                onInstallUpdate={setInstallChoice}
                 onOpenUpdateModal={() => setUpdateModalOpen(true)}
                 onOpenReleasePage={handleOpenReleasePage}
                 onHideToTray={handleHideToTray}
@@ -1931,7 +1946,7 @@ export function App() {
         error={updateError}
         onStartDownload={handleStartDownloadUpdate}
         onCancelDownload={handleCancelDownloadUpdate}
-        onInstallUpdate={handleInstallUpdate}
+        onInstallUpdate={setInstallChoice}
         onIgnoreVersion={handleIgnoreUpdateVersion}
         onOpenReleasePage={handleOpenReleasePage}
         onClose={() => setUpdateModalOpen(false)}
@@ -1993,6 +2008,38 @@ export function App() {
       )}
 
       {/* Subtle Toast Notification */}
+      {installChoice !== null && (
+        <div className="fixed inset-0 z-[200] flex items-center justify-center bg-black/45 p-5"
+          onKeyDown={(e) => { if (e.key === "Escape") setInstallChoice(null); }}>
+          <section role="alertdialog" aria-modal="true" aria-labelledby="install-title"
+            className="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl dark:bg-slate-900">
+            <h2 id="install-title" className="text-base font-semibold">安装更新会暂时断开远程连接</h2>
+            <p className="mt-3 text-sm leading-6 text-slate-600 dark:text-slate-300">
+              请先保存工作。安装时 PrismDesk 会关闭并重启远程服务。
+              {installChoice && hostStatus?.run_mode === "windows_service_worker"
+                ? "系统服务将验证官方签名。支持此功能的控制端会等待最多两分钟，确认新版本上线后尝试重连。"
+                : "Windows 可能要求本机管理员确认。若无人能在这台电脑上确认，建议稍后安装。安装后请手动重连。"}
+            </p>
+            <div className="mt-5 flex justify-end gap-3 text-sm">
+              <button type="button" autoFocus onClick={() => setInstallChoice(null)}
+                className="rounded-lg border border-slate-300 px-4 py-2">稍后安装</button>
+              <button type="button" className="rounded-lg bg-blue-600 px-4 py-2 text-white"
+                onClick={() => { setInstallChoice(null); void handleInstallUpdate(installChoice); }}>
+                确认安装
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
+      {updateResume && (
+        <div role="status" className="fixed inset-x-0 bottom-6 z-[120] mx-auto flex w-fit max-w-[90vw] items-center gap-4 rounded-xl bg-slate-900 px-5 py-3 text-sm text-white shadow-xl">
+          <Loader2 className="h-4 w-4 animate-spin" />
+          <span>{updateResume}</span>
+          <button className="whitespace-nowrap font-semibold text-blue-300"
+            onClick={() => { void invoke("cancel_update_reconnect"); setUpdateResume(""); }}>取消重连</button>
+        </div>
+      )}
+
       {toast && !powerUndoToast && (
         <div
           role="status"

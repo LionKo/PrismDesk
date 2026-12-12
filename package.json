@@ -1,7 +1,7 @@
 {
   "name": "prismdesk",
   "private": true,
-  "version": "0.1.14",
+  "version": "0.1.15",
   "description": "PrismDesk — Open-source (GPL-3.0) unified native Windows 11 remote desktop (embedded streaming client, headless host service, virtual display/audio, and embedded/system Tailscale, Headscale & LAN)",
   "license": "GPL-3.0-only",
   "type": "module",

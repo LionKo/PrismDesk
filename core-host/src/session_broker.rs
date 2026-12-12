@@ -365,8 +365,10 @@ mod windows_impl {
         );
 
         let mut child: Option<WorkerChild> = None;
+        let mut updater = crate::signed_update::Pending::new();
 
         while !*stop_rx.borrow() {
+            updater.poll(&logs);
             let active_session = unsafe { WTSGetActiveConsoleSessionId() };
 
             // Check running worker health & session alignment

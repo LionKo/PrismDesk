@@ -97,6 +97,8 @@ pub fn classify_https_io_error(stage: &str, err: std::io::Error) -> GameStreamEr
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerInfo {
+    #[serde(default)]
+    pub prismdesk_version: Option<String>,
     pub hostname: String,
     pub unique_id: String,
     pub app_version: String,
@@ -1139,6 +1141,7 @@ pub fn parse_server_info_xml(
         .unwrap_or(0);
 
     Ok(ServerInfo {
+        prismdesk_version: extract_xml_tag(xml, "prismdesk_version"),
         hostname,
         unique_id,
         app_version,

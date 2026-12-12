@@ -180,6 +180,9 @@ impl Default for StreamSessionConfig {
 /// Live telemetry counters for the active control & media session (useful for diagnostics & tests).
 #[derive(Debug, Default)]
 pub struct SessionTelemetry {
+    #[cfg(windows)]
+    pub displayed_desktop: Mutex<Option<String>>,
+    pub pending_update: Mutex<Option<(String, Instant)>>,
     pub via_derp: AtomicBool,
     pub enet_peer_connected: AtomicBool,
     pub start_b_received: AtomicBool,
@@ -205,6 +208,18 @@ pub struct SessionTelemetry {
 }
 
 impl SessionTelemetry {
+    pub fn announce_update(&self, target: String) {
+        if let Ok(mut slot) = self.pending_update.lock() {
+            *slot = Some((target, Instant::now()));
+        }
+    }
+
+    pub fn update_target(&self) -> Option<String> {
+        self.pending_update.lock().ok()?.as_ref()
+            .filter(|(_, at)| at.elapsed() < Duration::from_secs(20))
+            .map(|(version, _)| version.clone())
+    }
+
     pub fn record_capture_us(&self, us: u64) {
         let prev = self.capture_us_ema.load(Ordering::Relaxed);
         let next = if prev == 0 { us } else { (prev * 7 + us) / 8 };
@@ -254,19 +269,59 @@ impl IdrDebounceGate {
         }
     }
 
+    fn ready(&self, now: Instant) -> bool {
+        self.last_idr_at.is_none_or(|t| now.saturating_duration_since(t) >= self.min_interval)
+    }
+
     pub fn should_emit_idr(&mut self, now: Instant, force_immediate: bool) -> bool {
         if force_immediate {
             self.last_idr_at = Some(now);
             return true;
         }
-        let allowed = self
-            .last_idr_at
-            .map(|t| now.saturating_duration_since(t) >= self.min_interval)
-            .unwrap_or(true);
+        let allowed = self.ready(now);
         if allowed {
             self.last_idr_at = Some(now);
         }
         allowed
+    }
+}
+
+/// Track actual encoded output. Static desktops send keepalives and don't need
+/// to produce fresh DXGI frames. A keyframe request is fulfilled only on queueing an IDR.
+#[derive(Default)]
+struct VideoRecovery {
+    pending: bool,
+    waiting_since: Option<Instant>,
+    last_output: Option<Instant>,
+    last_retry: Option<Instant>,
+}
+
+impl VideoRecovery {
+    fn tick(&mut self, now: Instant) -> bool {
+        let output = *self.last_output.get_or_insert(now);
+        if now.saturating_duration_since(output) >= Duration::from_secs(4)
+            || self.waiting_since.is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(4)) {
+            *self = Self { last_output: Some(now), ..Self::default() };
+            return true;
+        }
+        if self.last_retry.is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(1)) {
+            self.pending = true;
+        }
+        false
+    }
+
+    fn requested(&mut self, now: Instant) {
+        self.pending = false;
+        self.waiting_since.get_or_insert(now);
+        self.last_retry = Some(now);
+    }
+
+    fn queued(&mut self, now: Instant, idr: bool) {
+        self.last_output = Some(now);
+        if idr {
+            self.waiting_since = None;
+            self.last_retry = None;
+        }
     }
 }
 
@@ -2612,11 +2667,15 @@ impl StreamingSessionManager {
                                                 .and_then(|g| *g);
                                             let switched = ctrl_desktop_switched
                                                 .swap(false, Ordering::AcqRel);
-                                            if let Err(e) = injector.inject_with_bounds(
-                                                input_ev,
-                                                bounds,
-                                                switched,
-                                            ) {
+                                            #[cfg(windows)]
+                                            let checked = ctrl_telemetry.displayed_desktop.lock().ok()
+                                                .and_then(|d| d.clone());
+                                            #[cfg(windows)]
+                                            let injected = injector.verify_displayed_desktop(checked.as_deref(), switched, input_ev)
+                                                .and_then(|_| injector.inject_with_bounds(input_ev, bounds, false));
+                                            #[cfg(not(windows))]
+                                            let injected = injector.inject_with_bounds(input_ev, bounds, switched);
+                                            if let Err(e) = injected {
                                                 let should_log = last_input_err_log
                                                     .map(|t| t.elapsed() >= Duration::from_secs(3))
                                                     .unwrap_or(true);
@@ -3060,11 +3119,13 @@ impl StreamingSessionManager {
                     let mut last_gpu_nv12: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D> = None;
                     let mut gpu_path_failed = false;
 
-                    let open_encoder = |cap_opt: &Option<DxgiDesktopCapturer>| -> Result<MftHardwareEncoder, crate::encoder::EncoderError> {
+                    let open_encoder = |cap_opt: &Option<DxgiDesktopCapturer>, rate: u32| -> Result<MftHardwareEncoder, crate::encoder::EncoderError> {
                         #[cfg(windows)]
                         {
                             let d3d_dev = cap_opt.as_ref().map(|c| c.d3d11_device());
-                            MftHardwareEncoder::open_with_d3d11(enc_cfg.clone(), d3d_dev.as_ref())
+                            let mut config = enc_cfg.clone();
+                            config.bitrate_kbps = rate;
+                            MftHardwareEncoder::open_with_d3d11(config, d3d_dev.as_ref())
                         }
                         #[cfg(not(windows))]
                         {
@@ -3073,7 +3134,7 @@ impl StreamingSessionManager {
                         }
                     };
 
-                    let mut encoder: Option<MftHardwareEncoder> = match open_encoder(&capturer) {
+                    let mut encoder: Option<MftHardwareEncoder> = match open_encoder(&capturer, abr.current_kbps()) {
                         Ok(enc) => {
                             if let Ok(mut name_slot) = vid_telemetry.encoder_name.lock() {
                                 *name_slot = enc.friendly_name().to_string();
@@ -3138,6 +3199,9 @@ impl StreamingSessionManager {
                     let mut last_cap_retry = Instant::now();
                     let mut last_enc_retry = Instant::now();
                     let mut last_enc_err_log: Option<Instant> = None;
+                    let mut recovery = VideoRecovery::default();
+                    #[cfg(windows)]
+                    let mut desktop_check = Instant::now();
                     let mut peer_seen_live = false;
                     let mut force_idr_immediate = false;
                     let mut fps_window_start = Instant::now();
@@ -3145,9 +3209,28 @@ impl StreamingSessionManager {
                     let sleep_ms = (1000 / vid_thread_cfg.fps.max(1)).clamp(4, 16) as u64;
 
                     while vid_thread_stop.load(Ordering::Relaxed) {
-                        // Live blackout / display target switch requested (e.g. /privacy?blackout=0|1)
-                        if vid_capture_reopen.swap(false, Ordering::AcqRel) {
+                        let now = Instant::now();
+                        let stalled = vid_telemetry.video_peer_discovered.load(Ordering::Acquire)
+                            && recovery.tick(now);
+                        #[cfg(windows)]
+                        let desktop_changed = if desktop_check.elapsed() >= Duration::from_millis(150) {
+                            desktop_check = now;
+                            let active = crate::input::windows_impl::input_desktop(false).ok();
+                            (capturer.is_some() || encoder.is_some()) &&
+                                (active.is_none() || active != crate::input::windows_impl::thread_desktop_name())
+                        } else { false };
+                        #[cfg(not(windows))]
+                        let desktop_changed = false;
+                        if vid_capture_reopen.swap(false, Ordering::AcqRel) || stalled || desktop_changed {
+                            #[cfg(windows)]
+                            if let Ok(mut name) = vid_telemetry.displayed_desktop.lock() { *name = None; }
+                            encoder = None;
                             capturer = None;
+                            gpu_path_failed = false;
+                            nv12_scratch.clear();
+                            last_enc_retry = now - Duration::from_secs(3);
+                            vid_desktop_switched.store(true, Ordering::Release);
+                            recovery = VideoRecovery::default();
                             #[cfg(windows)]
                             {
                                 last_gpu_nv12 = None;
@@ -3157,7 +3240,7 @@ impl StreamingSessionManager {
                             force_idr_immediate = true;
                             vid_thread_logs.info(
                                 "capture",
-                                "Display privacy target updated; reopening DXGI Desktop Duplication",
+                                format!("Reopening capture and encoder (video stalled={stalled}, desktop changed={desktop_changed})"),
                             );
                         }
 
@@ -3232,11 +3315,11 @@ impl StreamingSessionManager {
                         }
 
                         // Retry MFT encoder open every 2s if initial open failed
-                        if encoder.is_none()
+                        if encoder.is_none() && capturer.is_some()
                             && last_enc_retry.elapsed() >= Duration::from_secs(2)
                         {
                             last_enc_retry = Instant::now();
-                            match open_encoder(&capturer) {
+                            match open_encoder(&capturer, abr.current_kbps()) {
                                 Ok(enc) => {
                                     if let Ok(mut name_slot) = vid_telemetry.encoder_name.lock() {
                                         *name_slot = enc.friendly_name().to_string();
@@ -3301,8 +3384,11 @@ impl StreamingSessionManager {
 
                         let peer_ready =
                             vid_telemetry.video_peer_discovered.load(Ordering::Acquire);
-                        let idr_pending = vid_idr_requested.load(Ordering::Acquire)
-                            || vid_telemetry.idr_requested.load(Ordering::Acquire);
+                        // Consume both signals even on forced frames; retain a coalesced
+                        // request across debounce, empty captures and queue backpressure.
+                        recovery.pending |= vid_idr_requested.swap(false, Ordering::AcqRel);
+                        recovery.pending |= vid_telemetry.idr_requested.swap(false, Ordering::AcqRel);
+                        let idr_pending = force_idr_immediate || (recovery.pending && idr_gate.ready(now_loop));
 
                         // Pace capture/encode to configured target FPS (coalesce excess 120/144/240Hz frames)
                         if peer_ready && !idr_pending {
@@ -3453,7 +3539,17 @@ impl StreamingSessionManager {
                             wait_timer.sleep(Duration::from_millis(sleep_ms));
                         }
                         if drop_capturer {
+                            #[cfg(windows)]
+                            {
+                                last_gpu_nv12 = None;
+                                if let Ok(mut name) = vid_telemetry.displayed_desktop.lock() { *name = None; }
+                            }
+                            nv12_scratch.clear();
+                            encoder = None;
                             capturer = None;
+                            gpu_path_failed = false;
+                            last_enc_retry = Instant::now() - Duration::from_secs(3);
+                            continue;
                         }
 
                         // Handle static desktop / pure-cursor wakeups without spinning CPU or trapping MFT frames
@@ -3516,27 +3612,19 @@ impl StreamingSessionManager {
                             let first_after_peer = !peer_seen_live;
                             peer_seen_live = true;
 
-                            let any_idr_req = first_after_peer
-                                || force_idr_immediate
-                                || vid_idr_requested.swap(false, Ordering::AcqRel)
-                                || vid_telemetry.idr_requested.swap(false, Ordering::AcqRel);
                             let immediate_idr = first_after_peer || force_idr_immediate;
-                            force_idr_immediate = false;
-
-                            // Pre-encode backpressure check: if the 2-frame UDP send queue is already full
-                            // and this is not a forced IDR, drop BEFORE encoding so the P-frame reference
-                            // chain is never broken (eliminating post-encode drop -> IDR storm loops!).
-                            if should_encode && !any_idr_req && vid_tx.capacity() == 0 {
-                                vid_telemetry
-                                    .frames_dropped
-                                    .fetch_add(1, Ordering::Relaxed);
+                            recovery.pending |= immediate_idr;
+                            if should_encode && vid_tx.capacity() == 0 {
+                                vid_telemetry.frames_dropped.fetch_add(1, Ordering::Relaxed);
+                                wait_timer.sleep(Duration::from_millis(2));
                                 continue;
                             }
-
-                            if any_idr_req {
-                                vid_telemetry.idr_requested.store(false, Ordering::Release);
-                                if idr_gate.should_emit_idr(Instant::now(), immediate_idr) {
-                                    let _ = enc.request_keyframe();
+                            if !should_drain_only && recovery.pending &&
+                                idr_gate.should_emit_idr(Instant::now(), immediate_idr) {
+                                force_idr_immediate = false;
+                                recovery.requested(Instant::now());
+                                if !matches!(enc.request_keyframe(), Ok(true)) {
+                                    vid_thread_logs.warn("encoder", "MFT rejected keyframe request; waiting for IDR before retry");
                                 }
                             }
 
@@ -3656,6 +3744,14 @@ impl StreamingSessionManager {
                                                 .fetch_add(1, Ordering::Relaxed);
                                             // Sending dropped an already-encoded frame; request a debounced IDR.
                                             vid_idr_requested.store(true, Ordering::Release);
+                                        } else if has_gpu_tex || has_cpu_nv12 {
+                                            recovery.queued(Instant::now(), is_idr);
+                                            #[cfg(windows)]
+                                            if is_idr {
+                                                if let Ok(mut name) = vid_telemetry.displayed_desktop.lock() {
+                                                    *name = crate::input::windows_impl::thread_desktop_name();
+                                                }
+                                            }
                                         }
                                     }
 
@@ -4253,6 +4349,42 @@ mod tests {
             "per-frame pacing budget must stay <= 2ms, got {}us",
             pace.max_frame_budget_us
         );
+    }
+
+    #[test]
+    fn update_notice_expires_without_a_restart() {
+        let telemetry = SessionTelemetry::default();
+        telemetry.announce_update("0.1.16".into());
+        assert!(telemetry.update_target().is_some());
+        telemetry.pending_update.lock().unwrap().as_mut().unwrap().1 -= Duration::from_secs(21);
+        assert!(telemetry.update_target().is_none());
+    }
+
+    #[test]
+    fn keyframe_recovery_retries_unsatisfied_requests_and_rebuilds_only_on_stall() {
+        let t = Instant::now();
+        let mut r = VideoRecovery::default();
+        let mut gate = IdrDebounceGate::new(Duration::from_millis(250));
+        assert!(gate.should_emit_idr(t, true));
+        r.requested(t);
+        r.pending = true;
+        assert!(!gate.ready(t + Duration::from_millis(80)));
+        assert!(r.pending && gate.ready(t + Duration::from_millis(250)));
+        r.requested(t + Duration::from_millis(250));
+        let later = t + Duration::from_millis(1300);
+        r.queued(later, false);
+        assert!(!r.tick(later) && r.pending);
+        r.requested(later);
+        r.queued(t + Duration::from_secs(4), false);
+        assert!(r.tick(t + Duration::from_secs(4)));
+        r.requested(t + Duration::from_secs(5));
+        for i in 5..20 {
+            let now = t + Duration::from_secs(i);
+            r.queued(now, i == 5);
+            assert!(!r.tick(now) && !r.pending);
+        }
+        assert!(r.tick(t + Duration::from_secs(23)));
+        assert!(!r.tick(t + Duration::from_secs(24)));
     }
 
     #[test]

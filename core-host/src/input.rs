@@ -9,6 +9,8 @@ pub const PRISMDESK_INPUT_EXTRA_INFO: usize = 0x5052_534D;
 
 #[derive(Debug, Error)]
 pub enum InputError {
+    #[error("Input desktop unavailable: {0}")]
+    Desktop(String),
     #[error("Win32 SendInput failed: injected {sent} of {expected} events")]
     SendInputFailed { sent: u32, expected: u32 },
 }
@@ -286,20 +288,41 @@ impl Win32InputInjector {
         }
     }
 
+    #[cfg(windows)]
+    pub(crate) fn verify_displayed_desktop(
+        &mut self,
+        displayed: Option<&str>,
+        switched: bool,
+        event: InputEvent,
+    ) -> Result<(), InputError> {
+        // Check every key/button, even during the short desktop-name cache window.
+        let force = switched || !matches!(event, InputEvent::MouseMoveAbsolute { .. } | InputEvent::MouseMoveRelative { .. });
+        self.sync_input_desktop(force);
+        if displayed.is_none() || self.last_desktop_name.as_deref() != displayed {
+            return Err(InputError::Desktop("waiting for a frame from the active desktop".into()));
+        }
+        Ok(())
+    }
+
     pub fn inject_with_bounds(
         &mut self,
         event: InputEvent,
         monitor_bounds: Option<MonitorBounds>,
         desktop_switched: bool,
     ) -> Result<(), InputError> {
-        self.record_event_state(event);
         #[cfg(windows)]
         {
             self.sync_input_desktop(desktop_switched);
-            windows_impl::inject_win32(event, monitor_bounds)
+            if self.last_desktop_name.is_none() {
+                return Err(InputError::Desktop("desktop switch failed".into()));
+            }
+            windows_impl::inject_win32(event, monitor_bounds)?;
+            self.record_event_state(event);
+            Ok(())
         }
         #[cfg(not(windows))]
         {
+            self.record_event_state(event);
             let _ = (event, monitor_bounds, desktop_switched);
             Ok(())
         }
@@ -307,7 +330,7 @@ impl Win32InputInjector {
 }
 
 #[cfg(windows)]
-mod windows_impl {
+pub(crate) mod windows_impl {
     use super::*;
     use std::ffi::c_void;
     use std::ffi::OsString;
@@ -541,71 +564,57 @@ mod windows_impl {
         None
     }
 
-    pub fn attach_thread_to_input_desktop() -> Option<String> {
+    pub(crate) fn thread_desktop_name() -> Option<String> {
+        use windows::Win32::System::{StationsAndDesktops::GetThreadDesktop, Threading::GetCurrentThreadId};
+        unsafe { desktop_name(GetThreadDesktop(GetCurrentThreadId()).ok()?) }
+    }
+
+    // Only close handles we opened, and only after detaching from that desktop.
+    thread_local! {
+        static ATTACHED: std::cell::Cell<Option<HDESK>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(crate) fn input_desktop(attach: bool) -> Result<String, String> {
         unsafe {
-            let desk = OpenInputDesktop(
-                Default::default(),
-                false,
-                DESKTOP_ACCESS_FLAGS(DESKTOP_FULL_ACCESS),
-            )
-            .or_else(|_| {
-                OpenInputDesktop(
-                    Default::default(),
-                    false,
-                    DESKTOP_ACCESS_FLAGS(DESKTOP_INPUT_FALLBACK_ACCESS),
-                )
-            });
-            if let Ok(desk) = desk {
-                let name = desktop_name(desk);
-                let _ = SetThreadDesktop(desk);
+            let desk = OpenInputDesktop(Default::default(), false, DESKTOP_ACCESS_FLAGS(DESKTOP_FULL_ACCESS))
+                .or_else(|_| OpenInputDesktop(Default::default(), false, DESKTOP_ACCESS_FLAGS(DESKTOP_INPUT_FALLBACK_ACCESS)))
+                .map_err(|e| format!("OpenInputDesktop: {e}"))?;
+            let Some(name) = desktop_name(desk) else {
                 let _ = CloseDesktop(desk);
-                return name;
+                return Err("cannot identify active desktop".into());
+            };
+            if !attach || thread_desktop_name().as_ref() == Some(&name) {
+                let _ = CloseDesktop(desk);
+                return Ok(name);
             }
-            None
+            if let Err(e) = SetThreadDesktop(desk) {
+                let _ = CloseDesktop(desk);
+                return Err(format!("SetThreadDesktop: {e}"));
+            }
+            if let Some(old) = ATTACHED.with(|slot| slot.replace(Some(desk))) {
+                let _ = CloseDesktop(old);
+            }
+            if thread_desktop_name().as_ref() != Some(&name) {
+                return Err("desktop changed during attachment".into());
+            }
+            Ok(name)
         }
     }
 
-    /// Re-attaches the thread to the active Win32 input desktop whenever `force` is true,
-    /// on first call, or at most every 250ms when the active desktop name changed (e.g. Lock Screen/UAC).
     pub fn sync_thread_input_desktop(
         last_name: &mut Option<String>,
         last_check: &mut Option<Instant>,
         force: bool,
     ) -> bool {
-        if !force {
-            if let Some(t) = last_check {
-                if t.elapsed() < Duration::from_millis(250) {
-                    return false;
-                }
-            }
+        if !force && last_name.is_some()
+            && last_check.is_some_and(|t| t.elapsed() < Duration::from_millis(100)) {
+            return false;
         }
         *last_check = Some(Instant::now());
-
-        unsafe {
-            let desk = OpenInputDesktop(
-                Default::default(),
-                false,
-                DESKTOP_ACCESS_FLAGS(DESKTOP_FULL_ACCESS),
-            )
-            .or_else(|_| {
-                OpenInputDesktop(
-                    Default::default(),
-                    false,
-                    DESKTOP_ACCESS_FLAGS(DESKTOP_INPUT_FALLBACK_ACCESS),
-                )
-            });
-            let Ok(desk) = desk else {
-                return false;
-            };
-            let cur_name = desktop_name(desk);
-            let changed = force || last_name.is_none() || *last_name != cur_name;
-            if changed {
-                let _ = SetThreadDesktop(desk);
-                *last_name = cur_name;
-            }
-            let _ = CloseDesktop(desk);
-            changed
-        }
+        let name = input_desktop(true).ok();
+        let changed = name.is_some() && name != *last_name;
+        *last_name = name;
+        changed
     }
 
     pub fn inject_win32(
@@ -621,22 +630,25 @@ mod windows_impl {
         if sent == expected {
             return Ok(());
         }
-        // Active input desktop may have switched to Winlogon (Lock Screen) or Secure Desktop (UAC).
-        // Re-attach the control thread to the active input desktop and retry SendInput once.
-        let _ = attach_thread_to_input_desktop();
-        let retry_sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
-        if retry_sent != expected {
-            return Err(InputError::SendInputFailed {
-                sent: retry_sent,
-                expected,
-            });
-        }
-        Ok(())
+        // Never replay a partial event or a click on a different desktop.
+        Err(InputError::SendInputFailed { sent, expected })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn desktop_guard_blocks_unknown_or_other_desktops_without_injecting() {
+        let mut injector = super::Win32InputInjector::default();
+        let event = super::InputEvent::MouseMoveRelative { dx: 0, dy: 0 };
+        assert!(injector.verify_displayed_desktop(None, true, event).is_err());
+        assert!(injector.verify_displayed_desktop(Some("not-the-active-desktop"), true, event).is_err());
+        if let Ok(name) = super::windows_impl::input_desktop(false) {
+            assert!(injector.verify_displayed_desktop(Some(&name), true, event).is_ok());
+        }
+    }
+
     use super::*;
 
     #[test]

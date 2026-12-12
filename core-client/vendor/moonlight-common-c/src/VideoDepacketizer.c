@@ -36,6 +36,8 @@ static unsigned int nextFrameNumber;
 static unsigned int startFrameNumber;
 static bool waitingForNextSuccessfulFrame;
 static bool waitingForIdrFrame;
+// Retry a lost refresh only while complete dependent frames are still arriving.
+static uint64_t lastRecoveryRequestUs;
 static bool waitingForRefInvalFrame;
 static unsigned int lastPacketInStream;
 static bool decodingFrame;
@@ -93,6 +95,7 @@ void initializeVideoDepacketizer(int pktSize) {
     PltCreateMutex(&stateLock);
     LbqInitializeLinkedBlockingQueue(&decodeUnitQueue, 15);
 
+    lastRecoveryRequestUs = 0;
     nextFrameNumber = 1;
     startFrameNumber = 0;
     waitingForNextSuccessfulFrame = false;
@@ -1184,12 +1187,15 @@ static void processRtpPayloadLocked(PNV_VIDEO_PACKET videoPacket, int length,
         if (waitingForIdrFrame || waitingForRefInvalFrame) {
             // IDR wait takes priority over RFI wait (and an IDR frame will satisfy both)
             if (waitingForIdrFrame) {
-                Limelog("Waiting for IDR frame\n");
+                uint64_t nowUs = PltGetMicroseconds();
 
                 // We wait for the first fully received frame after a loss to approximate
                 // detection of the recovery of the network. Requesting an IDR frame while
                 // the network is unstable will just contribute to congestion collapse.
-                if (waitingForNextSuccessfulFrame) {
+                if (waitingForNextSuccessfulFrame || lastRecoveryRequestUs == 0 ||
+                        nowUs - lastRecoveryRequestUs >= 1000000ULL) {
+                    lastRecoveryRequestUs = nowUs;
+                    Limelog("Waiting for IDR frame; requesting refresh\n");
                     LiRequestIdrFrame();
                 }
             }

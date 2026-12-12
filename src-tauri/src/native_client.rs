@@ -34,6 +34,7 @@ use std::thread;
 use std::time::Duration;
 
 mod route;
+pub(crate) mod resume;
 pub(crate) use route::spawn_idle_keepalive;
 
 static LOG_SINK_INIT: Once = Once::new();
@@ -1039,6 +1040,7 @@ pub async fn connect_native_session(
     window: tauri::WebviewWindow,
     options: StreamLaunchOptions,
 ) -> Result<ActiveSession, String> {
+    resume::cancel_update_reconnect();
     let _attempt = CONNECT_IN_PROGRESS
         .try_lock()
         .map_err(|_| "正在建立另一个串流连接，请稍后再试。".to_string())?;
@@ -1051,8 +1053,12 @@ pub async fn connect_native_session(
         options.host_name.trim().to_string()
     };
 
-    match connect_native_session_inner(options, target_hwnd).await {
-        Ok(session) => Ok(session),
+    let generation = resume::generation();
+    match connect_native_session_inner(options.clone(), target_hwnd, None).await {
+        Ok(session) => {
+            resume::watch(window, options, &session, generation);
+            Ok(session)
+        },
         Err(err) => {
             logger::log_entry(
                 LogLevel::Error,
@@ -1068,6 +1074,7 @@ pub async fn connect_native_session(
 async fn connect_native_session_inner(
     options: StreamLaunchOptions,
     target_hwnd: Option<isize>,
+    resume_pin: Option<&str>,
 ) -> Result<ActiveSession, String> {
     let host_ip = validate_host(&options.host_ip).map_err(|e| format!("目标地址非法: {e}"))?;
     let app_name = validate_app_name(&options.app_name)?;
@@ -1129,6 +1136,9 @@ async fn connect_native_session_inner(
     let mut pinned_cert = load_pinned_host_cert(&host_ip)
         .filter(|pem| !pem.trim().is_empty() && parse_pem_certificate(pem).is_ok());
     let has_valid_pair = config::is_host_paired_in_config(&host_ip) && pinned_cert.is_some();
+    if resume_pin.is_some() && (!has_valid_pair || pinned_cert.as_deref() != resume_pin) {
+        return Err("配对信息已变化，已取消更新后重连".into());
+    }
     let mut host_name = if options.host_name.trim().is_empty() {
         host_ip.clone()
     } else {
@@ -1324,7 +1334,7 @@ async fn connect_native_session_inner(
     let info = match attempt {
         Ok(session_info) => session_info,
         Err(first_err)
-            if lan_ip.is_none() && decide_connect_retry_action(&first_err, is_ts_peer, did_autopair)
+            if resume_pin.is_none() && lan_ip.is_none() && decide_connect_retry_action(&first_err, is_ts_peer, did_autopair)
                 == ConnectFailureAction::AutopairRetry =>
         {
             logger::log_entry(
@@ -1391,6 +1401,7 @@ async fn connect_native_session_inner(
 
 #[tauri::command]
 pub async fn disconnect_native_session(host_ip: String) -> Result<bool, String> {
+    resume::cancel_update_reconnect();
     ensure_client_log_sink();
     let target = validate_host(&host_ip).map_err(|e| format!("目标地址非法: {e}"))?;
     let target_for_log = target.clone();

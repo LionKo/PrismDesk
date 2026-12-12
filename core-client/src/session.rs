@@ -195,7 +195,19 @@ static LIMELIGHT_LIFECYCLE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static LIMELIGHT_CONNECTED: AtomicBool = AtomicBool::new(false);
 static GLOBAL_STREAM_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+// Only a remote transport termination may consume an authenticated restart notice.
+// Closing the window or using Disconnect never arms a reconnect.
+static REMOTE_RESTART: Mutex<Option<(String, String, Instant)>> = Mutex::new(None);
+
+pub fn take_remote_restart(session_id: &str) -> Option<String> {
+    let mut slot = REMOTE_RESTART.lock().ok()?;
+    if slot.as_ref()?.0 != session_id { return None; }
+    let (_, target, when) = slot.take()?;
+    (when.elapsed() < Duration::from_secs(30)).then_some(target)
+}
+
 struct ActiveNativeSession {
+    restart: Option<(String, Instant)>,
     info: NativeSessionInfo,
     window: Arc<StreamWindowHandle>,
     stopping: Arc<AtomicBool>,
@@ -565,6 +577,15 @@ unsafe extern "C" fn cl_connection_terminated(error_code: c_int) {
     );
     if let Ok(active) = active_session_slot().lock() {
         if let Some(sess) = active.as_ref() {
+            if !sess.stopping.load(Ordering::Acquire) && !sess.window.is_closed() {
+                if let Some((version, at)) = &sess.restart {
+                    if at.elapsed() < Duration::from_secs(30) {
+                        if let Ok(mut slot) = REMOTE_RESTART.lock() {
+                            *slot = Some((sess.info.session_id.clone(), version.clone(), *at));
+                        }
+                    }
+                }
+            }
             sess.window.request_close();
         }
     }
@@ -1617,6 +1638,7 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
 
     if let Ok(mut slot) = active_session_slot().lock() {
         *slot = Some(ActiveNativeSession {
+            restart: None,
             info: session_info.clone(),
             window: window.clone(),
             stopping: stopping.clone(),
@@ -1932,8 +1954,20 @@ fn spawn_session_sync_workers(
                 };
                 let mut since_seq: u64 = 0;
                 while !win.is_closed() && !stop.load(Ordering::Acquire) {
-                    let path = format!("/prismdesk/cursor?since={since_seq}&timeout_ms=8000");
-                    match sess.request_binary("GET", &path, &[], &[], Duration::from_secs(12)) {
+                    let path = format!("/prismdesk/cursor?since={since_seq}&timeout_ms=2000");
+                    let result = sess.request_binary("GET", &path, &[], &[], Duration::from_secs(6));
+                    if let Ok(resp) = &result {
+                        if let Some(target) = resp.headers.get("x-prismdesk-update")
+                            .filter(|v| cert.is_some() && matches!(resp.status, 200 | 204) && v.len() < 32
+                                && v.bytes().all(|b| b.is_ascii_digit() || b == b'.')) {
+                            if let Ok(mut slot) = active_session_slot().lock() {
+                                if let Some(active) = slot.as_mut().filter(|s| Arc::ptr_eq(&s.window, &win)) {
+                                    active.restart = Some((target.clone(), Instant::now()));
+                                }
+                            }
+                        }
+                    }
+                    match result {
                         Ok(resp) if resp.status == 200 => {
                             if let Ok(snap) =
                                 crate::cursor::RemoteCursorSnapshot::decode_wire(&resp.body)
@@ -2229,6 +2263,18 @@ pub fn rewrite_rtsp_url_port(url: &str, new_host: &str, new_port: u16) -> String
 
 #[cfg(test)]
 mod rtsp_rewrite_tests {
+    #[test]
+    fn remote_update_notice_is_session_bound_single_use_and_expires() {
+        use super::{take_remote_restart, REMOTE_RESTART};
+        use std::time::{Duration, Instant};
+        *REMOTE_RESTART.lock().unwrap() = Some(("first".into(), "0.1.16".into(), Instant::now()));
+        assert!(take_remote_restart("other").is_none());
+        assert_eq!(take_remote_restart("first").as_deref(), Some("0.1.16"));
+        assert!(take_remote_restart("first").is_none());
+        *REMOTE_RESTART.lock().unwrap() = Some(("old".into(), "0.1.16".into(), Instant::now() - Duration::from_secs(31)));
+        assert!(take_remote_restart("old").is_none());
+    }
+
     use super::{
         build_client_telemetry_snapshot, get_active_session_telemetry, rewrite_rtsp_url_port,
         NativeConnectRequest,

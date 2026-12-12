@@ -373,6 +373,10 @@ try {
         $wintunPath,
         $bomFile
     )
+    if (-not $BuildOnly -or [Security.Cryptography.CngKey]::Exists('PrismDesk.Release.RSA.v1')) {
+        & (Join-Path $repoRoot 'scripts\sign-release.ps1') -Installer $setupExe
+        $releaseAssets += "$setupExe.sig"
+    }
     foreach ($asset in $releaseAssets) {
         if (-not (Test-Path -LiteralPath $asset -PathType Leaf)) {
             throw "Expected release asset missing: $asset"
@@ -412,7 +416,7 @@ try {
             Invoke-Checked -FilePath 'gh' -Arguments @('release', 'delete', $tagName, '--repo', $ReleaseRepo, '--yes')
         }
 
-        Write-Step "Uploading 8 assets to draft GitHub Release $tagName (race-free against cloud CI)..."
+        Write-Step "Uploading 9 assets to draft GitHub Release $tagName (race-free against cloud CI)..."
         $ghCreateArgs = @(
             'release', 'create', $tagName
         ) + $releaseAssets + @(

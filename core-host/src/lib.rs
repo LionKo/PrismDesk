@@ -18,6 +18,7 @@ pub mod power;
 pub mod privacy;
 pub mod rtsp;
 pub mod session_broker;
+pub mod signed_update;
 pub mod stream;
 pub mod stream_crypto;
 pub mod tailscale_whois;

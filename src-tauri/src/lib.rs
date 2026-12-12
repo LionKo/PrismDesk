@@ -214,6 +214,7 @@ pub fn run() {
             native_client::connect_native_session,
             native_client::disconnect_native_session,
             native_client::get_active_sessions,
+            native_client::resume::cancel_update_reconnect,
             native_client::get_session_telemetry,
             native_client::get_local_display_profile,
             native_client::remote_power_action,

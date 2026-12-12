@@ -295,6 +295,7 @@ async fn live_moonlight_common_c_full_pair_rtsp_enet_video_and_input_e2e() {
     let (server_info, launch_resp) = tokio::task::spawn_blocking(move || {
         let info = gs.get_server_info_https().expect("HTTPS /serverinfo");
         assert!(info.pair_status, "client must be reported as paired over mTLS");
+        assert_eq!(info.prismdesk_version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
 
         let apps = gs.get_app_list().expect("HTTPS /applist");
         assert!(apps.iter().any(|a| a.id == 1 && a.title == "Desktop"));
@@ -427,7 +428,13 @@ async fn live_moonlight_common_c_full_pair_rtsp_enet_video_and_input_e2e() {
     assert!(launch_resp.route_updates);
     assert!(engine.sessions.telemetry().via_derp.load(Ordering::Acquire));
     assert!(!engine.sessions.update_derp_route(rikey_id, "different-client", false));
+    assert!(engine.sessions.telemetry().update_target().is_none());
+    engine.sessions.telemetry().announce_update("0.1.16".to_owned());
     tokio::task::spawn_blocking(move || {
+        let notice = route_client.request_binary("GET", "/prismdesk/cursor?since=0&timeout_ms=50",
+            &[], &[], Duration::from_secs(2)).unwrap();
+        assert!(matches!(notice.status, 200 | 204));
+        assert_eq!(notice.headers.get("x-prismdesk-update").map(String::as_str), Some("0.1.16"));
         assert!(route_client.report_stream_route(rikey_id.wrapping_add(1), false).is_err());
         route_client.report_stream_route(rikey_id, false).unwrap();
     }).await.unwrap();

@@ -1154,8 +1154,68 @@ fn ensure_path_inside_updates_dir(path: &Path) -> Result<PathBuf, String> {
     Ok(canonical_file)
 }
 
+// The normal user process handles the relaunch. Never launch the GUI as SYSTEM.
+#[cfg(windows)]
+fn relaunch_after_service_update(version: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let path = std::env::current_exe().map_err(|e| e.to_string())?;
+    let shell = PathBuf::from(std::env::var_os("SystemRoot").ok_or("找不到 Windows")?)
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    std::process::Command::new(shell)
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command",
+            r#"$end=(Get-Date).AddMinutes(3); while ((Get-Date) -lt $end) {
+                Start-Sleep -Seconds 2
+                $app=Get-Item -LiteralPath $env:PRISMDESK_RESTART_APP -ErrorAction SilentlyContinue
+                $svc=Get-Service -Name PrismDeskService -ErrorAction SilentlyContinue
+                if ($app.VersionInfo.ProductVersion -eq $env:PRISMDESK_RESTART_VERSION -and $svc.Status -eq 'Running') {
+                    Start-Sleep -Seconds 3
+                    Start-Process -FilePath $app.FullName
+                    break
+                }
+            }"#])
+        .env("PRISMDESK_RESTART_APP", path).env("PRISMDESK_RESTART_VERSION", version)
+        .creation_flags(0x08000000).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+async fn stage_official_update(path: &Path) -> Result<(), String> {
+    use prismdesk_host::ipc::{send_ipc_request_async, IpcRequest, IpcResponseData, DEFAULT_PIPE_NAME};
+    let file = path.file_name().and_then(|v| v.to_str()).ok_or("安装包名称错误")?;
+    let version = file.strip_prefix("PrismDesk-Setup-")
+        .and_then(|v| v.strip_suffix("-x64.exe")).ok_or("服务更新仅支持官方稳定版")?;
+    if !version.bytes().all(|c| c.is_ascii_digit() || c == b'.') || !is_newer_version(current_app_version(), version) {
+        return Err("仅允许安装更新的稳定版本".into());
+    }
+    let url = format!("https://github.com/{DEFAULT_GITHUB_REPO}/releases/download/v{version}/{file}.sig");
+    let mut response = build_http_client(20, true)?.get(url).send().await
+        .and_then(|r| r.error_for_status()).map_err(|e| format!("无法下载官方签名，未安装更新。{e}"))?;
+    let mut signature = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+        if signature.len() + chunk.len() > 820 { return Err("更新签名过长".into()); }
+        signature.extend_from_slice(&chunk);
+    }
+    let proof = String::from_utf8(signature).map_err(|_| "更新签名格式错误")?;
+    if tokio::fs::metadata(path).await.map_err(|e| e.to_string())?.len() > 32 * 1024 * 1024 {
+        return Err("更新包超出服务安装大小限制，请使用安装向导".into());
+    }
+    let bytes = tokio::fs::read(path).await.map_err(|e| e.to_string())?;
+    if prismdesk_host::signed_update::verify(&proof, &bytes).map_err(|_| "官方签名验证未通过，已停止安装")? != version {
+        return Err("签名版本与安装包不符".into());
+    }
+    let request = IpcRequest::StageSignedUpdate { proof, installer_hex: hex::encode(bytes) };
+    let result = tokio::time::timeout(Duration::from_secs(30), send_ipc_request_async(DEFAULT_PIPE_NAME, request))
+        .await.map_err(|_| "更新服务未及时响应，请先确认安装状态")??;
+    if !result.ok || !matches!(result.data, Some(IpcResponseData::Bool(true))) {
+        return Err(result.error.unwrap_or_else(|| "后台服务未接受更新".into()));
+    }
+    if let Err(e) = relaunch_after_service_update(version) {
+        logger::log_entry(LogLevel::Warn, LogComponent::App, "prismdesk::updater", format!("更新后需手动重新打开客户端：{e}"));
+    }
+    Ok(())
+}
+
 #[tauri::command]
-pub fn install_downloaded_update(
+pub async fn install_downloaded_update(
     app: AppHandle,
     installer_path: String,
     expected_sha256: Option<String>,
@@ -1166,6 +1226,21 @@ pub fn install_downloaded_update(
     require_verified_installer_sha256(&safe_path, expected_sha256.as_deref())?;
 
     let silent_mode = silent.unwrap_or(true);
+    #[cfg(windows)]
+    if silent_mode && configured_repo() == DEFAULT_GITHUB_REPO {
+        let service = tokio::task::spawn_blocking(crate::host_ipc::query_host_status_snapshot_sync)
+            .await.ok().flatten();
+        if service.is_some_and(|s| s.run_mode == "windows_service_worker") {
+            stage_official_update(&safe_path).await?;
+            logger::log_entry(LogLevel::Info, LogComponent::App, "prismdesk::updater",
+                "官方签名已验证，系统服务已接受更新，即将断开当前会话");
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(750)).await;
+                app.exit(0);
+            });
+            return Ok(true);
+        }
+    }
     let args = if silent_mode {
         "/S /UPDATE=1 /RELAUNCH=1"
     } else {

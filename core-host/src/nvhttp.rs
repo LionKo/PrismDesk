@@ -577,17 +577,21 @@ async fn handle_http_connection<S>(
                         .unwrap_or(15_000)
                         .clamp(50, 25_000);
                     let hub = state.sessions.cursor_hub();
-                    match hub
-                        .wait_since(since, std::time::Duration::from_millis(timeout_ms))
-                        .await
-                    {
+                    let telemetry = state.sessions.telemetry();
+                    let cursor = hub.wait_since(since, std::time::Duration::from_millis(timeout_ms)).await;
+                    let mut headers = Vec::new();
+                    if let Some(target) = telemetry.update_target() {
+                        headers.push(("X-PrismDesk-Update", target));
+                    }
+                    match cursor {
                         Some(snap) => {
                             let wire = snap.encode_wire();
+                            headers.push(("X-Cursor-Seq", snap.seq.to_string()));
                             write_http_response(
                                 &mut stream,
                                 200,
                                 "application/octet-stream",
-                                &[("X-Cursor-Seq", snap.seq.to_string())],
+                                &headers,
                                 &wire,
                                 allow_keep_alive,
                             )
@@ -599,7 +603,7 @@ async fn handle_http_connection<S>(
                                 &mut stream,
                                 204,
                                 "application/octet-stream",
-                                &[],
+                                &headers,
                                 &[],
                                 allow_keep_alive,
                             )
@@ -1540,9 +1544,11 @@ pub fn build_serverinfo_xml(state: &NvHttpState, paired: bool) -> String {
         ));
     }
 
+    let release = env!("CARGO_PKG_VERSION");
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <root status_code="200">
+  <prismdesk_version>{release}</prismdesk_version>
   <hostname>{host_escaped}</hostname>
   <appversion>7.1.431.-1</appversion>
   <GfeVersion>3.23.0.74</GfeVersion>

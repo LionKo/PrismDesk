@@ -116,6 +116,10 @@ pub struct HostStatusSnapshot {
 #[serde(tag = "method", content = "params", rename_all = "PascalCase")]
 pub enum IpcRequest {
     GetHostStatus,
+    StageSignedUpdate {
+        proof: String,
+        installer_hex: String,
+    },
     StartStreamingHost,
     StopStreamingHost,
     ApprovePendingPair {
@@ -431,6 +435,23 @@ pub async fn dispatch_ipc_request(
 ) -> IpcEnvelopeResponse {
     let id = env.id;
     match env.request {
+        #[cfg(windows)]
+        IpcRequest::StageSignedUpdate { proof, installer_hex }
+            if engine.config.run_mode == "windows_service_worker" => {
+            static STAGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let result = tokio::task::spawn_blocking(move || {
+                let _guard = STAGING.try_lock().map_err(|_| "update already in progress")?;
+                crate::signed_update::stage(&proof, &installer_hex)
+            }).await.unwrap_or_else(|_| Err("update verification failed".into()));
+            match result {
+                Ok(target) => {
+                    engine.sessions.telemetry().announce_update(target);
+                    IpcEnvelopeResponse::ok(id, IpcResponseData::Bool(true))
+                }
+                Err(e) => IpcEnvelopeResponse::err(id, e),
+            }
+        }
+        IpcRequest::StageSignedUpdate { .. } => IpcEnvelopeResponse::err(id, "updates require the installed service"),
         IpcRequest::GetHostStatus => {
             IpcEnvelopeResponse::ok(id, IpcResponseData::HostStatus(engine.status_snapshot()))
         }

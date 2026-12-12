@@ -200,7 +200,7 @@ impl DxgiDesktopCapturer {
     ) -> Result<Self, CaptureError> {
         #[cfg(windows)]
         {
-            windows_impl::attach_thread_to_input_desktop();
+            crate::input::windows_impl::input_desktop(true).map_err(CaptureError::Dxgi)?;
             let inner =
                 windows_impl::DxgiCapturerInner::create(prefer_virtual, target_output_name)?;
             Ok(Self {
@@ -232,7 +232,7 @@ impl DxgiDesktopCapturer {
     pub fn recover_after_desktop_switch(&mut self) -> Result<(), CaptureError> {
         #[cfg(windows)]
         {
-            windows_impl::attach_thread_to_input_desktop();
+            crate::input::windows_impl::input_desktop(true).map_err(CaptureError::Dxgi)?;
             self.inner = windows_impl::DxgiCapturerInner::create(
                 self.prefer_virtual,
                 self.target_output_name.as_deref(),
@@ -450,34 +450,6 @@ mod windows_impl {
         IDXGIOutputDuplication, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_WAIT_TIMEOUT,
         DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
     };
-    use windows::Win32::System::StationsAndDesktops::{
-        CloseDesktop, OpenInputDesktop, SetThreadDesktop, DESKTOP_ACCESS_FLAGS,
-    };
-
-    const DESKTOP_FULL_ACCESS: u32 = 0x01FF;
-    const GENERIC_READ_DESKTOP: u32 = 0x0001_0000 | 0x0001 | 0x0040 | 0x0100;
-
-    pub fn attach_thread_to_input_desktop() {
-        unsafe {
-            let desk = OpenInputDesktop(
-                Default::default(),
-                false,
-                DESKTOP_ACCESS_FLAGS(DESKTOP_FULL_ACCESS),
-            )
-            .or_else(|_| {
-                OpenInputDesktop(
-                    Default::default(),
-                    false,
-                    DESKTOP_ACCESS_FLAGS(GENERIC_READ_DESKTOP),
-                )
-            });
-            if let Ok(desk) = desk {
-                let _ = SetThreadDesktop(desk);
-                let _ = CloseDesktop(desk);
-            }
-        }
-    }
-
     pub fn enumerate_dxgi_adapters_live() -> Result<Vec<(String, u32, u32)>, CaptureError> {
         unsafe {
             let factory: IDXGIFactory1 = CreateDXGIFactory1()

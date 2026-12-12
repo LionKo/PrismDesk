@@ -302,6 +302,8 @@ pub struct StreamLaunchOptions {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveSession {
+    #[serde(default)]
+    pub network_route: Option<ConnectionType>,
     pub session_id: String,
     pub host_ip: String,
     pub host_name: String,

@@ -36,6 +36,7 @@ pub enum ClientCodec {
 
 #[derive(Debug, Clone)]
 pub struct NativeConnectRequest {
+    pub initial_derp: bool,
     pub host_ip: String,
     /// Optional logical peer IP (e.g. `100.64.x.y`) when `host_ip` is a local tunnel (`127.0.0.1`).
     pub logical_host_ip: Option<String>,
@@ -76,6 +77,7 @@ pub struct NativeConnectRequest {
 impl Default for NativeConnectRequest {
     fn default() -> Self {
         Self {
+            initial_derp: false,
             host_ip: String::new(),
             logical_host_ip: None,
             host_name: String::new(),
@@ -161,6 +163,8 @@ pub fn build_client_telemetry_snapshot(
 
 #[derive(Debug, Clone)]
 pub struct NativeSessionInfo {
+    /// Session discriminator for the optional authenticated route extension.
+    pub route_launch_id: Option<u32>,
     pub session_id: String,
     pub host_ip: String,
     pub host_name: String,
@@ -776,6 +780,7 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
     }
 
     let launch_params = LaunchParameters {
+        initial_derp: req.initial_derp,
         app_id,
         width: req.width,
         height: req.height,
@@ -1597,6 +1602,7 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
         Utc::now().timestamp_millis()
     );
     let session_info = NativeSessionInfo {
+        route_launch_id: launch_resp.route_updates.then_some(rikey_id),
         session_id,
         host_ip: logical_ip,
         host_name: req.host_name.clone(),

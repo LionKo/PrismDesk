@@ -12,7 +12,8 @@
 use crate::log_ring::HostLogRing;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+#[cfg(windows)]
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, Weak};
@@ -24,8 +25,34 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 const NET_IPC_PIPE: &str = r"\\.\pipe\PrismDeskNetIPC";
+
+// Unit tests exercising disable/shutdown must never stop the installed service.
+#[cfg(all(windows, test))]
+const NET_IPC_PIPE: &str = r"\\.\pipe\PrismDeskNetIPC-UnitTest";
+
+const TUN_START_TIMEOUT: Duration = Duration::from_secs(15);
+const IPC_MISS_LIMIT: u8 = 3;
+
+#[derive(Default)]
+struct WatchdogProbes {
+    generation: Option<u64>,
+    misses: u8,
+}
+
+impl WatchdogProbes {
+    fn stalled(&mut self, generation: u64, uptime: Duration, reachable: bool) -> bool {
+        if self.generation != Some(generation) || reachable || uptime < TUN_START_TIMEOUT {
+            self.generation = Some(generation);
+            self.misses = 0;
+        }
+        if !reachable && uptime >= TUN_START_TIMEOUT {
+            self.misses = self.misses.saturating_add(1);
+        }
+        self.misses >= IPC_MISS_LIMIT
+    }
+}
 
 /// Watchdog poll interval checking `prismdesk-net --tun` liveness when TUN mode is enabled.
 pub const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_secs(3);
@@ -201,19 +228,20 @@ impl EmbeddedTunSupervisor {
     /// boots `prismdesk-net.exe --tun --autostart` cleanly in the background and arms
     /// the supervisor watchdog to self-heal unexpected exits.
     pub fn boot_if_enabled(&self) {
+        let _op = self.inner.op_lock.lock().unwrap_or_else(|e| e.into_inner());
         let cfg = self.load_config();
         if !cfg.enabled {
             return;
         }
         {
             let mut ctrl = self.inner.control.lock().unwrap_or_else(|e| e.into_inner());
-            if ctrl.shutting_down {
+            // A manual enable/disable might have won the race with this boot task.
+            if ctrl.shutting_down || ctrl.generation != 0 {
                 return;
             }
             ctrl.desired_enabled = true;
             ctrl.generation = ctrl.generation.wrapping_add(1);
         }
-        let _op = self.inner.op_lock.lock().unwrap_or_else(|e| e.into_inner());
         match self
             .inner
             .start_tun_child_locked(cfg.control_url.as_deref(), None)
@@ -227,7 +255,7 @@ impl EmbeddedTunSupervisor {
             Err(err) => {
                 self.inner.logs.warn(
                     "network",
-                    format!("PrismDeskService 启动期跳过 Wintun 整机虚拟网卡模式: {err}"),
+                    format!("Wintun 启动未就绪，将由后台继续检查: {err}"),
                 );
             }
         }
@@ -286,6 +314,13 @@ impl EmbeddedTunSupervisor {
         }
 
         let _op = self.inner.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let observed_gen = {
+            let ctrl = self.inner.control.lock().unwrap_or_else(|e| e.into_inner());
+            if ctrl.shutting_down {
+                return Err("服务正在关闭，暂时无法启动 Wintun。".into());
+            }
+            ctrl.generation
+        };
         let (health, cur_url, _) = self.inner.reap_and_probe_child_health();
         let ipc_alive = if health == ChildHealth::Alive {
             ping_net_ipc()
@@ -308,10 +343,12 @@ impl EmbeddedTunSupervisor {
             migrate_tsnet_state_if_missing(seed_root, &self.state_dir());
         }
 
-        self.save_config(&next_cfg)?;
         {
             let mut ctrl = self.inner.control.lock().unwrap_or_else(|e| e.into_inner());
-            ctrl.shutting_down = false;
+            if ctrl.shutting_down || ctrl.generation != observed_gen {
+                return Err("已取消启用 Wintun。".into());
+            }
+            self.save_config(&next_cfg)?;
             ctrl.desired_enabled = true;
             ctrl.generation = ctrl.generation.wrapping_add(1);
             self.inner.wake_cv.notify_all();
@@ -402,6 +439,7 @@ impl SupervisorInner {
 
     fn watchdog_loop(weak: Weak<Self>) {
         let mut backoff = WatchdogBackoff::new();
+        let mut probes = WatchdogProbes::default();
 
         loop {
             let Some(inner) = weak.upgrade() else {
@@ -424,10 +462,14 @@ impl SupervisorInner {
             let (health, _cur_url, uptime) = inner.reap_and_probe_child_health();
             match health {
                 ChildHealth::Alive => {
-                    if uptime.is_some_and(|u| u >= WATCHDOG_STABLE_UPTIME) {
+                    let uptime = uptime.unwrap_or_default();
+                    let reachable = ping_net_ipc();
+                    if reachable && uptime >= WATCHDOG_STABLE_UPTIME {
                         backoff.reset();
                     }
-                    continue;
+                    if !probes.stalled(observed_gen, uptime, reachable) {
+                        continue;
+                    }
                 }
                 ChildHealth::Missing => {
                     if ping_net_ipc() {
@@ -456,7 +498,7 @@ impl SupervisorInner {
             inner.logs.warn(
                 "network",
                 format!(
-                    "检测到 prismdesk-net --tun 异常退出，将在 {}s 后自动拉起恢复 (attempt={})",
+                    "prismdesk-net --tun {health:?} 且 IPC 不可用，将在 {}s 后尝试恢复 (attempt={})",
                     delay.as_secs(),
                     backoff.consecutive_quick_exits()
                 ),
@@ -503,10 +545,12 @@ impl SupervisorInner {
 
             // Skip respawn if another path (e.g. set_tun_mode(true)) already revived the child.
             let (recheck_health, _, _) = inner.reap_and_probe_child_health();
-            if recheck_health == ChildHealth::Alive && ping_net_ipc() {
+            if recheck_health != ChildHealth::Exited && ping_net_ipc() {
+                probes = WatchdogProbes::default();
                 continue;
             }
 
+            probes = WatchdogProbes::default();
             match inner.start_tun_child_locked(fresh_cfg.control_url.as_deref(), None) {
                 Ok(()) => {
                     inner.logs.info(
@@ -559,8 +603,6 @@ impl SupervisorInner {
 
         // Stop any existing user-space or previous TUN daemon cleanly so Named Pipe is free.
         self.stop_tun_child_locked();
-        shutdown_existing_net_ipc_daemon();
-
         let state_dir = self.state_dir();
         let _ = fs::create_dir_all(&state_dir);
 
@@ -597,15 +639,26 @@ impl SupervisorInner {
             slot.spawned_at = Some(Instant::now());
         }
 
-        // Wait up to 4 seconds for Named Pipe IPC to come online
-        let deadline = Instant::now() + Duration::from_secs(4);
+        // Cold boots can take several seconds to create Wintun and the Windows routes.
+        let deadline = Instant::now() + TUN_START_TIMEOUT;
         while Instant::now() < deadline {
+            if self.reap_and_probe_child_health().0 != ChildHealth::Alive {
+                return Err("内置网络进程在 IPC 就绪前退出，请检查 Wintun 和系统 Tailscale 冲突。".into());
+            }
             if ping_net_ipc() {
                 return Ok(());
+            }
+            if self.control.lock().unwrap_or_else(|e| e.into_inner()).shutting_down {
+                return Err("服务正在关闭，停止等待 Wintun。".into());
             }
             std::thread::sleep(Duration::from_millis(80));
         }
 
+        // A slow boot gets further probes before restarting. A first-time
+        // enable has no watchdog yet and must not leave a stray adapter.
+        if !self.control.lock().unwrap_or_else(|e| e.into_inner()).desired_enabled {
+            self.stop_tun_child_locked();
+        }
         Err("已启动 prismdesk-net.exe --tun 但等待本地 IPC 就绪超时，请查看系统权限与 wintun.dll。".to_string())
     }
 
@@ -735,24 +788,51 @@ fn is_official_tailscale_service_running() -> bool {
 }
 
 #[cfg(windows)]
-fn ping_net_ipc() -> bool {
+fn net_ipc_request(path: &str, request: &[u8], timeout: Duration) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{HANDLE, ERROR_NO_DATA};
+    use windows::Win32::System::Pipes::{SetNamedPipeHandleState, PIPE_NOWAIT};
+
     let Ok(mut pipe) = fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(NET_IPC_PIPE)
+        .open(path)
     else {
         return false;
     };
-    if pipe
-        .write_all(b"{\"method\":\"ping\"}\n")
-        .and_then(|_| pipe.flush())
-        .is_err()
-    {
+    // A stalled daemon can accept a connection but never answer. Neither
+    // read_line nor FlushFileBuffers is bounded on a blocking Windows pipe.
+    let handle = HANDLE(pipe.as_raw_handle());
+    if unsafe { SetNamedPipeHandleState(handle, Some(&PIPE_NOWAIT), None, None) }.is_err()
+        || pipe.write_all(request).is_err() {
         return false;
     }
-    let mut line = String::new();
-    let mut reader = BufReader::new(pipe);
-    reader.read_line(&mut line).is_ok() && line.contains("\"ok\":true")
+    let deadline = Instant::now() + timeout;
+    let mut buf = [0u8; 1024];
+    let mut used = 0;
+    while Instant::now() < deadline && used < buf.len() {
+        match pipe.read(&mut buf[used..]) {
+            // std::fs::File can translate an empty non-blocking pipe into Ok(0).
+            Ok(0) => std::thread::sleep(Duration::from_millis(10)),
+            Ok(n) => {
+                used += n;
+                if buf[..used].contains(&b'\n') {
+                    return serde_json::from_slice::<serde_json::Value>(&buf[..used])
+                        .is_ok_and(|reply| reply["ok"] == true);
+                }
+            }
+            Err(e) if e.raw_os_error() == Some(ERROR_NO_DATA.0 as i32) => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn ping_net_ipc() -> bool {
+    net_ipc_request(NET_IPC_PIPE, b"{\"method\":\"ping\"}\n", Duration::from_millis(750))
 }
 
 #[cfg(not(windows))]
@@ -762,15 +842,7 @@ fn ping_net_ipc() -> bool {
 
 #[cfg(windows)]
 pub fn shutdown_existing_net_ipc_daemon() {
-    if let Ok(mut pipe) = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(NET_IPC_PIPE)
-    {
-        let _ = pipe.write_all(b"{\"method\":\"shutdown\"}\n");
-        let _ = pipe.flush();
-        let mut line = String::new();
-        let _ = BufReader::new(pipe).read_line(&mut line);
+    if net_ipc_request(NET_IPC_PIPE, b"{\"method\":\"shutdown\"}\n", Duration::from_millis(750)) {
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline && ping_net_ipc() {
             std::thread::sleep(Duration::from_millis(80));
@@ -784,6 +856,48 @@ pub fn shutdown_existing_net_ipc_daemon() {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stalled_probe_requires_consecutive_misses_after_startup() {
+        let mut probes = WatchdogProbes::default();
+        for _ in 0..5 {
+            assert!(!probes.stalled(1, Duration::from_secs(4), false));
+        }
+        let age = WATCHDOG_STABLE_UPTIME;
+        assert!(!probes.stalled(1, age, false));
+        assert!(!probes.stalled(1, age, false));
+        assert!(!probes.stalled(1, age, true));
+        assert!(!probes.stalled(1, age, false));
+        assert!(!probes.stalled(2, age, false));
+        assert!(!probes.stalled(2, age, false));
+        assert!(probes.stalled(2, age, false));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn pipe_probe_handles_delayed_partial_and_missing_responses() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::windows::named_pipe::ServerOptions;
+        for respond in [true, false] {
+            let path = format!(r"\\.\pipe\PrismDesk-Probe-{}", uuid::Uuid::new_v4());
+            let mut server = ServerOptions::new().create(&path).unwrap();
+            let probe = tokio::task::spawn_blocking(move || {
+                net_ipc_request(&path, b"ping\n", Duration::from_millis(500))
+            });
+            server.connect().await.unwrap();
+            let mut msg = [0; 5];
+            server.read_exact(&mut msg).await.unwrap();
+            assert_eq!(&msg, b"ping\n");
+            if respond {
+                server.write_all(b"{\"ok\":").await.unwrap();
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                server.write_all(b"true}\n").await.unwrap();
+            }
+            let result = tokio::time::timeout(Duration::from_secs(2), probe).await;
+            drop(server);
+            assert_eq!(result.unwrap().unwrap(), respond);
+        }
+    }
 
     #[test]
     fn roundtrip_embedded_tun_config_and_state_migration() {
@@ -1022,6 +1136,7 @@ mod tests {
         assert!(ctrl.shutting_down);
         assert!(!ctrl.desired_enabled);
         drop(ctrl);
+        assert!(sup.set_tun_mode(true, None, None, None).is_err());
 
         let _ = fs::remove_dir_all(&base);
     }

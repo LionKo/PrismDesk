@@ -797,6 +797,10 @@ func (d *NetDaemon) Logout(ctx context.Context) error {
 }
 
 func (d *NetDaemon) PingPeer(ctx context.Context, target string) (PingPeerResponse, error) {
+	return d.probePeer(ctx, target, false)
+}
+
+func (d *NetDaemon) probePeer(ctx context.Context, target string, single bool) (PingPeerResponse, error) {
 	trimmed := strings.TrimSpace(target)
 	if trimmed == "" {
 		return PingPeerResponse{}, errors.New("目标地址不能为空")
@@ -843,11 +847,15 @@ func (d *NetDaemon) PingPeer(ctx context.Context, target string) (PingPeerRespon
 		}
 	}
 
+	probes, budget := 3, 7*time.Second
+	if single {
+		probes, budget = 1, 2*time.Second
+	}
 	return runMultiProbeDiscoPing(
 		ctx,
 		ip,
-		3,
-		7*time.Second,
+		probes,
+		budget,
 		200*time.Millisecond,
 		func(pctx context.Context, target netip.Addr) (*ipnstate.PingResult, error) {
 			return lc.Ping(pctx, target, tailcfg.PingDisco)
@@ -864,6 +872,10 @@ func pingResultFromTailcfg(ip netip.Addr, pr *ipnstate.PingResult) PingPeerRespo
 		connType = "direct"
 		rttMs = 0
 		rawVia = "local"
+	} else if pr.PeerRelay != "" {
+		connType = "peer_relay"
+		relay = strPtrIfNonEmpty(pr.PeerRelay)
+		rawVia = fmt.Sprintf("peer-relay(%s)", pr.PeerRelay)
 	} else if pr.Endpoint != "" {
 		connType = "direct"
 		rawVia = pr.Endpoint

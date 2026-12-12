@@ -108,6 +108,8 @@ fn default_max_ref_frames() -> u32 {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamSessionConfig {
+    #[serde(default)]
+    pub initial_derp: bool,
     pub app_id: u32,
     pub app_title: String,
     pub width: u32,
@@ -145,6 +147,7 @@ pub struct StreamSessionConfig {
 impl Default for StreamSessionConfig {
     fn default() -> Self {
         Self {
+            initial_derp: false,
             app_id: 1,
             app_title: "Desktop".to_string(),
             width: 2560,
@@ -177,6 +180,7 @@ impl Default for StreamSessionConfig {
 /// Live telemetry counters for the active control & media session (useful for diagnostics & tests).
 #[derive(Debug, Default)]
 pub struct SessionTelemetry {
+    pub via_derp: AtomicBool,
     pub enet_peer_connected: AtomicBool,
     pub start_b_received: AtomicBool,
     pub idr_requested: AtomicBool,
@@ -270,6 +274,8 @@ impl IdrDebounceGate {
 #[derive(Debug, Clone)]
 pub struct AdaptiveBitrateController {
     configured_kbps: u32,
+    ceiling_kbps: u32,
+    recovering_route: bool,
     current_kbps: u32,
     fec_percentage: u8,
     last_loss_at: Option<Instant>,
@@ -278,9 +284,11 @@ pub struct AdaptiveBitrateController {
 
 impl AdaptiveBitrateController {
     pub fn new(configured_kbps: u32, now: Instant) -> Self {
-        let clamped = configured_kbps.clamp(1_000, 150_000);
+        let clamped = configured_kbps.clamp(500, 150_000);
         Self {
             configured_kbps: clamped,
+            ceiling_kbps: clamped,
+            recovering_route: false,
             current_kbps: clamped,
             fec_percentage: DEFAULT_FEC_PERCENTAGE,
             last_loss_at: None,
@@ -292,6 +300,18 @@ impl AdaptiveBitrateController {
         self.current_kbps
     }
 
+    /// Preserve the negotiated target, including manual low-rate settings.
+    /// This ceiling applies only while the client confirms a public DERP path.
+    fn set_derp(&mut self, relayed: bool, now: Instant) {
+        let ceiling = if relayed { self.configured_kbps.min(12_000) } else { self.configured_kbps };
+        if ceiling != self.ceiling_kbps {
+            self.recovering_route = ceiling > self.ceiling_kbps;
+            self.ceiling_kbps = ceiling;
+            self.current_kbps = self.current_kbps.min(ceiling);
+            self.last_step_at = now;
+        }
+    }
+
     pub fn fec_percentage(&self) -> u8 {
         self.fec_percentage
     }
@@ -299,12 +319,13 @@ impl AdaptiveBitrateController {
     /// Reacts to a client packet-loss or FEC-recovery signal: bumps FEC immediately and steps
     /// bitrate down by 20% (at most once per 500ms) down to 25% of configured bitrate.
     pub fn on_loss(&mut self, now: Instant) -> Option<u32> {
+        self.recovering_route = false;
         self.last_loss_at = Some(now);
         self.fec_percentage = LOSS_ADAPTIVE_FEC_PERCENTAGE;
         if now.saturating_duration_since(self.last_step_at) < Duration::from_millis(500) {
             return None;
         }
-        let floor_kbps = (self.configured_kbps / 4).max(2_000).min(self.configured_kbps);
+        let floor_kbps = (self.ceiling_kbps / 4).max(2_000).min(self.current_kbps);
         let next = ((self.current_kbps as u64 * 80) / 100) as u32;
         let next_clamped = next.max(floor_kbps);
         self.last_step_at = now;
@@ -325,17 +346,19 @@ impl AdaptiveBitrateController {
         if since_loss < Duration::from_secs(2) {
             return None;
         }
-        if now.saturating_duration_since(self.last_step_at) < Duration::from_secs(2) {
+        let interval = if self.recovering_route { 1 } else { 2 };
+        if now.saturating_duration_since(self.last_step_at) < Duration::from_secs(interval) {
             return None;
         }
         self.last_step_at = now;
         if since_loss >= Duration::from_secs(6) {
             self.fec_percentage = DEFAULT_FEC_PERCENTAGE;
         }
-        if self.current_kbps < self.configured_kbps {
-            let next = ((self.current_kbps as u64 * 110) / 100)
-                .max(self.current_kbps as u64 + 500) as u32;
-            self.current_kbps = next.min(self.configured_kbps);
+        if self.current_kbps < self.ceiling_kbps {
+            let percent = if self.recovering_route { 150 } else { 110 };
+            let next = (self.current_kbps * percent / 100).max(self.current_kbps + 500);
+            self.current_kbps = next.min(self.ceiling_kbps);
+            self.recovering_route &= self.current_kbps < self.ceiling_kbps;
             return Some(self.current_kbps);
         }
         None
@@ -454,6 +477,30 @@ pub fn control_packet_indicates_loss(packet_type: u16, payload: &[u8]) -> bool {
             missing > 0 || recv_data < total_data
         }
         _ => false,
+    }
+}
+
+// Moonlight reports both recoveries and dropped frames. Tolerate one repaired
+// data packet in isolation, but react to sustained repairs or any larger loss.
+#[derive(Default)]
+struct FecLossFilter {
+    last_repair: Option<Instant>,
+}
+
+impl FecLossFilter {
+    fn needs_backoff(&mut self, payload: &[u8], now: Instant) -> bool {
+        if !control_packet_indicates_loss(CTL_PTYPE_FRAME_FEC_STATUS, payload) {
+            return false;
+        }
+        let total = u16::from_be_bytes([payload[10], payload[11]]);
+        let received = u16::from_be_bytes([payload[14], payload[15]]);
+        let parity = u16::from_be_bytes([payload[16], payload[17]]);
+        if total.checked_sub(received) != Some(1) || parity == 0 {
+            return true;
+        }
+        self.last_repair.replace(now).is_some_and(|previous| {
+            now.saturating_duration_since(previous) <= Duration::from_millis(500)
+        })
     }
 }
 
@@ -1908,6 +1955,7 @@ impl StreamingSessionManager {
         }
         guard.simulate_enet_error.store(false, Ordering::SeqCst);
         guard.telemetry = Arc::new(SessionTelemetry::default());
+        guard.telemetry.via_derp.store(config.initial_derp, Ordering::Release);
         config.inject_os_input = guard.default_inject_os_input && config.inject_os_input;
         config.enable_hardware_capture =
             guard.default_enable_hardware_capture && config.enable_hardware_capture;
@@ -2000,6 +2048,19 @@ impl StreamingSessionManager {
         } else {
             0
         }
+    }
+
+    // A late POST from a previous connection must never throttle its successor.
+    pub fn update_derp_route(&self, launch_id: u32, fingerprint: &str, derp: bool) -> bool {
+        let guard = self.inner.lock().expect("stream mutex poisoned");
+        if fingerprint.is_empty()
+            || !guard.active_config.as_ref().is_some_and(|cfg| cfg.rikey_id == launch_id)
+            || !guard.active_client.as_ref().is_some_and(|client| client.cert_fingerprint == fingerprint)
+        {
+            return false;
+        }
+        guard.telemetry.via_derp.store(derp, Ordering::Release);
+        true
     }
 
     pub fn set_active_client(&self, info: ActiveClientInfo) {
@@ -2295,6 +2356,7 @@ impl StreamingSessionManager {
                 let mut suppressed_input_errs: u64 = 0;
                 let mut last_decrypt_err_log: Option<Instant> = None;
                 let mut last_parse_err_log: Option<Instant> = None;
+                let mut fec_loss = FecLossFilter::default();
 
                 let release_stuck_inputs =
                     |inj: &mut Win32InputInjector, inject_os: bool| {
@@ -2604,8 +2666,7 @@ impl StreamingSessionManager {
                                     }
                                 }
                                 CTL_PTYPE_FRAME_FEC_STATUS => {
-                                    if control_packet_indicates_loss(msg.packet_type, &msg.payload)
-                                    {
+                                    if fec_loss.needs_backoff(&msg.payload, Instant::now()) {
                                         ctrl_telemetry
                                             .loss_events_pending
                                             .fetch_add(1, Ordering::Relaxed);
@@ -2976,12 +3037,14 @@ impl StreamingSessionManager {
                         (vid_thread_cfg.width & !1, vid_thread_cfg.height & !1)
                     };
 
+                    let mut abr = AdaptiveBitrateController::new(vid_thread_cfg.bitrate_kbps, Instant::now());
+                    abr.set_derp(vid_telemetry.via_derp.load(Ordering::Acquire), Instant::now());
                     let enc_cfg = EncoderConfig {
                         codec: vid_thread_cfg.codec,
                         width: encode_w.max(2),
                         height: encode_h.max(2),
                         fps: vid_thread_cfg.fps,
-                        bitrate_kbps: vid_thread_cfg.bitrate_kbps,
+                        bitrate_kbps: abr.current_kbps(),
                         hdr_10bit: vid_thread_cfg.hdr,
                         color_range_full: vid_thread_cfg.color_range_full,
                         max_ref_frames: vid_thread_cfg.max_ref_frames,
@@ -3070,10 +3133,7 @@ impl StreamingSessionManager {
                     let stream_start = Instant::now();
                     let mut pacer = CapturePacer::new(vid_thread_cfg.fps);
                     let mut idr_gate = IdrDebounceGate::new(Duration::from_millis(IDR_DEBOUNCE_MS));
-                    let mut abr = AdaptiveBitrateController::new(
-                        vid_thread_cfg.bitrate_kbps,
-                        Instant::now(),
-                    );
+                    let mut bitrate_retry_at = stream_start;
                     let mut cap_retry_backoff_ms: u64 = 20;
                     let mut last_cap_retry = Instant::now();
                     let mut last_enc_retry = Instant::now();
@@ -3128,10 +3188,13 @@ impl StreamingSessionManager {
                                     }
                                     #[cfg(windows)]
                                     if let Some(ref mut enc) = encoder {
-                                        if enc.is_d3d11_zero_copy()
-                                            && !enc.rebind_d3d11_device(&cap.d3d11_device())
-                                        {
-                                            gpu_path_failed = true;
+                                        if enc.is_d3d11_zero_copy() {
+                                            gpu_path_failed = !enc.rebind_d3d11_device(&cap.d3d11_device());
+                                            vid_telemetry.d3d11_zero_copy.store(!gpu_path_failed, Ordering::Relaxed);
+                                            if !gpu_path_failed {
+                                                // A CPU fallback frame may belong to a previous desktop.
+                                                nv12_scratch.clear();
+                                            }
                                         }
                                     }
                                     vid_desktop_switched.store(true, Ordering::Release);
@@ -3211,18 +3274,25 @@ impl StreamingSessionManager {
                         let now_loop = Instant::now();
                         let loss_events =
                             vid_telemetry.loss_events_pending.swap(0, Ordering::AcqRel);
-                        let new_kbps = if loss_events > 0 {
-                            abr.on_loss(now_loop)
+                        let old_rate = abr.current_kbps();
+                        abr.set_derp(vid_telemetry.via_derp.load(Ordering::Acquire), now_loop);
+                        if loss_events > 0 {
+                            abr.on_loss(now_loop);
                         } else {
-                            abr.tick_clean(now_loop)
-                        };
-                        if let Some(kbps) = new_kbps {
-                            vid_telemetry
-                                .effective_bitrate_kbps
-                                .store(kbps as u64, Ordering::Relaxed);
-                            if let Some(ref mut enc) = encoder {
-                                let _ = enc.update_bitrate_kbps(kbps);
+                            abr.tick_clean(now_loop);
+                        }
+                        if let Some(ref mut enc) = encoder {
+                            let target = abr.current_kbps();
+                            if enc.config().bitrate_kbps != target
+                                && (target != old_rate || now_loop >= bitrate_retry_at)
+                            {
+                                if !enc.update_bitrate_kbps(target) {
+                                    bitrate_retry_at = now_loop + Duration::from_secs(2);
+                                }
                             }
+                            vid_telemetry.effective_bitrate_kbps.store(
+                                enc.config().bitrate_kbps as u64, Ordering::Relaxed,
+                            );
                         }
                         let active_fec_pct = abr.fec_percentage();
                         vid_telemetry
@@ -3256,7 +3326,7 @@ impl StreamingSessionManager {
                             let cap_t0 = Instant::now();
                             #[cfg(windows)]
                             let gpu_handled = if use_gpu_zero_copy {
-                                match cap.acquire_gpu_nv12_frame(
+                                match cap.poll_gpu_nv12(
                                     timeout_ms,
                                     enc_cfg.width,
                                     enc_cfg.height,
@@ -3265,26 +3335,10 @@ impl StreamingSessionManager {
                                 ) {
                                     Ok(crate::capture::GpuCaptureOutcome::Frame {
                                         nv12_texture,
-                                        recovered_from_access_lost,
                                         ..
                                     }) => {
                                         vid_telemetry
                                             .record_capture_us(cap_t0.elapsed().as_micros() as u64);
-                                        if recovered_from_access_lost {
-                                            let info = cap.active_output();
-                                            if let Ok(mut b) = vid_monitor_bounds.lock() {
-                                                *b = Some(info.monitor_bounds());
-                                            }
-                                            if let Ok(mut o) = vid_active_output_name.lock() {
-                                                *o = Some(info.output_name.clone());
-                                            }
-                                            if let Some(ref mut enc) = encoder {
-                                                let _ = enc.rebind_d3d11_device(&cap.d3d11_device());
-                                            }
-                                            vid_desktop_switched.store(true, Ordering::Release);
-                                            vid_idr_requested.store(true, Ordering::Release);
-                                            force_idr_immediate = true;
-                                        }
                                         last_gpu_nv12 = Some(nv12_texture);
                                         if !has_real_frame {
                                             has_real_frame = true;
@@ -4374,6 +4428,50 @@ mod tests {
         // After 2.5s clean, ramps back up
         let ramped = abr.tick_clean(t0 + Duration::from_millis(3_000)).unwrap();
         assert!(ramped > 32_000 && ramped <= 40_000);
+    }
+
+    #[test]
+    fn route_limit_respects_manual_rates_and_loss_while_recovering() {
+        let now = Instant::now();
+        let mut abr = AdaptiveBitrateController::new(83_000, now);
+        abr.set_derp(true, now);
+        assert_eq!(abr.current_kbps(), 12_000);
+        assert_eq!(abr.tick_clean(now + Duration::from_secs(3)), None);
+        abr.set_derp(false, now + Duration::from_secs(4));
+        assert_eq!(abr.tick_clean(now + Duration::from_secs(5)), Some(18_000));
+        abr.on_loss(now + Duration::from_secs(6));
+        assert!(abr.current_kbps() <= 18_000);
+        abr.set_derp(true, now + Duration::from_secs(7));
+        abr.set_derp(false, now + Duration::from_secs(8));
+        for sec in 9..=15 {
+            abr.tick_clean(now + Duration::from_secs(sec));
+        }
+        assert_eq!(abr.current_kbps(), 83_000);
+        for rate in [500, 8_000] {
+            let mut low = AdaptiveBitrateController::new(rate, now);
+            low.set_derp(true, now);
+            low.set_derp(false, now);
+            assert_eq!(low.current_kbps(), rate);
+        }
+    }
+
+    #[test]
+    fn isolated_repairs_preserve_quality_but_bursts_and_drops_back_off() {
+        let mut filter = FecLossFilter::default();
+        let now = Instant::now();
+        let mut status = [0u8; 21];
+        status[11] = 10;
+        status[15] = 9;
+        status[17] = 1;
+        assert!(!filter.needs_backoff(&[], now));
+        assert!(!filter.needs_backoff(&status, now));
+        assert!(!filter.needs_backoff(&status, now + Duration::from_secs(1)));
+        assert!(filter.needs_backoff(&status, now + Duration::from_millis(1100)));
+        status[17] = 0;
+        assert!(filter.needs_backoff(&status, now + Duration::from_secs(3)));
+        status[15] = 8;
+        status[17] = 2;
+        assert!(filter.needs_backoff(&status, now + Duration::from_secs(4)));
     }
 
     #[test]

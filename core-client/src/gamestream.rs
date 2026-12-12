@@ -202,6 +202,7 @@ pub struct RemotePrivacyResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchParameters {
+    pub initial_derp: bool,
     pub app_id: u32,
     pub width: u32,
     pub height: u32,
@@ -220,6 +221,7 @@ pub struct LaunchParameters {
 pub struct LaunchResponse {
     pub session_url: String,
     pub resumed: bool,
+    pub route_updates: bool,
 }
 
 #[allow(deprecated)]
@@ -333,11 +335,14 @@ pub fn build_launch_or_resume_path(
             }
         }
     }
-    let origin_suffix = if origin_hosts_clean.is_empty() {
+    let mut origin_suffix = if origin_hosts_clean.is_empty() {
         String::new()
     } else {
         format!("&prismdesk_origin_hosts={}", origin_hosts_clean.join(","))
     };
+    if params.initial_derp {
+        origin_suffix.push_str("&prismdesk_derp=1");
+    }
     if resuming {
         format!(
             "/resume?uniqueid={}&uuid={}&appid={}&mode={}x{}x{}&rikey={}&rikeyid={}&surroundAudioInfo={}&hdrMode={}{}{}",
@@ -714,6 +719,7 @@ impl GameStreamClient {
         Ok(LaunchResponse {
             session_url,
             resumed: resuming,
+            route_updates: extract_xml_tag(&xml, "prismdesk_route_updates").as_deref() == Some("1"),
         })
     }
 
@@ -1642,6 +1648,20 @@ pub struct PersistentMtlsSession {
 }
 
 impl PersistentMtlsSession {
+    /// Report a confirmed route change only to the paired host of this launch.
+    pub fn report_stream_route(&mut self, launch_id: u32, derp: bool) -> Result<(), GameStreamError> {
+        self.client.connect_timeout = Duration::from_secs(3);
+        let path = format!("/prismdesk/route?launch={launch_id}&derp={}", u8::from(derp));
+        let resp = self.request_binary("POST", &path, &[], &[], Duration::from_secs(3))?;
+        if resp.status != 200 {
+            return Err(GameStreamError::Http {
+                status: resp.status,
+                message: "route update rejected".into(),
+            });
+        }
+        Ok(())
+    }
+
     pub fn new(
         host_ip: &str,
         https_port: u16,
@@ -2409,6 +2429,7 @@ mod tests {
     #[test]
     fn resume_and_launch_query_paths_preserve_appid_mode_and_hdr() {
         let params = LaunchParameters {
+            initial_derp: false,
             app_id: 2,
             width: 2560,
             height: 1440,
@@ -2505,6 +2526,7 @@ mod tests {
     #[test]
     fn launch_and_resume_paths_append_sanitized_origin_hosts() {
         let params = LaunchParameters {
+            initial_derp: true,
             app_id: 1,
             width: 1920,
             height: 1080,
@@ -2523,8 +2545,10 @@ mod tests {
             ],
         };
         let launch = build_launch_or_resume_path(false, "0123", "u1", &params, "");
+        assert!(launch.contains("&prismdesk_derp=1"));
         assert!(launch.contains("&prismdesk_origin_hosts=uid-a,uid-b_1"));
         let resume = build_launch_or_resume_path(true, "0123", "u1", &params, "");
+        assert!(resume.contains("&prismdesk_derp=1"));
         assert!(resume.contains("&prismdesk_origin_hosts=uid-a,uid-b_1"));
     }
 }

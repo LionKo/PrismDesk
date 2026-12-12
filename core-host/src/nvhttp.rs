@@ -545,6 +545,25 @@ async fn handle_http_connection<S>(
                 && matches!(head.path.as_str(), "/prismdesk/cursor" | "/prismdesk/clipboard");
 
             let should_continue = match head.path.as_str() {
+                "/prismdesk/route" if head.method == "POST" => {
+                    let launch = head.query.get("launch").and_then(|id| id.parse::<u32>().ok());
+                    let derp = match head.query.get("derp").map(String::as_str) {
+                        Some("0") => Some(false),
+                        Some("1") => Some(true),
+                        _ => None,
+                    };
+                    let status = match (launch, derp, client_cert_fp.as_deref()) {
+                        (Some(id), Some(relayed), Some(fp)) => {
+                            if state.sessions.update_derp_route(id, fp, relayed) { 200 } else { 409 }
+                        }
+                        _ => 400,
+                    };
+                    let body = if status == 200 { r#"{"ok":true}"# } else { r#"{"ok":false}"# };
+                    let _ = write_http_response(
+                        &mut stream, status, "application/json", &[], body.as_bytes(), false,
+                    ).await;
+                    false
+                }
                 "/prismdesk/cursor" => {
                     let since = head
                         .query
@@ -2038,6 +2057,7 @@ async fn handle_launch_or_resume(
     state.privacy.engage_session_audio_and_input(allow_hw_ops);
 
     let cfg = StreamSessionConfig {
+        initial_derp: query.get("prismdesk_derp").is_some_and(|v| v == "1"),
         app_id,
         app_title: app_title.clone(),
         width,
@@ -2095,7 +2115,7 @@ async fn handle_launch_or_resume(
         },
     };
     let xml = format!(
-        r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"><{session_tag}>1</{session_tag}><sessionUrl0>rtsp://{host_ip}:{}</sessionUrl0></root>"#,
+        r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"><{session_tag}>1</{session_tag}><sessionUrl0>rtsp://{host_ip}:{}</sessionUrl0><prismdesk_route_updates>1</prismdesk_route_updates></root>"#,
         state.rtsp_port
     );
     (200, xml)

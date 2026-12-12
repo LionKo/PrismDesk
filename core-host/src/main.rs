@@ -89,7 +89,6 @@ fn run_engine_blocking(cfg: HostConfig, external_stop: Option<watch::Receiver<bo
 
     rt.block_on(async move {
         let pipe_name = cfg.pipe_name.clone();
-        let auto_start = cfg.auto_start_streaming;
         let engine = Arc::new(HostEngine::new(cfg)?);
 
         // If Wintun OS-level TUN mode is enabled in %ProgramData%\PrismDesk\net-tun.json,
@@ -102,13 +101,7 @@ fn run_engine_blocking(cfg: HostConfig, external_stop: Option<watch::Receiver<bo
                 .ok();
         }
 
-        if auto_start {
-            if let Err(e) = engine.start_streaming_listeners().await {
-                engine
-                    .logs
-                    .warn("engine", format!("Auto-start streaming listeners deferred: {e}"));
-            }
-        }
+        engine.boot_streaming_listeners().await;
 
         let (stop_tx, stop_rx) = watch::channel(false);
         if let Some(mut ext) = external_stop {

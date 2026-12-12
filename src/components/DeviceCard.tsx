@@ -211,7 +211,21 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
   }, [menuOpen, presetOpen]);
 
   const OsIcon = getOsIcon(peer.os);
-  const route = formatRouteStatus(peer);
+  // A peer list refresh can lag behind the stream, especially after a route change.
+  const liveRoute = activeSession?.network_route;
+  const route = formatRouteStatus(
+    liveRoute
+      ? {
+          ...peer,
+          online: true,
+          connection_type: liveRoute,
+          tailscale_rtt_ms:
+            activeSession.transport_mode !== "lan" && peer.connection_type === liveRoute
+              ? peer.tailscale_rtt_ms
+              : null,
+        }
+      : peer,
+  );
   const currentPreset =
     presets.find((p) => p.id === options.preset) ?? presets[0];
   const remoteSupported = isRemoteControlSupported(peer);

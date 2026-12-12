@@ -276,6 +276,22 @@ impl DxgiDesktopCapturer {
         self.inner.device.clone()
     }
 
+    // The streaming thread owns its recovery loop. It must drop the old duplication
+    // before recreating it, and rebind the encoder even if the first poll times out.
+    #[cfg(windows)]
+    pub(crate) fn poll_gpu_nv12(
+        &mut self,
+        timeout_ms: u32,
+        dst_width: u32,
+        dst_height: u32,
+        color_range_full: bool,
+        cursor_hub: Option<&crate::cursor::CursorSyncHub>,
+    ) -> Result<GpuCaptureOutcome, CaptureError> {
+        self.inner.acquire_frame_once_gpu_nv12(
+            timeout_ms, dst_width, dst_height, color_range_full, cursor_hub,
+        )
+    }
+
     /// Acquires the next desktop frame and converts/scales it directly on the GPU into an NV12
     /// `ID3D11Texture2D` using `ID3D11VideoProcessor` (zero CPU staging readback!).
     ///
@@ -291,7 +307,7 @@ impl DxgiDesktopCapturer {
         color_range_full: bool,
         cursor_hub: Option<&crate::cursor::CursorSyncHub>,
     ) -> Result<GpuCaptureOutcome, CaptureError> {
-        match self.inner.acquire_frame_once_gpu_nv12(
+        match self.poll_gpu_nv12(
             timeout_ms,
             dst_width,
             dst_height,
@@ -301,7 +317,7 @@ impl DxgiDesktopCapturer {
             Ok(outcome) => Ok(outcome),
             Err(CaptureError::AccessLost) => {
                 self.recover_after_desktop_switch()?;
-                match self.inner.acquire_frame_once_gpu_nv12(
+                match self.poll_gpu_nv12(
                     timeout_ms,
                     dst_width,
                     dst_height,
@@ -431,7 +447,7 @@ mod windows_impl {
     };
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput1, IDXGIOutput5,
-        IDXGIOutputDuplication, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT,
+        IDXGIOutputDuplication, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_WAIT_TIMEOUT,
         DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
     };
     use windows::Win32::System::StationsAndDesktops::{
@@ -1069,7 +1085,8 @@ mod windows_impl {
                     Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                         return Ok(GpuCaptureOutcome::Timeout);
                     }
-                    Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
+                    // These are duplication failures, not NV12 converter failures.
+                    Err(e) if matches!(e.code(), DXGI_ERROR_ACCESS_LOST | DXGI_ERROR_INVALID_CALL) => {
                         return Err(CaptureError::AccessLost);
                     }
                     Err(e) => {

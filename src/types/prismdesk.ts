@@ -202,6 +202,7 @@ export interface StreamLaunchOptions {
 }
 
 export interface ActiveSession {
+  network_route?: ConnectionType | null;
   session_id: string;
   host_ip: string;
   host_name: string;

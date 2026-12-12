@@ -911,14 +911,19 @@ impl MftHardwareEncoder {
     /// Dynamically updates encoder target bitrate (and tight VBV size) on the live MFT without
     /// tearing down the session (used for loss/congestion adaptation).
     pub fn update_bitrate_kbps(&mut self, bitrate_kbps: u32) -> bool {
-        let clamped = bitrate_kbps.clamp(1_000, 150_000);
+        let clamped = bitrate_kbps.clamp(500, 150_000);
         if self.config.bitrate_kbps == clamped {
             return true;
         }
-        self.config.bitrate_kbps = clamped;
         #[cfg(windows)]
         {
-            windows_impl::update_mft_bitrate(&self.inner.transform, &self.config)
+            let mut next = self.config.clone();
+            next.bitrate_kbps = clamped;
+            if !windows_impl::update_mft_bitrate(&self.inner.transform, &next) {
+                return false;
+            }
+            self.config = next;
+            true
         }
         #[cfg(not(windows))]
         {
@@ -1399,12 +1404,15 @@ mod windows_impl {
             let mean_bps = config.bitrate_kbps.saturating_mul(1000).max(500_000);
             let max_bps = mean_bps.saturating_add(mean_bps / 5);
             let vbv_bytes = compute_tight_vbv_bytes(config);
-            let ok1 = codec_api
+            if codec_api
                 .SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(mean_bps))
-                .is_ok();
+                .is_err()
+            {
+                return false;
+            }
             let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(max_bps));
             let _ = codec_api.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(vbv_bytes));
-            ok1
+            true
         }
     }
 

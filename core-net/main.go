@@ -10,6 +10,18 @@ import (
 	"syscall"
 )
 
+// A supervised --tun process must never advertise a healthy pipe without an
+// engine. Userspace mode can still accept interactive login after a failure.
+func autostartEngine(tunMode bool, start func() error) error {
+	if err := start(); err != nil {
+		if tunMode {
+			return err
+		}
+		log.Printf("[core-net] autostart skipped: %v", err)
+	}
+	return nil
+}
+
 func main() {
 	log.SetFlags(log.Ltime | log.Lmicroseconds)
 
@@ -41,8 +53,11 @@ func main() {
 		targetState := filepath.Join(daemon.stateDirForControlURL(*controlURL), "tailscaled.state")
 		_, statErr := os.Stat(targetState)
 		if statErr == nil || *tunMode {
-			if err := daemon.EnsureStarted(*controlURL, "", *hostname); err != nil {
-				log.Printf("[core-net] autostart skipped: %v", err)
+			if err := autostartEngine(*tunMode, func() error {
+				return daemon.EnsureStarted(*controlURL, "", *hostname)
+			}); err != nil {
+				log.Printf("[core-net] Wintun autostart failed: %v", err)
+				return
 			}
 		}
 	}

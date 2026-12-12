@@ -30,6 +30,41 @@ fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
 }
 
 #[tokio::test]
+async fn busy_rtsp_port_recovers_at_boot_but_manual_stop_cancels_retry() {
+    let mut engines = Vec::new();
+    for cancel in [false, true] {
+        let busy = tokio::net::TcpListener::bind(("0.0.0.0", 0)).await.unwrap();
+        let cfg = HostConfig {
+            data_dir: std::env::temp_dir().join(format!("prismdesk-boot-{}", Uuid::new_v4())),
+            http_port: 0,
+            https_port: 0,
+            rtsp_port: busy.local_addr().unwrap().port(),
+            ..HostConfig::default()
+        };
+        let engine = Arc::new(HostEngine::new(cfg).unwrap());
+        engine.boot_streaming_listeners().await;
+        assert!(!engine.status_snapshot().streaming_host_active);
+        if cancel {
+            engine.stop_streaming_listeners();
+        }
+        drop(busy);
+        engines.push(engine);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    let recovered = engines[0].status_snapshot();
+    assert!(recovered.streaming_host_active);
+    assert!(http_get(recovered.http_port, "/serverinfo").await.contains("200 OK"));
+    assert!(!engines[1].status_snapshot().streaming_host_active);
+    engines[1].start_streaming_listeners().await.unwrap();
+    assert!(engines[1].status_snapshot().streaming_host_active);
+    for engine in engines {
+        let tmp = engine.config.data_dir.clone();
+        drop(engine);
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+}
+
+#[tokio::test]
 async fn end_to_end_named_pipe_pair_approval_and_gamestream_serverinfo() {
     let tmp = std::env::temp_dir().join(format!("prismdesk-e2e-host-{}", Uuid::new_v4()));
     let pipe_name = format!(r"\\.\pipe\PrismDeskHostIPC-E2E-{}", Uuid::new_v4().simple());

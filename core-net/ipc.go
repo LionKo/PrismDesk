@@ -93,11 +93,12 @@ func dispatchIpcRequest(ctx context.Context, req IpcRequest, daemon *NetDaemon) 
 	case "ping_peer":
 		var p struct {
 			Target string `json:"target"`
+			Single bool   `json:"single"`
 		}
 		if err := json.Unmarshal(req.Params, &p); err != nil {
 			return IpcResponse{Ok: false, Error: fmt.Sprintf("invalid ping_peer params: %v", err)}
 		}
-		res, err := daemon.PingPeer(ctx, p.Target)
+		res, err := daemon.probePeer(ctx, p.Target, p.Single)
 		if err != nil {
 			return IpcResponse{Ok: false, Error: err.Error()}
 		}

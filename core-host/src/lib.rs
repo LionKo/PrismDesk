@@ -42,7 +42,7 @@ use crate::stream::{SessionCleanupReason, StreamingSessionManager};
 use crate::vda::VirtualDisplayManager;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -109,6 +109,7 @@ pub struct HostEngine {
     pub tun_supervisor: Arc<EmbeddedTunSupervisor>,
     auto_pair_same_tailnet: Arc<AtomicBool>,
     listeners: Mutex<Option<StreamingListenersHandle>>,
+    listener_generation: AtomicU64,
 }
 
 impl HostEngine {
@@ -210,6 +211,7 @@ impl HostEngine {
                 initial_settings.auto_pair_same_tailnet,
             )),
             listeners: Mutex::new(None),
+            listener_generation: AtomicU64::new(0),
         })
     }
 
@@ -266,11 +268,43 @@ impl HostEngine {
         }
     }
 
+    /// A previous Windows worker may still own a port during a session change.
+    /// Never block management IPC while waiting for the old sockets to close.
+    pub async fn boot_streaming_listeners(self: &Arc<Self>) {
+        if !self.config.auto_start_streaming {
+            return;
+        }
+        let generation = self.listener_generation.load(Ordering::Acquire);
+        let Err(err) = self.start_listeners_for_generation(generation).await else {
+            return;
+        };
+        self.logs.warn("engine", format!("串流监听启动失败，2 秒后重试: {err}"));
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut delay = 2;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+                let Some(engine) = weak.upgrade() else { break };
+                match engine.start_listeners_for_generation(generation).await {
+                    Ok(()) => break,
+                    Err(err) => {
+                        delay = (delay * 2).min(60);
+                        engine.logs.warn("engine", format!("串流监听仍不可用，{delay} 秒后重试: {err}"));
+                    }
+                }
+            }
+        });
+    }
+
     /// Starts GameStream HTTP (`47989`), HTTPS (`47984`), and RTSP (`48010`) listeners.
     pub async fn start_streaming_listeners(&self) -> Result<(), String> {
+        self.start_listeners_for_generation(self.listener_generation.load(Ordering::Acquire)).await
+    }
+
+    async fn start_listeners_for_generation(&self, generation: u64) -> Result<(), String> {
         {
             let guard = self.listeners.lock().expect("listeners mutex poisoned");
-            if guard.is_some() {
+            if guard.is_some() || self.listener_generation.load(Ordering::Acquire) != generation {
                 return Ok(());
             }
         }
@@ -314,6 +348,11 @@ impl HostEngine {
             tailscale_verifier: default_tailscale_verifier(),
         };
 
+        // A manual stop or a concurrent start may have won while bind was pending.
+        let mut guard = self.listeners.lock().expect("listeners mutex poisoned");
+        if guard.is_some() || self.listener_generation.load(Ordering::Acquire) != generation {
+            return Ok(());
+        }
         tokio::spawn(serve_http(http_listener, nv_state.clone(), stop_rx.clone()));
         tokio::spawn(serve_https(
             https_listener,
@@ -348,7 +387,6 @@ impl HostEngine {
             ),
         );
 
-        let mut guard = self.listeners.lock().expect("listeners mutex poisoned");
         *guard = Some(StreamingListenersHandle {
             shutdown_tx: stop_tx,
             bound_http_port: bound_http,
@@ -362,6 +400,7 @@ impl HostEngine {
     /// and local input guard in strict teardown order (never locking on `ServiceStopping`).
     pub fn stop_streaming_listeners(&self) {
         let mut guard = self.listeners.lock().expect("listeners mutex poisoned");
+        self.listener_generation.fetch_add(1, Ordering::Release);
         if let Some(handle) = guard.take() {
             let _ = handle.shutdown_tx.send(true);
         }

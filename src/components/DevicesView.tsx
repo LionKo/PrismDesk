@@ -291,6 +291,15 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
             </div>
 
             {activeSessions.map((session) => {
+              const routeLabel = session.transport_mode === "lan"
+                ? "局域网直连"
+                : session.network_route === "direct"
+                  ? "P2P 直连"
+                  : session.network_route === "derp"
+                    ? "DERP 中继"
+                    : session.network_route === "peer_relay"
+                      ? "节点中继"
+                      : session.network_route === "unknown" ? "线路探测中" : null;
               const live =
                 sessionTelemetry &&
                 sessionTelemetry.host_ip === session.host_ip
@@ -304,6 +313,13 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                   <span className="font-semibold text-slate-900 dark:text-slate-100">
                     {session.host_name}
                   </span>
+                  {routeLabel && (
+                    <span className={session.network_route === "derp"
+                      ? "text-amber-700 dark:text-amber-400"
+                      : "text-slate-600 dark:text-slate-300"}>
+                      {routeLabel}
+                    </span>
+                  )}
                   <span className="tabular-metric font-mono text-[11px] text-slate-500 dark:text-slate-400">
                     {live
                       ? `${live.rtt_ms.toFixed(0)}ms · ${Math.round(live.live_fps)}fps · ${(live.received_bitrate_kbps / 1000).toFixed(1)}Mbps`

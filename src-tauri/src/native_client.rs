@@ -33,7 +33,12 @@ use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::thread;
 use std::time::Duration;
 
+mod route;
+pub(crate) use route::spawn_idle_keepalive;
+
 static LOG_SINK_INIT: Once = Once::new();
+// moonlight-common-c has a single process-wide connection, including during retries.
+static CONNECT_IN_PROGRESS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static ACTIVE_PAIRING: OnceLock<Mutex<Option<ActivePairingState>>> = OnceLock::new();
 static ACTIVE_SESSION_META: OnceLock<Mutex<Option<ActiveSessionMeta>>> = OnceLock::new();
 static TUNNEL_GEN_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -41,6 +46,8 @@ static TUNNEL_HOST_GEN: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
 
 #[derive(Debug, Clone)]
 struct ActiveSessionMeta {
+    session_id: String,
+    network_route: Option<ConnectionType>,
     host_ip: String,
     host_name: String,
     preset: QualityPresetId,
@@ -526,8 +533,13 @@ fn decide_connect_retry_action(
     is_ts_peer: bool,
     did_autopair: bool,
 ) -> ConnectFailureAction {
-    if is_transient_network_timeout(err) {
+    // A failed RTSP SETUP can surface only as -1. Manual cancellation is
+    // reported separately by the client after closing the handshake window.
+    if err == "建立原生串流通道失败：RTSP handshake (code=-1)" || is_transient_network_timeout(err) {
         return ConnectFailureAction::WarmupRetry;
+    }
+    if err.starts_with("建立原生串流通道失败：") {
+        return ConnectFailureAction::Fail;
     }
     if !did_autopair && is_ts_peer && should_retry_with_autopair(err) {
         return ConnectFailureAction::AutopairRetry;
@@ -570,15 +582,11 @@ fn should_retry_with_autopair(err: &str) -> bool {
     if is_unreachable {
         return false;
     }
-    lower.contains("tls error")
-        || lower.contains("certificate")
-        || lower.contains("401")
-        || lower.contains("403")
+    lower.contains("certificate")
+        || lower.contains("status 401")
+        || lower.contains("unauthorized")
         || lower.contains("unpaired")
         || lower.contains("not paired")
-        || lower.contains("远端主机启动/恢复会话失败")
-        || lower.contains("查询目标主机 /serverinfo 失败")
-        || lower.contains("查询目标主机 /applist 失败")
 }
 
 fn tunnel_host_gen_map() -> &'static Mutex<HashMap<String, u64>> {
@@ -996,11 +1004,12 @@ fn to_active_session(info: NativeSessionInfo, preset_override: Option<QualityPre
         .lock()
         .ok()
         .and_then(|g| g.clone())
-        .filter(|m| m.host_ip.eq_ignore_ascii_case(&info.host_ip));
+        .filter(|m| m.session_id == info.session_id);
     let preset = preset_override
         .or_else(|| meta.as_ref().map(|m| m.preset))
         .unwrap_or_else(|| infer_preset(&info));
     ActiveSession {
+        network_route: meta.as_ref().and_then(|m| m.network_route),
         session_id: info.session_id,
         host_ip: info.host_ip,
         host_name: info.host_name,
@@ -1030,6 +1039,9 @@ pub async fn connect_native_session(
     window: tauri::WebviewWindow,
     options: StreamLaunchOptions,
 ) -> Result<ActiveSession, String> {
+    let _attempt = CONNECT_IN_PROGRESS
+        .try_lock()
+        .map_err(|_| "正在建立另一个串流连接，请稍后再试。".to_string())?;
     ensure_client_log_sink();
     let target_hwnd = webview_window_hwnd_raw(&window);
     let target_ip = options.host_ip.trim().to_string();
@@ -1152,41 +1164,19 @@ async fn connect_native_session_inner(
         .map(|c| c.origin_hosts.clone())
         .unwrap_or_default();
 
-    // For idle or DERP-relayed Tailscale peers, trigger a bounded Disco warmup BEFORE
-    // autopair or /serverinfo TCP connect so cross-region DERP wakeups and NAT hole-punching
-    // complete instead of timing out TCP SYN on stale cached endpoints.
-    // Already-active direct peers (Direct + active=true) skip with zero added latency;
-    // hot peers that do probe return on the first pong in ~5ms.
-    if is_ts_peer {
-        let probe_ip = host_ip.clone();
-        let known_link = tokio::task::spawn_blocking(move || {
-            crate::network::query_peer_link_state_sync(&probe_ip)
-        })
-        .await
-        .ok()
-        .flatten();
-        if should_run_preconnect_disco_warmup(is_ts_peer, known_link) {
-            let warm_ip = host_ip.clone();
-            let warmup_res = tokio::time::timeout(
-                Duration::from_secs(8),
-                tokio::task::spawn_blocking(move || {
-                    crate::network::ping_network_peer_sync(&warm_ip)
-                }),
-            )
-            .await;
-            if let Ok(Ok(Ok(ping))) = warmup_res {
-                logger::log_entry(
-                    LogLevel::Info,
-                    LogComponent::Client,
-                    "prismdesk::native_client",
-                    format!(
-                        "连接前 Tailscale Disco 预热 {} 完成: reachable={}, type={:?}, rtt_ms={:?}",
-                        host_ip, ping.reachable, ping.connection_type, ping.tailscale_rtt_ms
-                    ),
-                );
-            }
-        }
-    }
+    let mut lan_ip = if is_ts_peer && has_valid_pair {
+        route::verified_lan(&host_ip, &local_known_ips, &identity, pinned_cert.as_deref()).await
+    } else {
+        None
+    };
+    let mut network_route = if let Some(ref ip) = lan_ip {
+        check_preconnect_loop_guard(ip, &host_name, &local_known_ips, local_host_snap.as_ref())?;
+        ConnectionType::Direct
+    } else if is_ts_peer {
+        route::warmup(&host_ip, false).await
+    } else {
+        ConnectionType::Direct
+    };
 
     let mut did_autopair = false;
     if !has_valid_pair && is_ts_peer {
@@ -1212,8 +1202,8 @@ async fn connect_native_session_inner(
     }
 
     let connect_gen = bump_tunnel_gen(&host_ip);
-    let ep_host_ip = host_ip.clone();
-    let endpoint = tokio::task::spawn_blocking(move || {
+    let ep_host_ip = lan_ip.clone().unwrap_or_else(|| host_ip.clone());
+    let mut endpoint = tokio::task::spawn_blocking(move || {
         crate::network::resolve_transport_endpoint_sync(&ep_host_ip)
     })
     .await
@@ -1221,13 +1211,12 @@ async fn connect_native_session_inner(
     let mut connect_tunnel_guard =
         EmbeddedTunnelGuard::new_for_gen(host_ip.clone(), endpoint.via_embedded_tunnel, connect_gen);
 
-    let transport_mode = if endpoint.via_embedded_tunnel {
-        "embedded_tunnel".to_string()
-    } else {
-        "direct".to_string()
+    let transport_mode = |lan: bool, tunnel: bool| {
+        if lan { "lan" } else if tunnel { "embedded_tunnel" } else { "direct" }
     };
 
     let mut req = NativeConnectRequest {
+        initial_derp: network_route == ConnectionType::Derp,
         host_ip: endpoint.transport_host.clone(),
         logical_host_ip: Some(host_ip.clone()),
         host_name: host_name.clone(),
@@ -1284,7 +1273,7 @@ async fn connect_native_session_inner(
             if color_range_full { "full" } else { "limited" },
             eff_sharpness,
             options.low_latency_mode,
-            transport_mode,
+            transport_mode(lan_ip.is_some(), endpoint.via_embedded_tunnel),
         ),
     );
 
@@ -1297,36 +1286,33 @@ async fn connect_native_session_inner(
     if let Err(ref first_err) = attempt {
         if decide_connect_retry_action(first_err, is_ts_peer, did_autopair)
             == ConnectFailureAction::WarmupRetry
+            || (lan_ip.is_some() && route::lan_unavailable(first_err))
         {
             logger::log_entry(
                 LogLevel::Warn,
                 LogComponent::Client,
                 "prismdesk::native_client",
                 format!(
-                    "初次连接 {} ({}) 遇到网络/DERP 握手超时（{}），正在预热链路并自动重试一次...",
+                    "初次连接 {} ({}) 遇到网络或握手错误（{}），正在自动重试一次...",
                     host_name, host_ip, first_err
                 ),
             );
+            // Let the host release sockets from a partially completed SETUP.
+            tokio::time::sleep(Duration::from_millis(500)).await;
             if is_ts_peer {
-                let warmup_ip = host_ip.clone();
-                let warmup_res = tokio::time::timeout(
-                    Duration::from_secs(8),
-                    tokio::task::spawn_blocking(move || {
-                        crate::network::ping_network_peer_sync(&warmup_ip)
-                    }),
-                )
-                .await;
-                if let Ok(Ok(Ok(ping))) = warmup_res {
-                    logger::log_entry(
-                        LogLevel::Info,
-                        LogComponent::Client,
-                        "prismdesk::native_client",
-                        format!(
-                            "Tailscale 预热探测 {} 完成: reachable={}, type={:?}, rtt_ms={:?}",
-                            host_ip, ping.reachable, ping.connection_type, ping.tailscale_rtt_ms
-                        ),
-                    );
-                }
+                lan_ip = None;
+                network_route = route::warmup(&host_ip, true).await;
+                // The sidecar may have restarted, invalidating all loopback ports.
+                let target = host_ip.clone();
+                endpoint = tokio::task::spawn_blocking(move || {
+                    crate::network::resolve_transport_endpoint_sync(&target)
+                }).await.map_err(|e| format!("重新解析网络隧道失败: {e}"))??;
+                connect_tunnel_guard.active = endpoint.via_embedded_tunnel;
+                req.host_ip = endpoint.transport_host.clone();
+                req.http_port = endpoint.http_port;
+                req.https_port = endpoint.https_port;
+                req.rtsp_port_override = endpoint.rtsp_port_override;
+                req.initial_derp = network_route == ConnectionType::Derp;
             }
             let retry_req = req.clone();
             attempt = tokio::task::spawn_blocking(move || session::start_native_session(retry_req))
@@ -1338,7 +1324,7 @@ async fn connect_native_session_inner(
     let info = match attempt {
         Ok(session_info) => session_info,
         Err(first_err)
-            if decide_connect_retry_action(&first_err, is_ts_peer, did_autopair)
+            if lan_ip.is_none() && decide_connect_retry_action(&first_err, is_ts_peer, did_autopair)
                 == ConnectFailureAction::AutopairRetry =>
         {
             logger::log_entry(
@@ -1362,7 +1348,8 @@ async fn connect_native_session_inner(
                 Ok((new_pem, resolved_name)) => {
                     req.pinned_server_cert_pem = Some(new_pem);
                     req.host_name = resolved_name;
-                    tokio::task::spawn_blocking(move || session::start_native_session(req))
+                    let retry = req.clone();
+                    tokio::task::spawn_blocking(move || session::start_native_session(retry))
                         .await
                         .map_err(|e| format!("重连串流任务异常: {e}"))??
                 }
@@ -1383,16 +1370,21 @@ async fn connect_native_session_inner(
 
     if let Ok(mut slot) = session_meta_store().lock() {
         *slot = Some(ActiveSessionMeta {
+            session_id: info.session_id.clone(),
+            network_route: is_ts_peer.then_some(network_route),
             host_ip: host_ip.clone(),
             host_name: info.host_name.clone(),
             preset,
             bitrate_kbps: eff_bitrate,
-            transport_mode,
+            transport_mode: transport_mode(lan_ip.is_some(), endpoint.via_embedded_tunnel).into(),
             color_range: options.color_range,
             sharpness: eff_sharpness,
         });
     }
 
+    if is_ts_peer && lan_ip.is_none() {
+        route::monitor(&info, &req, identity, network_route);
+    }
     let _ = config::record_recent_host(&host_ip);
     Ok(to_active_session(info, Some(preset)))
 }
@@ -2443,6 +2435,21 @@ mod tests {
 
     #[test]
     fn transient_network_timeout_and_connect_retry_decision_are_accurate() {
+        let rtsp_error = "建立原生串流通道失败：RTSP handshake (code=-1)";
+        assert_eq!(
+            decide_connect_retry_action(rtsp_error, true, true),
+            ConnectFailureAction::WarmupRetry
+        );
+        for msg in [
+            "已取消建立串流连接",
+            "远端主机启动/恢复会话失败: HTTP protocol error (status 403): strict privacy mode",
+            "远端主机启动/恢复会话失败: HTTP protocol error (status 500): display unavailable",
+            "查询目标主机 /serverinfo 失败: network/socket error: unexpected EOF",
+            "建立原生串流通道失败：RTSP handshake (code=403)",
+            "建立原生串流通道失败：Video stream initialization (code=-1)",
+        ] {
+            assert_eq!(decide_connect_retry_action(msg, true, false), ConnectFailureAction::Fail);
+        }
         let cold_derp_timeout = "查询目标主机 /serverinfo 失败: TLS error: HTTPS write: 由于连接方在一段时间后没有正确答复或连接的主机没有反应，连接尝试失败。 (os error 10060)";
         assert!(is_transient_network_timeout(cold_derp_timeout));
         assert!(!should_retry_with_autopair(cold_derp_timeout));

@@ -64,6 +64,20 @@ func ipcCallPipe(t *testing.T, pipePath, method string, params any) IpcResponse 
 	return resp
 }
 
+func TestAutostartRequiresWorkingTunBeforeServingIPC(t *testing.T) {
+	failure := fmt.Errorf("test adapter unavailable")
+	start := func() error { return failure }
+	if err := autostartEngine(true, start); err != failure {
+		t.Fatalf("TUN failure must reach supervisor, got %v", err)
+	}
+	if err := autostartEngine(false, start); err != nil {
+		t.Fatalf("userspace login should remain available: %v", err)
+	}
+	if err := autostartEngine(true, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestNetDaemonNamedPipeTunnelAndWhoIsLocalPort(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -152,6 +166,17 @@ func TestNetDaemonNamedPipeTunnelAndWhoIsLocalPort(t *testing.T) {
 			break
 		}
 		time.Sleep(250 * time.Millisecond)
+	}
+
+	// The streaming route monitor requests a single sample over this IPC.
+	probe := ipcCallPipe(t, clientPipe, "ping_peer", map[string]any{"target": hostIP, "single": true})
+	if !probe.Ok {
+		t.Fatalf("single probe IPC error: %+v", probe)
+	}
+	var pong PingPeerResponse
+	data, _ := json.Marshal(probe.Data)
+	if err := json.Unmarshal(data, &pong); err != nil || pong.HostIP != hostIP {
+		t.Fatalf("single probe response mismatch: %+v", probe)
 	}
 
 	// 3) Activate host inbound relay pointing HTTP 47989 -> mockHostPort
@@ -554,6 +579,16 @@ func TestTsnetUserspaceRestartPreservesLoginState(t *testing.T) {
 		t.Fatalf("expected tsnet IP %s after restart, got %s", ip1, ip2)
 	}
 	t.Logf("[tsnet Persist] Restart preserved Tailscale IP: %s", ip2)
+}
+
+func TestPeerRelayPingClassification(t *testing.T) {
+	const relay = "192.0.2.1:40000:vni:2"
+	res := pingResultFromTailcfg(netip.MustParseAddr("100.64.0.2"), &ipnstate.PingResult{
+		PeerRelay: relay, LatencySeconds: 0.017,
+	})
+	if !res.Reachable || res.ConnectionType != "peer_relay" || res.Relay == nil || *res.Relay != relay {
+		t.Fatalf("expected a reachable peer relay, got %+v", res)
+	}
 }
 
 func TestRunMultiProbeDiscoPingShortCircuitsOnDirect(t *testing.T) {

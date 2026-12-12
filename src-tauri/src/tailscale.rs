@@ -933,18 +933,6 @@ pub fn parse_tailscale_ping_output(
         (out, err) => format!("{}\n{}", out, err),
     };
 
-    if timed_out {
-        return PingResult {
-            host_ip: host_ip.to_string(),
-            reachable: false,
-            tailscale_rtt_ms: None,
-            connection_type: ConnectionType::Unknown,
-            relay: None,
-            raw_output: combined,
-            error: Some("Tailscale ping 超时（进程等待超过 5s）".to_string()),
-        };
-    }
-
     if combined
         .to_ascii_lowercase()
         .contains("is local tailscale ip")
@@ -968,7 +956,9 @@ pub fn parse_tailscale_ping_output(
     let peer_relay_re =
         Regex::new(r"(?i)^peer[- ]?relay(?:\(([^)]+)\))?").expect("valid peer relay regex");
 
-    for line in combined.lines() {
+    // A cold peer often replies via DERP first, then directly. Even a timed-out
+    // CLI invocation can have a valid pong before its final unanswered probe.
+    for line in combined.lines().rev() {
         if let Some(caps) = pong_re.captures(line) {
             let via = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("");
             let raw_num: f64 = caps
@@ -1016,18 +1006,22 @@ pub fn parse_tailscale_ping_output(
         }
     }
 
-    let err_detail = combined
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| {
-            if success {
-                "未能从 tailscale ping 输出解析到 RTT".to_string()
-            } else {
-                "对端节点不可达或 ping 超时".to_string()
-            }
-        });
+    let err_detail = if timed_out {
+        "Tailscale ping 超时".to_string()
+    } else {
+        combined
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| {
+                if success {
+                    "未能从 tailscale ping 输出解析到 RTT".to_string()
+                } else {
+                    "对端节点不可达或 ping 超时".to_string()
+                }
+            })
+    };
 
     PingResult {
         host_ip: host_ip.to_string(),
@@ -1288,6 +1282,13 @@ mod tests {
 
     #[test]
     fn parses_tailscale_ping_outputs() {
+        let upgraded = parse_tailscale_ping_output(
+            "100.64.0.20",
+            "pong from pc via DERP(sin) in 230ms\npong from pc via 192.168.0.12:41641 in 2ms",
+            "", false, true,
+        );
+        assert_eq!(upgraded.connection_type, ConnectionType::Direct);
+        assert_eq!(upgraded.tailscale_rtt_ms, Some(2.0));
         let direct = parse_tailscale_ping_output(
             "100.64.0.20",
             "pong from workstation-b (100.64.0.20) via 203.0.113.5:41641 in 4.82ms\n",

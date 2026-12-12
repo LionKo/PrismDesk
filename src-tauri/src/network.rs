@@ -584,21 +584,27 @@ pub fn is_embedded_tun_active_sync() -> bool {
     query_embedded_tun_active_strict().unwrap_or(false)
 }
 
-/// Fast, non-blocking lookup of a peer's current `(connection_type, active)` state
-/// from the running embedded `prismdesk-net` daemon.
-/// `active` is `true` only when Tailscale reports recent traffic with the peer (within ~2m),
-/// preventing stale cached `CurAddr` entries from skipping pre-connect Disco NAT warmup.
+/// Read only the selected provider. Never start an engine or prompt for login for a keepalive.
+pub(crate) fn online_peers(cfg: &crate::models::AppConfig) -> Option<Vec<TailscalePeer>> {
+    match resolve_effective_provider_sync(cfg) {
+        NetworkProviderMode::EmbeddedTsnet | NetworkProviderMode::Headscale => {
+            let payload: NetDaemonStatusPayload =
+                serde_json::from_value(call_net_ipc("get_status", None).ok()?).ok()?;
+            (payload.running && payload.logged_in && !payload.needs_approval).then_some(payload.peers)
+        }
+        NetworkProviderMode::SystemTailscale => {
+            let status = tailscale::query_tailscale_status_sync();
+            (status.running && status.logged_in && !status.needs_approval).then_some(status.peers)
+        }
+        _ => None,
+    }
+}
+
 pub fn query_peer_link_state_sync(host_ip: &str) -> Option<(ConnectionType, bool)> {
     let target = host_ip.trim();
-    if target.is_empty() || !is_net_daemon_running() {
-        return None;
-    }
-    let val = call_net_ipc("get_status", None).ok()?;
-    let payload = serde_json::from_value::<NetDaemonStatusPayload>(val).ok()?;
-    payload
-        .peers
+    online_peers(&config::get_config_snapshot())?
         .into_iter()
-        .find(|p| p.tailscale_ip.eq_ignore_ascii_case(target))
+        .find(|p| p.online && !p.is_self && p.tailscale_ip.eq_ignore_ascii_case(target))
         .map(|p| (p.connection_type, p.active))
 }
 
@@ -1111,6 +1117,10 @@ fn ping_direct_lan_sync(host_ip: &str) -> PingResult {
 }
 
 pub fn ping_network_peer_sync(host_ip: &str) -> Result<PingResult, String> {
+    probe_peer_sync(host_ip, false)
+}
+
+pub(crate) fn probe_peer_sync(host_ip: &str, single: bool) -> Result<PingResult, String> {
     let validated = tailscale::validate_tailscale_target(host_ip)?;
     let cfg = config::get_config_snapshot();
     let effective = resolve_effective_provider_sync(&cfg);
@@ -1120,20 +1130,23 @@ pub fn ping_network_peer_sync(host_ip: &str) -> Result<PingResult, String> {
             if !is_net_daemon_running() {
                 return Err("内置 Tailscale 引擎尚未启动，请先登录。".to_string());
             }
-            let val = call_net_ipc("ping_peer", Some(json!({ "target": validated })))?;
+            let val = call_net_ipc("ping_peer", Some(json!({ "target": validated, "single": single })))?;
             let result: PingResult = serde_json::from_value(val)
                 .map_err(|e| format!("解析内置 Ping 结果失败: {e}"))?;
             Ok(result)
         }
+        // A LAN TCP check cannot tell us which route Tailscale is using.
+        NetworkProviderMode::DirectLan if single => Err("局域网模式下不探测 Tailscale 线路".into()),
         NetworkProviderMode::DirectLan => Ok(ping_direct_lan_sync(&validated)),
         NetworkProviderMode::SystemTailscale | NetworkProviderMode::Auto => {
             let cli_path = tailscale::find_trusted_tailscale_cli().ok_or_else(|| {
                 "未检测到系统级 Tailscale 可执行文件，无法执行 Tailscale Ping。".to_string()
             })?;
+            let (count, timeout, deadline) = if single { ("1", "2s", 3) } else { ("3", "3s", 8) };
             let output = tailscale::run_command_with_timeout(
                 &cli_path,
-                &["ping", "--c", "3", "--timeout", "3s", &validated],
-                Duration::from_secs(8),
+                &["ping", "--c", count, "--timeout", timeout, &validated],
+                Duration::from_secs(deadline),
             )?;
             Ok(tailscale::parse_tailscale_ping_output(
                 &validated,

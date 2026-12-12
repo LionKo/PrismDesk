@@ -27,6 +27,7 @@ pub fn run() {
             tray::spawn_single_instance_wakeup_listener(handle.clone());
 
             let cfg = config::get_config_snapshot();
+            native_client::spawn_idle_keepalive();
             logger::log_entry(
                 LogLevel::Info,
                 LogComponent::App,

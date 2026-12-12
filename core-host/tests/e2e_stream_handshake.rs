@@ -284,6 +284,9 @@ async fn live_moonlight_common_c_full_pair_rtsp_enet_video_and_input_e2e() {
     approve_task.await.unwrap();
     let (gs, pair_res) = gs_paired;
     assert_eq!(pair_res.https_port, https_port);
+    let mut route_client = prismdesk_client::gamestream::PersistentMtlsSession::new(
+        "127.0.0.1", https_port, gs.identity.clone(), Some(&pair_res.server_cert_pem),
+    ).unwrap();
 
     // 3. Query /applist and call /launch over mTLS HTTPS
     let rikey: [u8; 16] = random_bytes();
@@ -298,6 +301,7 @@ async fn live_moonlight_common_c_full_pair_rtsp_enet_video_and_input_e2e() {
         assert!(apps.iter().any(|a| a.id == 2));
 
         let launch_params = LaunchParameters {
+            initial_derp: true,
             app_id: 1,
             width: 1920,
             height: 1080,
@@ -420,6 +424,14 @@ async fn live_moonlight_common_c_full_pair_rtsp_enet_video_and_input_e2e() {
     }
 
     assert!(CONNECTION_STARTED.load(Ordering::SeqCst));
+    assert!(launch_resp.route_updates);
+    assert!(engine.sessions.telemetry().via_derp.load(Ordering::Acquire));
+    assert!(!engine.sessions.update_derp_route(rikey_id, "different-client", false));
+    tokio::task::spawn_blocking(move || {
+        assert!(route_client.report_stream_route(rikey_id.wrapping_add(1), false).is_err());
+        route_client.report_stream_route(rikey_id, false).unwrap();
+    }).await.unwrap();
+    assert!(!engine.sessions.telemetry().via_derp.load(Ordering::Acquire));
     let negotiated_fmt = NEGOTIATED_FORMAT.load(Ordering::SeqCst);
     assert_ne!(negotiated_fmt, 0, "video codec must be negotiated");
 

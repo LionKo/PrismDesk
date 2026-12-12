@@ -80,7 +80,9 @@ pub fn is_tailscale_cgnat_ip(ip: Ipv4Addr) -> bool {
 }
 
 /// Generates a 100% read-only, copyable Clash Verge / Mihomo remediation snippet
-/// tailored to the unified 4-in-1 PrismDesk binaries (`PrismDesk.exe` & `PrismDeskService.exe`).
+/// tailored to the unified 4-in-1 PrismDesk binaries (`PrismDeskService.exe` & `prismdesk-net.exe`).
+/// Intentionally omits `PROCESS-NAME,PrismDesk.exe,DIRECT` so GitHub auto-updates can still use proxy rules,
+/// while Tailscale/LAN remote-control traffic bypasses TUN via CIDR & daemon/service rules.
 /// PrismDesk NEVER auto-writes user Clash profiles or Script.js.
 pub fn build_clash_fix_snippet(extra_hostnames: &[String]) -> String {
     let mut filter_lines = vec![
@@ -117,13 +119,14 @@ dns:\n\
 {}\n\
 \n\
 rules:\n\
+  # 注意：不对 PrismDesk.exe 全局直连，避免 GitHub 在线更新绕过代理变慢；远控流量由下方网段与服务进程直连保障\n\
   - PROCESS-NAME,tailscaled.exe,DIRECT\n\
   - PROCESS-NAME,tailscale-ipn.exe,DIRECT\n\
   - PROCESS-NAME,tailscale.exe,DIRECT\n\
-  - PROCESS-NAME,PrismDesk.exe,DIRECT\n\
   - PROCESS-NAME,PrismDeskService.exe,DIRECT\n\
   - PROCESS-NAME,prismdesk-net.exe,DIRECT\n\
-  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve",
+  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve\n\
+  - IP-CIDR6,fd7a:115c:a1e0::/48,DIRECT,no-resolve",
         filter_lines.join("\n")
     )
 }
@@ -1331,9 +1334,11 @@ mod tests {
         assert!(snippet.contains("fd7a:115c:a1e0::/48"));
         assert!(snippet.contains("fake-ip-filter"));
         assert!(snippet.contains("+.ts.net"));
-        assert!(snippet.contains("PROCESS-NAME,PrismDesk.exe,DIRECT"));
+        assert!(!snippet.contains("PROCESS-NAME,PrismDesk.exe,DIRECT"));
         assert!(snippet.contains("PROCESS-NAME,PrismDeskService.exe,DIRECT"));
         assert!(snippet.contains("PROCESS-NAME,prismdesk-net.exe,DIRECT"));
+        assert!(snippet.contains("IP-CIDR,100.64.0.0/10,DIRECT,no-resolve"));
+        assert!(snippet.contains("IP-CIDR6,fd7a:115c:a1e0::/48,DIRECT,no-resolve"));
         assert!(snippet.contains("PROCESS-NAME,tailscale.exe,DIRECT"));
         assert!(snippet.contains("PROCESS-NAME,tailscaled.exe,DIRECT"));
         assert!(!snippet.contains("Moonlight.exe"));

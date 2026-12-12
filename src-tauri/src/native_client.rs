@@ -1054,7 +1054,7 @@ pub async fn connect_native_session(
     };
 
     let generation = resume::generation();
-    match connect_native_session_inner(options.clone(), target_hwnd, None).await {
+    match connect_native_session_inner(options.clone(), target_hwnd, None, false).await {
         Ok(session) => {
             resume::watch(window, options, &session, generation);
             Ok(session)
@@ -1075,6 +1075,7 @@ async fn connect_native_session_inner(
     options: StreamLaunchOptions,
     target_hwnd: Option<isize>,
     resume_pin: Option<&str>,
+    recovering_video: bool,
 ) -> Result<ActiveSession, String> {
     let host_ip = validate_host(&options.host_ip).map_err(|e| format!("目标地址非法: {e}"))?;
     let app_name = validate_app_name(&options.app_name)?;
@@ -1137,7 +1138,7 @@ async fn connect_native_session_inner(
         .filter(|pem| !pem.trim().is_empty() && parse_pem_certificate(pem).is_ok());
     let has_valid_pair = config::is_host_paired_in_config(&host_ip) && pinned_cert.is_some();
     if resume_pin.is_some() && (!has_valid_pair || pinned_cert.as_deref() != resume_pin) {
-        return Err("配对信息已变化，已取消更新后重连".into());
+        return Err("配对信息已变化，已取消自动重连".into());
     }
     let mut host_name = if options.host_name.trim().is_empty() {
         host_ip.clone()
@@ -1226,6 +1227,7 @@ async fn connect_native_session_inner(
     };
 
     let mut req = NativeConnectRequest {
+        allow_video_recovery: resume_pin.is_none(),
         initial_derp: network_route == ConnectionType::Derp,
         host_ip: endpoint.transport_host.clone(),
         logical_host_ip: Some(host_ip.clone()),
@@ -1294,9 +1296,9 @@ async fn connect_native_session_inner(
         .map_err(|e| format!("启动串流任务异常: {e}"))?;
 
     if let Err(ref first_err) = attempt {
-        if decide_connect_retry_action(first_err, is_ts_peer, did_autopair)
+        if !recovering_video && (decide_connect_retry_action(first_err, is_ts_peer, did_autopair)
             == ConnectFailureAction::WarmupRetry
-            || (lan_ip.is_some() && route::lan_unavailable(first_err))
+            || (lan_ip.is_some() && route::lan_unavailable(first_err)))
         {
             logger::log_entry(
                 LogLevel::Warn,

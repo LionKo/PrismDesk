@@ -1,4 +1,4 @@
-//! Recover only an explicitly announced, signed remote service upgrade.
+//! Resume after a verified update notice or a launch-bound video stall.
 use super::*;
 use std::time::Instant;
 use tauri::Emitter;
@@ -14,7 +14,7 @@ pub fn cancel_update_reconnect() {
     GENERATION.fetch_add(1, Ordering::AcqRel);
 }
 
-fn ready(ip: &str, pin: &str, version: &str) -> bool {
+fn ready(ip: &str, pin: &str, version: Option<&str>) -> bool {
     let Ok(ep) = crate::network::resolve_transport_endpoint_sync(ip) else {
         return false;
     };
@@ -34,7 +34,7 @@ fn ready(ip: &str, pin: &str, version: &str) -> bool {
     server.connect_timeout = Duration::from_secs(1);
     server.io_timeout = Duration::from_secs(2);
     server.get_server_info_https().is_ok_and(|info| {
-        info.pair_status && !info.is_busy() && info.prismdesk_version.as_deref() == Some(version)
+        info.pair_status && !info.is_busy() && version.is_none_or(|v| info.prismdesk_version.as_deref() == Some(v))
     })
 }
 
@@ -64,18 +64,24 @@ pub(super) fn watch(
             let Some(target) = session::take_remote_restart(&id) else {
                 return;
             };
-            if generation() != epoch || semver::Version::parse(&target).is_err() {
+            if generation() != epoch {
                 return;
             }
-            let deadline = Instant::now() + Duration::from_secs(120);
-            let _ = window.emit(
-                "prismdesk://update-resume",
-                format!(
-                    "{} 正在更新到 v{target}，服务恢复后将自动重连",
-                    options.host_name
+            let (version, timeout, prompt, mut message) = match &target {
+                session::RemoteRestart::Update(v) if semver::Version::parse(v).is_ok() => (
+                    Some(v.as_str()), 120,
+                    format!("{} 正在更新到 v{v}，服务恢复后将自动重连", options.host_name),
+                    "等待远端升级超时，可手动重新连接".to_string(),
                 ),
-            );
-            let mut message = "等待远端升级超时，可手动重新连接".to_string();
+                session::RemoteRestart::VideoStall => (
+                    None, 30,
+                    format!("{} 画面停滞，正在恢复串流，将自动重连一次", options.host_name),
+                    "等待串流恢复超时，请手动连接".to_string(),
+                ),
+                _ => return,
+            };
+            let deadline = Instant::now() + Duration::from_secs(timeout);
+            let _ = window.emit("prismdesk://update-resume", prompt);
             while Instant::now() < deadline {
                 thread::sleep(Duration::from_secs(3));
                 if generation() != epoch
@@ -90,7 +96,7 @@ pub(super) fn watch(
                     message.clear();
                     break;
                 };
-                if !ready(&ip, &pin, &target) {
+                if !ready(&ip, &pin, version) {
                     continue;
                 }
                 if generation() != epoch || Instant::now() >= deadline {
@@ -103,13 +109,18 @@ pub(super) fn watch(
                     options.clone(),
                     hwnd,
                     Some(&pin),
+                    version.is_none(),
                 ));
                 match result {
                     Ok(next) => {
                         watch(window.clone(), options, &next, epoch);
-                        message = "已恢复更新前的远程连接".into();
+                        message = if version.is_some() {
+                            "已恢复更新前的远程连接"
+                        } else {
+                            "已重新连接，请确认远程画面"
+                        }.into();
                     }
-                    Err(e) => message = format!("更新后重连未成功，请手动连接。{e}"),
+                    Err(e) => message = format!("自动重连未成功，请手动连接。{e}"),
                 }
                 break;
             }

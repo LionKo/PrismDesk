@@ -517,6 +517,9 @@ impl Drop for VirtualDisplayManager {
 }
 
 #[cfg(windows)]
+pub(crate) use windows_impl::refresh_exclusive_virtual_display;
+
+#[cfg(windows)]
 mod windows_impl {
     use super::*;
     use std::ffi::OsString;
@@ -608,6 +611,7 @@ mod windows_impl {
 
     #[derive(Clone)]
     struct ActiveVirtualMonitor {
+        target: VirtualDisplayAddOut,
         slot: u8,
         monitor_guid: GUID,
         output_name: String,
@@ -1310,6 +1314,7 @@ mod windows_impl {
         ensure_gdi_display_mode(&output_name, width, height, refresh_hz);
         Ok((
             ActiveVirtualMonitor {
+                target: add_out,
                 slot,
                 monitor_guid,
                 output_name,
@@ -1401,6 +1406,27 @@ mod windows_impl {
             std::thread::sleep(Duration::from_millis(250));
         }
         Ok(removed_name)
+    }
+
+    // Never unplug the last virtual monitor or restore physical outputs during recovery.
+    pub(crate) fn refresh_exclusive_virtual_display() -> Result<(), VdaError> {
+        use windows::Win32::Devices::Display::SDC_NO_OPTIMIZATION;
+        let session = ACTIVE_SUDOVDA.lock().map_err(|_| VdaError::TopologyError("VDA busy".into()))?;
+        let mon = session.as_ref().filter(|s| s.monitors.len() == 1)
+            .and_then(|s| s.monitors.first()).filter(|m| m.slot == 0)
+            .ok_or_else(|| VdaError::TopologyError("no single primary virtual monitor".into()))?;
+        let (paths, modes) = query_raw_active_config()?;
+        if paths.len() != 1 || paths[0].targetInfo.id != mon.target.target_id
+            || paths[0].targetInfo.adapterId.HighPart != mon.target.adapter_luid.HighPart
+            || paths[0].targetInfo.adapterId.LowPart != mon.target.adapter_luid.LowPart
+        {
+            return Err(VdaError::TopologyError("exclusive virtual path changed".into()));
+        }
+        let status = unsafe { SetDisplayConfig(
+            Some(&paths), Some(&modes),
+            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_NO_OPTIMIZATION,
+        ) };
+        check_exclusive_set_display_config_status(status)
     }
 
     pub fn apply_virtual_only_live(

@@ -582,6 +582,13 @@ async fn handle_http_connection<S>(
                     let mut headers = Vec::new();
                     if let Some(target) = telemetry.update_target() {
                         headers.push(("X-PrismDesk-Update", target));
+                    } else if let (Some(launch), Some(fp)) = (
+                        head.query.get("recover").and_then(|v| v.parse::<u32>().ok()),
+                        client_cert_fp.as_deref(),
+                    ) {
+                        if state.sessions.offer_video_restart(launch, fp, &telemetry) {
+                            headers.push(("X-PrismDesk-Video-Restart", launch.to_string()));
+                        }
                     }
                     match cursor {
                         Some(snap) => {

@@ -36,6 +36,8 @@ pub enum ClientCodec {
 
 #[derive(Debug, Clone)]
 pub struct NativeConnectRequest {
+    /// Only a manual connection may start a video recovery cycle.
+    pub allow_video_recovery: bool,
     pub initial_derp: bool,
     pub host_ip: String,
     /// Optional logical peer IP (e.g. `100.64.x.y`) when `host_ip` is a local tunnel (`127.0.0.1`).
@@ -77,6 +79,7 @@ pub struct NativeConnectRequest {
 impl Default for NativeConnectRequest {
     fn default() -> Self {
         Self {
+            allow_video_recovery: false,
             initial_derp: false,
             host_ip: String::new(),
             logical_host_ip: None,
@@ -195,11 +198,21 @@ static LIMELIGHT_LIFECYCLE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static LIMELIGHT_CONNECTED: AtomicBool = AtomicBool::new(false);
 static GLOBAL_STREAM_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-// Only a remote transport termination may consume an authenticated restart notice.
-// Closing the window or using Disconnect never arms a reconnect.
-static REMOTE_RESTART: Mutex<Option<(String, String, Instant)>> = Mutex::new(None);
+#[derive(Debug, PartialEq, Eq)]
+pub enum RemoteRestart {
+    Update(String),
+    VideoStall,
+}
 
-pub fn take_remote_restart(session_id: &str) -> Option<String> {
+fn accepts_video_restart(launch: Option<u32>, header: Option<&str>, status: u16) -> bool {
+    matches!(status, 200 | 204) && launch.is_some()
+        && header.and_then(|v| v.parse::<u32>().ok()) == launch
+}
+
+// Closing the window or using Disconnect never arms a reconnect.
+static REMOTE_RESTART: Mutex<Option<(String, RemoteRestart, Instant)>> = Mutex::new(None);
+
+pub fn take_remote_restart(session_id: &str) -> Option<RemoteRestart> {
     let mut slot = REMOTE_RESTART.lock().ok()?;
     if slot.as_ref()?.0 != session_id { return None; }
     let (_, target, when) = slot.take()?;
@@ -581,7 +594,7 @@ unsafe extern "C" fn cl_connection_terminated(error_code: c_int) {
                 if let Some((version, at)) = &sess.restart {
                     if at.elapsed() < Duration::from_secs(30) {
                         if let Ok(mut slot) = REMOTE_RESTART.lock() {
-                            *slot = Some((sess.info.session_id.clone(), version.clone(), *at));
+                            *slot = Some((sess.info.session_id.clone(), RemoteRestart::Update(version.clone()), *at));
                         }
                     }
                 }
@@ -1865,6 +1878,7 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
                 bg_https_port,
                 bg_identity,
                 bg_pinned_cert,
+                (req.allow_video_recovery && req.pinned_server_cert_pem.is_some()).then_some(rikey_id),
             );
 
             Ok(session_info)
@@ -1895,6 +1909,7 @@ fn spawn_session_sync_workers(
     https_port: u16,
     identity: ClientIdentity,
     pinned_cert: Option<String>,
+    recovery_launch: Option<u32>,
 ) {
     // 1. Initial displays list query
     {
@@ -1953,10 +1968,27 @@ fn spawn_session_sync_workers(
                     return;
                 };
                 let mut since_seq: u64 = 0;
+                let recover = recovery_launch.map(|id| format!("&recover={id}")).unwrap_or_default();
                 while !win.is_closed() && !stop.load(Ordering::Acquire) {
-                    let path = format!("/prismdesk/cursor?since={since_seq}&timeout_ms=2000");
+                    let path = format!("/prismdesk/cursor?since={since_seq}&timeout_ms=2000{recover}");
                     let result = sess.request_binary("GET", &path, &[], &[], Duration::from_secs(6));
                     if let Ok(resp) = &result {
+                        if accepts_video_restart(recovery_launch,
+                            resp.headers.get("x-prismdesk-video-restart").map(String::as_str), resp.status)
+                        {
+                            // Serialize against Disconnect and reject long polls from an old window.
+                            if let Ok(slot) = active_session_slot().lock() {
+                                if let Some(active) = slot.as_ref().filter(|s| Arc::ptr_eq(&s.window, &win)
+                                    && !stop.load(Ordering::Acquire) && !win.is_closed() && s.restart.is_none())
+                                {
+                                    if let Ok(mut notice) = REMOTE_RESTART.lock() {
+                                        *notice = Some((active.info.session_id.clone(), RemoteRestart::VideoStall, Instant::now()));
+                                        win.request_close();
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                         if let Some(target) = resp.headers.get("x-prismdesk-update")
                             .filter(|v| cert.is_some() && matches!(resp.status, 200 | 204) && v.len() < 32
                                 && v.bytes().all(|b| b.is_ascii_digit() || b == b'.')) {
@@ -2264,14 +2296,25 @@ pub fn rewrite_rtsp_url_port(url: &str, new_host: &str, new_port: u16) -> String
 #[cfg(test)]
 mod rtsp_rewrite_tests {
     #[test]
+    fn video_restart_requires_an_opted_in_matching_launch_and_success() {
+        use super::accepts_video_restart;
+        assert!(accepts_video_restart(Some(13), Some("13"), 204));
+        assert!(accepts_video_restart(Some(13), Some("13"), 200));
+        assert!(!accepts_video_restart(None, Some("13"), 200));
+        assert!(!accepts_video_restart(None, None, 200));
+        assert!(!accepts_video_restart(Some(14), Some("13"), 200));
+        assert!(!accepts_video_restart(Some(13), Some("13"), 403));
+    }
+
+    #[test]
     fn remote_update_notice_is_session_bound_single_use_and_expires() {
-        use super::{take_remote_restart, REMOTE_RESTART};
+        use super::{take_remote_restart, RemoteRestart, REMOTE_RESTART};
         use std::time::{Duration, Instant};
-        *REMOTE_RESTART.lock().unwrap() = Some(("first".into(), "0.1.16".into(), Instant::now()));
+        *REMOTE_RESTART.lock().unwrap() = Some(("first".into(), RemoteRestart::Update("0.1.16".into()), Instant::now()));
         assert!(take_remote_restart("other").is_none());
-        assert_eq!(take_remote_restart("first").as_deref(), Some("0.1.16"));
+        assert_eq!(take_remote_restart("first"), Some(RemoteRestart::Update("0.1.16".into())));
         assert!(take_remote_restart("first").is_none());
-        *REMOTE_RESTART.lock().unwrap() = Some(("old".into(), "0.1.16".into(), Instant::now() - Duration::from_secs(31)));
+        *REMOTE_RESTART.lock().unwrap() = Some(("old".into(), RemoteRestart::Update("0.1.16".into()), Instant::now() - Duration::from_secs(31)));
         assert!(take_remote_restart("old").is_none());
     }
 

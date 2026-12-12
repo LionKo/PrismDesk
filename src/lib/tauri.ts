@@ -120,10 +120,10 @@ dns:
 rules:
   - PROCESS-NAME,tailscale.exe,DIRECT
   - PROCESS-NAME,tailscaled.exe,DIRECT
-  - PROCESS-NAME,PrismDesk.exe,DIRECT
   - PROCESS-NAME,PrismDeskService.exe,DIRECT
   - PROCESS-NAME,prismdesk-net.exe,DIRECT
-  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve`;
+  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve
+  - IP-CIDR6,fd7a:115c:a1e0::/48,DIRECT,no-resolve`;
 
 const DEMO_PRESETS: QualityPreset[] = [
   {

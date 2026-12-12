@@ -272,10 +272,35 @@ impl HostEngine {
     /// A previous Windows worker may still own a port during a session change.
     /// Never block management IPC while waiting for the old sockets to close.
     pub async fn boot_streaming_listeners(self: &Arc<Self>) {
-        if !self.config.auto_start_streaming {
-            return;
+        let weak = Arc::downgrade(self);
+        let runtime = tokio::runtime::Handle::current();
+        self.sessions.set_video_restart_hook(Arc::new(move |previous| {
+            let Some(engine) = weak.upgrade() else { return };
+            let Some(generation) = engine.retire_stalled_listeners(previous) else { return };
+            runtime.spawn(async move {
+                // Give the old accept loops time to release their sockets.
+                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                engine.start_with_retry(generation).await;
+            });
+        }));
+        if self.config.auto_start_streaming {
+            self.start_with_retry(self.listener_generation.load(Ordering::Acquire)).await;
         }
-        let generation = self.listener_generation.load(Ordering::Acquire);
+    }
+
+    fn retire_stalled_listeners(&self, previous: &Arc<stream::SessionTelemetry>) -> Option<u64> {
+        let mut listeners = self.listeners.lock().unwrap();
+        if !self.sessions.idle_after(previous) {
+            return None;
+        }
+        let old = listeners.take()?;
+        let generation = self.listener_generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let _ = old.shutdown_tx.send(true);
+        self.logs.info("engine", "Restarting streaming listeners after confirmed video stall");
+        Some(generation)
+    }
+
+    async fn start_with_retry(self: &Arc<Self>, generation: u64) {
         let Err(err) = self.start_listeners_for_generation(generation).await else {
             return;
         };

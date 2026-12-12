@@ -182,6 +182,9 @@ impl Default for StreamSessionConfig {
 pub struct SessionTelemetry {
     #[cfg(windows)]
     pub displayed_desktop: Mutex<Option<String>>,
+    // The cursor long poll advertises recovery only to the current paired controller.
+    recovery_due: AtomicBool,
+    recovery_offered: AtomicBool,
     pub pending_update: Mutex<Option<(String, Instant)>>,
     pub via_derp: AtomicBool,
     pub enet_peer_connected: AtomicBool,
@@ -290,6 +293,7 @@ impl IdrDebounceGate {
 /// to produce fresh DXGI frames. A keyframe request is fulfilled only on queueing an IDR.
 #[derive(Default)]
 struct VideoRecovery {
+    stalls: u8,
     pending: bool,
     waiting_since: Option<Instant>,
     last_output: Option<Instant>,
@@ -301,7 +305,11 @@ impl VideoRecovery {
         let output = *self.last_output.get_or_insert(now);
         if now.saturating_duration_since(output) >= Duration::from_secs(4)
             || self.waiting_since.is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(4)) {
-            *self = Self { last_output: Some(now), ..Self::default() };
+            *self = Self {
+                stalls: self.stalls.saturating_add(1),
+                last_output: Some(now),
+                ..Self::default()
+            };
             return true;
         }
         if self.last_retry.is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(1)) {
@@ -319,6 +327,7 @@ impl VideoRecovery {
     fn queued(&mut self, now: Instant, idr: bool) {
         self.last_output = Some(now);
         if idr {
+            self.stalls = 0;
             self.waiting_since = None;
             self.last_retry = None;
         }
@@ -1700,6 +1709,7 @@ struct ActiveStreamState {
     async_tasks: Vec<tokio::task::JoinHandle<()>>,
     telemetry: Arc<SessionTelemetry>,
     input_observer: Option<InputObserver>,
+    on_video_restart: Option<Arc<dyn Fn(&Arc<SessionTelemetry>) + Send + Sync>>,
     on_session_cleanup: Option<Arc<dyn Fn(SessionCleanupReason) + Send + Sync>>,
     default_inject_os_input: bool,
     default_enable_hardware_capture: bool,
@@ -1740,6 +1750,7 @@ impl StreamingSessionManager {
                 async_tasks: Vec::new(),
                 telemetry: Arc::new(SessionTelemetry::default()),
                 input_observer: None,
+                on_video_restart: None,
                 on_session_cleanup: None,
                 default_inject_os_input: true,
                 default_enable_hardware_capture: true,
@@ -1753,6 +1764,31 @@ impl StreamingSessionManager {
     pub fn set_cleanup_hook(&self, hook: Arc<dyn Fn(SessionCleanupReason) + Send + Sync>) {
         let mut guard = self.inner.lock().expect("stream mutex poisoned");
         guard.on_session_cleanup = Some(hook);
+    }
+
+    pub(crate) fn set_video_restart_hook(
+        &self, hook: Arc<dyn Fn(&Arc<SessionTelemetry>) + Send + Sync>,
+    ) {
+        self.inner.lock().unwrap().on_video_restart = Some(hook);
+    }
+
+    pub(crate) fn idle_after(&self, expected: &Arc<SessionTelemetry>) -> bool {
+        let g = self.inner.lock().unwrap();
+        Arc::ptr_eq(expected, &g.telemetry) && g.active_config.is_none()
+            && !g.running.load(Ordering::Acquire) && g.bound_ports.is_none()
+    }
+
+    pub(crate) fn offer_video_restart(&self, launch: u32, fp: &str, t: &Arc<SessionTelemetry>) -> bool {
+        let g = self.inner.lock().unwrap();
+        if fp.is_empty() || !Arc::ptr_eq(t, &g.telemetry)
+            || !g.active_config.as_ref().is_some_and(|c| c.rikey_id == launch)
+            || !g.active_client.as_ref().is_some_and(|c| c.cert_fingerprint == fp)
+            || !t.recovery_due.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        t.recovery_offered.store(true, Ordering::Release);
+        true
     }
 
     /// Returns the shared live cursor synchronization hub updated by DXGI capture.
@@ -2393,6 +2429,7 @@ impl StreamingSessionManager {
         let ctrl_telemetry = telemetry.clone();
         let ctrl_state_arc = self.inner.clone();
         let ctrl_cleanup_hook = cleanup_hook;
+        let restart_hook = self.inner.lock().unwrap().on_video_restart.clone();
         let ctrl_sim_enet_err = simulate_enet_error_flag;
         let ctrl_default_inject_os = cfg.inject_os_input;
         let ctrl_handle = std::thread::Builder::new()
@@ -2475,6 +2512,14 @@ impl StreamingSessionManager {
                         if should_run_hook {
                             if let Some(ref hook) = ctrl_cleanup_hook {
                                 hook(cleanup_reason);
+                            }
+                            // Let normal disconnect cleanup release media, privacy and lock first.
+                            if matches!(cleanup_reason, SessionCleanupReason::ClientDisconnected)
+                                && ctrl_telemetry.recovery_offered.swap(false, Ordering::AcqRel)
+                            {
+                                if let Some(hook) = &restart_hook {
+                                    hook(&ctrl_telemetry);
+                                }
                             }
                         }
                     };
@@ -3230,7 +3275,22 @@ impl StreamingSessionManager {
                             nv12_scratch.clear();
                             last_enc_retry = now - Duration::from_secs(3);
                             vid_desktop_switched.store(true, Ordering::Release);
-                            recovery = VideoRecovery::default();
+                            if !stalled {
+                                recovery = VideoRecovery::default();
+                                vid_telemetry.recovery_due.store(false, Ordering::Release);
+                                vid_telemetry.recovery_offered.store(false, Ordering::Release);
+                            } else if recovery.stalls == 2 {
+                                #[cfg(windows)]
+                                if vid_capture_target.lock().is_ok_and(|target| target.0) {
+                                    match crate::vda::refresh_exclusive_virtual_display() {
+                                        Ok(()) => vid_thread_logs.info("capture", "8s stall: reapplied exclusive virtual display"),
+                                        Err(e) => vid_thread_logs.warn("capture", format!("Skipped virtual display refresh: {e}")),
+                                    }
+                                }
+                            } else if recovery.stalls == 3 {
+                                vid_thread_logs.warn("capture", "12s stall: offering one stream restart to paired controller");
+                                vid_telemetry.recovery_due.store(true, Ordering::Release);
+                            }
                             #[cfg(windows)]
                             {
                                 last_gpu_nv12 = None;
@@ -3746,6 +3806,10 @@ impl StreamingSessionManager {
                                             vid_idr_requested.store(true, Ordering::Release);
                                         } else if has_gpu_tex || has_cpu_nv12 {
                                             recovery.queued(Instant::now(), is_idr);
+                                            if is_idr {
+                                                vid_telemetry.recovery_due.store(false, Ordering::Release);
+                                                vid_telemetry.recovery_offered.store(false, Ordering::Release);
+                                            }
                                             #[cfg(windows)]
                                             if is_idr {
                                                 if let Ok(mut name) = vid_telemetry.displayed_desktop.lock() {
@@ -4358,6 +4422,107 @@ mod tests {
         assert!(telemetry.update_target().is_some());
         telemetry.pending_update.lock().unwrap().as_mut().unwrap().1 -= Duration::from_secs(21);
         assert!(telemetry.update_target().is_none());
+    }
+
+    #[test]
+    fn consecutive_stalls_escalate_and_real_keyframe_resets_the_counter() {
+        let t = Instant::now();
+        let mut recovery = VideoRecovery::default();
+        assert!(!recovery.tick(t));
+        for n in 1..=3 {
+            let at = t + Duration::from_secs(n * 4);
+            assert!(!recovery.tick(at - Duration::from_millis(1)));
+            assert!(recovery.tick(at));
+            assert_eq!(recovery.stalls, n as u8);
+        }
+        recovery.queued(t + Duration::from_secs(13), true);
+        assert_eq!(recovery.stalls, 0);
+        assert!(!recovery.tick(t + Duration::from_secs(16)));
+        assert!(recovery.tick(t + Duration::from_secs(17)));
+        assert_eq!(recovery.stalls, 1);
+    }
+
+    #[tokio::test]
+    async fn stalled_peer_disconnect_rebinds_listeners_and_respects_manual_stop() {
+        use crate::{HostConfig, HostEngine};
+        let tmp = std::env::temp_dir().join(format!("prismdesk-recovery-{}", uuid::Uuid::new_v4()));
+        let engine = Arc::new(HostEngine::new(HostConfig {
+            data_dir: tmp.clone(), http_port: 0, https_port: 0, rtsp_port: 0,
+            video_port: 0, control_port: 0, audio_port: 0, ..Default::default()
+        }).unwrap());
+        let sessions = &engine.sessions;
+        sessions.configure_test_hooks(false, false, None);
+        engine.boot_streaming_listeners().await;
+        sessions.install_session_config(StreamSessionConfig {
+            rikey_id: 8, control_port: 0, video_port: 0, audio_port: 0, ..Default::default()
+        });
+        sessions.set_active_client(ActiveClientInfo {
+            client_ip: "127.0.0.1".into(), device_name: "test".into(),
+            cert_fingerprint: "paired".into(), origin_hosts: vec![],
+        });
+        let (_, port, _) = sessions.ensure_transport_bound().await.unwrap();
+        let t = sessions.telemetry();
+        t.recovery_due.store(true, Ordering::Release);
+        assert!(sessions.offer_video_restart(8, "paired", &t));
+        let peer = t.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut client = EnetServer::create_client(CTRL_CHANNEL_COUNT).unwrap();
+            let id = client.connect_ipv4("127.0.0.1", port, CTRL_CHANNEL_COUNT, 0).unwrap();
+            for _ in 0..200 {
+                if let Some(EnetEvent::Connect { .. }) = client.service(10).unwrap() {
+                    // The client sees CONNECT before the host has processed the final ACK.
+                    for _ in 0..200 {
+                        if peer.enet_peer_connected.load(Ordering::Acquire) { break; }
+                        let _ = client.service(10).unwrap();
+                    }
+                    assert!(peer.enet_peer_connected.load(Ordering::Acquire));
+                    client.disconnect_peer(id, 0);
+                    client.flush();
+                    for _ in 0..20 { let _ = client.service(10); }
+                    return;
+                }
+            }
+            panic!("test controller did not connect");
+        }).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while engine.listener_generation.load(Ordering::Acquire) == 0
+                || engine.listeners.lock().unwrap().is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        let generation = engine.listener_generation.load(Ordering::Acquire);
+        assert_eq!(generation, 1);
+        let port = engine.listeners.lock().unwrap().as_ref().unwrap().bound_http_port;
+        tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        engine.stop_streaming_listeners();
+        engine.start_listeners_for_generation(generation).await.unwrap();
+        assert!(engine.listeners.lock().unwrap().is_none());
+        drop(engine);
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn recovery_notice_is_bound_to_controller_launch_and_telemetry() {
+        let sessions = StreamingSessionManager::new(HostLogRing::new(10, None));
+        let cfg = StreamSessionConfig { rikey_id: 42, ..Default::default() };
+        sessions.install_session_config(cfg.clone());
+        sessions.set_active_client(ActiveClientInfo {
+            client_ip: "127.0.0.1".into(), device_name: "test".into(),
+            cert_fingerprint: "paired".into(), origin_hosts: vec![],
+        });
+        let t = sessions.telemetry();
+        assert!(!sessions.offer_video_restart(42, "paired", &t));
+        t.recovery_due.store(true, Ordering::Release);
+        assert!(!sessions.offer_video_restart(42, "other", &t));
+        assert!(!sessions.offer_video_restart(43, "paired", &t));
+        assert!(sessions.offer_video_restart(42, "paired", &t));
+        assert!(!sessions.idle_after(&t));
+        sessions.install_session_config(cfg);
+        assert!(!sessions.offer_video_restart(42, "paired", &t));
+        sessions.stop_session();
+        assert!(!sessions.idle_after(&t));
+        assert!(sessions.idle_after(&sessions.telemetry()));
     }
 
     #[test]

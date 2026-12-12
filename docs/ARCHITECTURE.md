@@ -30,14 +30,14 @@ PrismDesk 通过统一的 `NetworkProvider`（`src-tauri/src/network.rs`）支�
   - `100.64.0.0/10`（Tailscale IPv4 CGNAT 网段，直接绕过 TUN）
   - `fd7a:115c:a1e0::/48`（Tailscale IPv6 网段）
   - `192.168.0.0/16`（本地局域网）
-- **进程直连规则 (`rules`)**：
+- **进程与网段直连规则 (`rules`)**：
   - `PROCESS-NAME,tailscaled.exe,DIRECT`
   - `PROCESS-NAME,tailscale-ipn.exe,DIRECT`
   - `PROCESS-NAME,tailscale.exe,DIRECT`
-  - `PROCESS-NAME,PrismDesk.exe,DIRECT`
   - `PROCESS-NAME,PrismDeskService.exe,DIRECT`
   - `PROCESS-NAME,prismdesk-net.exe,DIRECT`
-  - *(若仍兼容旧主机可保留 `sunshine.exe` / `Moonlight.exe`)*
+  - `IP-CIDR,100.64.0.0/10,DIRECT,no-resolve` / `IP-CIDR6,fd7a:115c:a1e0::/48,DIRECT,no-resolve`
+  - *(注：不对 `PrismDesk.exe` 做全局进程直连，避免应用内 GitHub 更新下载绕过代理变慢；若仍兼容旧主机可保留 `sunshine.exe` / `Moonlight.exe`)*
 - **DNS 防 Fake-IP 污染 (`dns.fake-ip-filter`)**：将 `+.ts.net`、`+.tailscale.com`、`+.tailscale.io` 与 `100.64.0.0/10` 加入 `fake-ip-filter`，由 Tailscale MagicDNS (`100.100.100.100`) 解析。
 
 ### 1.4 端口规划与精细防火墙

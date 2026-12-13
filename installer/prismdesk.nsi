@@ -35,7 +35,7 @@ RequestExecutionLevel admin
   !define PRODUCT_NAME "PrismDesk"
 !endif
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "0.1.16"
+  !define PRODUCT_VERSION "0.1.18"
 !endif
 !ifndef ICON_HASH
   !define ICON_HASH "${PRODUCT_VERSION}"

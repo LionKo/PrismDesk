@@ -11,6 +11,8 @@ pub mod files;
 pub mod input;
 pub mod input_guard;
 pub mod ipc;
+#[cfg(windows)]
+mod lock_screen;
 pub mod log_ring;
 pub mod net_tun;
 pub mod nvhttp;

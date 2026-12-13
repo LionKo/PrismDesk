@@ -517,7 +517,7 @@ impl Drop for VirtualDisplayManager {
 }
 
 #[cfg(windows)]
-pub(crate) use windows_impl::refresh_exclusive_virtual_display;
+pub(crate) use windows_impl::{is_exclusive_virtual_output, refresh_exclusive_virtual_display};
 
 #[cfg(windows)]
 mod windows_impl {
@@ -1408,6 +1408,21 @@ mod windows_impl {
         Ok(removed_name)
     }
 
+    pub(crate) fn is_exclusive_virtual_output(name: &str) -> bool {
+        let Ok(slot) = ACTIVE_SUDOVDA.lock() else { return false };
+        let Some(session) = slot.as_ref() else { return false };
+        let [mon] = session.monitors.as_slice() else { return false };
+        if mon.slot != 0 || !mon.output_name.eq_ignore_ascii_case(name) { return false; }
+        let Ok((paths, _)) = query_raw_active_config() else { return false };
+        paths.len() == 1 && matches_virtual_target(&paths[0], mon)
+    }
+
+    fn matches_virtual_target(path: &DISPLAYCONFIG_PATH_INFO, mon: &ActiveVirtualMonitor) -> bool {
+        path.targetInfo.id == mon.target.target_id
+            && path.targetInfo.adapterId.HighPart == mon.target.adapter_luid.HighPart
+            && path.targetInfo.adapterId.LowPart == mon.target.adapter_luid.LowPart
+    }
+
     // Never unplug the last virtual monitor or restore physical outputs during recovery.
     pub(crate) fn refresh_exclusive_virtual_display() -> Result<(), VdaError> {
         use windows::Win32::Devices::Display::SDC_NO_OPTIMIZATION;
@@ -1416,10 +1431,7 @@ mod windows_impl {
             .and_then(|s| s.monitors.first()).filter(|m| m.slot == 0)
             .ok_or_else(|| VdaError::TopologyError("no single primary virtual monitor".into()))?;
         let (paths, modes) = query_raw_active_config()?;
-        if paths.len() != 1 || paths[0].targetInfo.id != mon.target.target_id
-            || paths[0].targetInfo.adapterId.HighPart != mon.target.adapter_luid.HighPart
-            || paths[0].targetInfo.adapterId.LowPart != mon.target.adapter_luid.LowPart
-        {
+        if paths.len() != 1 || !matches_virtual_target(&paths[0], mon) {
             return Err(VdaError::TopologyError("exclusive virtual path changed".into()));
         }
         let status = unsafe { SetDisplayConfig(

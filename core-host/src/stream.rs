@@ -3060,6 +3060,9 @@ impl StreamingSessionManager {
             let vid_thread_logs = self.logs.clone();
             let vid_thread_cfg = cfg.clone();
             let vid_telemetry = self.telemetry();
+            #[cfg(windows)]
+            let paired_controller = self.active_client_info()
+                .is_some_and(|client| !client.cert_fingerprint.is_empty());
             let spawn_res = std::thread::Builder::new()
                 .name("prismdesk-video-cap-enc".to_string())
                 .spawn(move || {
@@ -3159,6 +3162,22 @@ impl StreamingSessionManager {
                     let mut bgra_scratch = Vec::new();
                     let mut nv12_scratch = Vec::new();
                     let mut scaler_scratch = Nv12ScalerScratch::new();
+                    #[cfg(windows)]
+                    let start_bootstrap = |cap: &DxgiDesktopCapturer| {
+                        let target = vid_capture_target.lock().ok()?;
+                        if !target.0 { return None; }
+                        let state = crate::lock_screen::Bootstrap::start(cap.active_output(), target.1.as_deref());
+                        if state.is_some() {
+                            vid_thread_logs.info("capture", "Requested Winlogon repaint on selected virtual display");
+                        }
+                        state
+                    };
+                    #[cfg(windows)]
+                    let mut bootstrap = capturer.as_ref().and_then(start_bootstrap);
+                    #[cfg(windows)]
+                    let mut last_bootstrap_error = None;
+                    #[cfg(windows)]
+                    let mut wake = crate::lock_screen::FirstFrameWake::default();
                     let mut has_real_frame = false;
                     #[cfg(windows)]
                     let mut last_gpu_nv12: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D> = None;
@@ -3355,6 +3374,8 @@ impl StreamingSessionManager {
                                             info.adapter_name
                                         ),
                                     );
+                                    #[cfg(windows)]
+                                    { bootstrap = start_bootstrap(&cap); }
                                     capturer = Some(cap);
                                 }
                                 Err(e) => {
@@ -3485,6 +3506,7 @@ impl StreamingSessionManager {
                                     }) => {
                                         vid_telemetry
                                             .record_capture_us(cap_t0.elapsed().as_micros() as u64);
+                                        nv12_scratch.clear();
                                         last_gpu_nv12 = Some(nv12_texture);
                                         if !has_real_frame {
                                             has_real_frame = true;
@@ -3610,6 +3632,73 @@ impl StreamingSessionManager {
                             gpu_path_failed = false;
                             last_enc_retry = Instant::now() - Duration::from_secs(3);
                             continue;
+                        }
+
+                        #[cfg(windows)]
+                        if is_new_real_frame {
+                            if bootstrap.take().is_some() {
+                                vid_thread_logs.info("capture", "Winlogon DXGI delivered a real frame");
+                            }
+                        } else if let (Some(state), Some(cap)) = (&mut bootstrap, &capturer) {
+                            let info = cap.active_output();
+                            let first = !state.streaming;
+                            let started = Instant::now();
+                            match state.poll(info, &mut bgra_scratch) {
+                                Ok(true) => {
+                                    scaler_scratch.convert_into_with_range(
+                                        &bgra_scratch, info.width as usize, info.height as usize,
+                                        dst_w, dst_h, enc_cfg.color_range_full, &mut nv12_scratch,
+                                    );
+                                    vid_telemetry.record_capture_us(started.elapsed().as_micros() as u64);
+                                    if first {
+                                        vid_thread_logs.info("capture", "Winlogon GDI supplied first frame; continuing DXGI polling");
+                                        force_idr_immediate = true;
+                                        vid_idr_requested.store(true, Ordering::Release);
+                                    }
+                                    last_gpu_nv12 = None;
+                                    has_real_frame = true;
+                                    is_new_real_frame = true;
+                                    should_encode = true;
+                                }
+                                Ok(false) => {}
+                                Err(reason) => {
+                                    if last_bootstrap_error != Some(reason) {
+                                        vid_thread_logs.warn("capture", format!("Winlogon fallback rejected: {reason}"));
+                                        last_bootstrap_error = Some(reason);
+                                    }
+                                    if state.streaming {
+                                        nv12_scratch.clear();
+                                        state.streaming = false;
+                                        if let Ok(mut name) = vid_telemetry.displayed_desktop.lock() { *name = None; }
+                                    }
+                                }
+                            }
+                        }
+
+                        #[cfg(windows)]
+                        if !has_real_frame && paired_controller && peer_ready
+                            && vid_telemetry.enet_peer_connected.load(Ordering::Acquire)
+                            && wake.due(Instant::now())
+                        {
+                            let selected = vid_capture_target.lock().ok()
+                                .and_then(|target| target.0.then(|| target.1.clone()).flatten());
+                            if let (Some(cap), Some(name)) = (&capturer, selected) {
+                                let output = &cap.active_output().output_name;
+                                if output.eq_ignore_ascii_case(&name)
+                                    && crate::vda::is_exclusive_virtual_output(output)
+                                    && vid_thread_stop.load(Ordering::Acquire)
+                                {
+                                    match crate::lock_screen::wake_locked_default() {
+                                        Ok(true) => vid_thread_logs.info("capture", "Locked Default desktop: sent one relative mouse wake"),
+                                        Ok(false) => vid_thread_logs.info("capture", "Skipped lock wake: no confirmed locked Default desktop"),
+                                        Err(e) => vid_thread_logs.warn("capture", format!("Lock wake failed: {e}")),
+                                    }
+                                }
+                            }
+                        }
+                        #[cfg(windows)]
+                        if is_new_real_frame && wake.record_frame() {
+                            vid_thread_logs.info("capture", "First real frame received after lock wake check");
                         }
 
                         // Handle static desktop / pure-cursor wakeups without spinning CPU or trapping MFT frames

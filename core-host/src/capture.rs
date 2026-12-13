@@ -140,21 +140,17 @@ pub fn enumerate_dxgi_adapters() -> Result<Vec<(String, u32, u32)>, CaptureError
     }
 }
 
-/// Selects the best capture output: prefers an explicit `target_output_name` (e.g. a newly
-/// created SudoVDA 2K display `\\.\DISPLAY28`) first, then SudoVDA virtual display when
-/// `prefer_virtual` is true, otherwise the primary attached physical output.
+/// An explicitly selected display can disappear briefly during a desktop switch.
+/// Wait for it instead of accidentally streaming a different monitor.
 pub fn select_capture_output_with_target<'a>(
     outputs: &'a [DxgiOutputInfo],
     prefer_virtual: bool,
     target_output_name: Option<&str>,
 ) -> Option<&'a DxgiOutputInfo> {
     if let Some(target) = target_output_name.filter(|s| !s.trim().is_empty()) {
-        if let Some(exact) = outputs
-            .iter()
-            .find(|o| o.attached_to_desktop && o.output_name.eq_ignore_ascii_case(target))
-        {
-            return Some(exact);
-        }
+        return outputs.iter().find(|o| {
+            o.attached_to_desktop && o.output_name.eq_ignore_ascii_case(target.trim())
+        });
     }
     if prefer_virtual {
         if let Some(vda) = outputs
@@ -168,7 +164,6 @@ pub fn select_capture_output_with_target<'a>(
         .iter()
         .find(|o| o.attached_to_desktop && !o.is_virtual_display)
         .or_else(|| outputs.iter().find(|o| o.attached_to_desktop))
-        .or_else(|| outputs.first())
 }
 
 /// Selects the best capture output: prefers SudoVDA virtual display when `prefer_virtual` is true,
@@ -903,6 +898,14 @@ mod windows_impl {
                 let output = adapter
                     .EnumOutputs(chosen.output_index)
                     .map_err(|e| CaptureError::Dxgi(format!("EnumOutputs: {e}")))?;
+                // Enumeration and device creation use different factories. Recheck the
+                // selected index after a hotplug before attaching to it.
+                let desc = output.GetDesc().map_err(|_| CaptureError::NoOutputFound)?;
+                if !desc.AttachedToDesktop.as_bool()
+                    || !utf16_cstr(&desc.DeviceName).eq_ignore_ascii_case(&chosen.output_name)
+                {
+                    return Err(CaptureError::NoOutputFound);
+                }
                 let output1: IDXGIOutput1 = output
                     .cast()
                     .map_err(|e| CaptureError::Dxgi(format!("IDXGIOutput1 cast: {e}")))?;
@@ -1327,6 +1330,13 @@ mod tests {
         assert!(chosen_vda.is_virtual_display);
         let chosen_phys = select_capture_output(&outputs, false).unwrap();
         assert!(!chosen_phys.is_virtual_display);
+        let target = &outputs[1].output_name;
+        assert!(select_capture_output_with_target(&outputs[..1], true, Some(target)).is_none());
+        assert!(select_capture_output_with_target(&outputs, true, Some(target)).unwrap().is_virtual_display);
+        let mut detached = outputs.clone();
+        detached[1].attached_to_desktop = false;
+        assert!(select_capture_output_with_target(&detached, true, Some(target)).is_none());
+        assert!(select_capture_output(&detached[1..], false).is_none());
     }
 
     #[test]

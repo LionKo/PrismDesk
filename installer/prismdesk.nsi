@@ -1,4 +1,4 @@
-﻿; ============================================================================
+; ============================================================================
 ; PrismDesk Unified 4-in-1 Single-Product Windows Installer (NSIS 3.x + MUI2)
 ; License: GPL-3.0 (See LICENSE and installer/BOM.md)
 ;
@@ -35,7 +35,7 @@ RequestExecutionLevel admin
   !define PRODUCT_NAME "PrismDesk"
 !endif
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "0.1.18"
+  !define PRODUCT_VERSION "0.1.19"
 !endif
 !ifndef ICON_HASH
   !define ICON_HASH "${PRODUCT_VERSION}"

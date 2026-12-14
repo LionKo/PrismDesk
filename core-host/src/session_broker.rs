@@ -84,6 +84,14 @@ pub fn build_worker_command_line(exe_path: &Path, cfg: &HostConfig) -> String {
     parts.join(" ")
 }
 
+/// Sentinel returned by `WTSGetActiveConsoleSessionId` when no physical console session is active.
+pub const NO_ACTIVE_CONSOLE_SESSION: u32 = 0xFFFF_FFFF;
+
+/// Returns `true` only for real interactive console sessions (never Session 0 Services or `0xFFFFFFFF`).
+pub fn is_valid_interactive_console_session(session_id: u32) -> bool {
+    session_id != 0 && session_id != NO_ACTIVE_CONSOLE_SESSION
+}
+
 /// Runs the Session 0 Supervisor loop until `stop_rx` transitions to `true`.
 pub fn run_session_supervisor(
     cfg: &HostConfig,
@@ -127,8 +135,6 @@ mod windows_impl {
         TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW, PROCESS_INFORMATION,
         STARTUPINFOW,
     };
-
-    const NO_ACTIVE_CONSOLE_SESSION: u32 = 0xFFFF_FFFF;
 
     struct OwnedHandle(HANDLE);
 
@@ -388,7 +394,9 @@ mod windows_impl {
                     continue;
                 }
 
-                if active_session != NO_ACTIVE_CONSOLE_SESSION && active_session != cur.session_id {
+                if is_valid_interactive_console_session(active_session)
+                    && active_session != cur.session_id
+                {
                     logs.info(
                         "supervisor",
                         format!(
@@ -402,7 +410,7 @@ mod windows_impl {
             }
 
             if child.is_none() {
-                if active_session == NO_ACTIVE_CONSOLE_SESSION {
+                if !is_valid_interactive_console_session(active_session) {
                     if sleep_interruptible(1000, stop_rx) {
                         break;
                     }
@@ -487,5 +495,13 @@ mod tests {
     fn default_service_data_dir_resolves_to_programdata_prismdesk() {
         let dir = default_service_data_dir();
         assert_eq!(dir.file_name().and_then(|s| s.to_str()), Some("PrismDesk"));
+    }
+
+    #[test]
+    fn rejects_session_zero_and_no_active_console_session() {
+        assert!(!is_valid_interactive_console_session(0));
+        assert!(!is_valid_interactive_console_session(NO_ACTIVE_CONSOLE_SESSION));
+        assert!(is_valid_interactive_console_session(1));
+        assert!(is_valid_interactive_console_session(2));
     }
 }

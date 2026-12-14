@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	"tailscale.com/types/logger"
 	"tailscale.com/types/logid"
 	"tailscale.com/wgengine"
+	"tailscale.com/wgengine/netstack"
 	"tailscale.com/wgengine/router"
 	_ "tailscale.com/wgengine/router/osrouter"
 )
@@ -44,6 +46,7 @@ type WintunEngine struct {
 	router      router.Router
 	dnsCfg      dns.OSConfigurator
 	eng         wgengine.Engine
+	ns          *netstack.Impl
 	lb          *ipnlocal.LocalBackend
 	lal         *memnet.Listener
 	apiServer   *http.Server
@@ -77,6 +80,44 @@ func buildWintunInitialPrefs(cfg WintunEngineConfig) *ipn.Prefs {
 	prefs.CorpDNS = true
 	prefs.RouteAll = true
 	return prefs
+}
+
+func wintunHandleSubnetsInNetstack() bool {
+	switch runtime.GOOS {
+	case "windows", "darwin", "openbsd", "solaris", "illumos", "freebsd":
+		return true
+	default:
+		return false
+	}
+}
+
+// attachWintunNetstack wires gVisor netstack into the OS-level TUN wrapper,
+// matching upstream tailscaled (cmd/tailscaled/netstack.go).
+//
+// ProcessLocalIPs remains false so peer and host application traffic keeps
+// using the native Wintun kernel stack, while netstack intercepts Tailscale
+// service IP traffic (100.100.100.100:53 and fd7a:115c:a1e0::53:53) to serve
+// UDP/TCP MagicDNS queries via sys.DNSManager instead of blackholing them.
+func attachWintunNetstack(logf logger.Logf, sys *tsd.System) (*netstack.Impl, error) {
+	ns, err := netstack.Create(
+		logf,
+		sys.Tun.Get(),
+		sys.Engine.Get(),
+		sys.MagicSock.Get(),
+		sys.Dialer.Get(),
+		sys.DNSManager.Get(),
+		sys.ProxyMapper(),
+	)
+	if err != nil {
+		return nil, err
+	}
+	ns.SetMetricsRegistry(sys.UserMetricsRegistry())
+	sys.Set(ns)
+	ns.ProcessLocalIPs = false
+	subnetsInNetstack := wintunHandleSubnetsInNetstack()
+	ns.ProcessSubnets = subnetsInNetstack
+	sys.NetstackRouter.Set(subnetsInNetstack)
+	return ns, nil
 }
 
 func StartWintunEngine(cfg WintunEngineConfig) (*WintunEngine, error) {
@@ -171,9 +212,21 @@ func StartWintunEngine(cfg WintunEngineConfig) (*WintunEngine, error) {
 	sys.Set(eng)
 	sys.HealthTracker.Get().SetMetricsRegistry(sys.UserMetricsRegistry())
 
+	ns, err := attachWintunNetstack(logf, sys)
+	if err != nil {
+		eng.Close()
+		_ = dnsCfg.Close()
+		_ = r.Close()
+		dialer.Close()
+		netMon.Close()
+		sys.Bus.Get().Close()
+		return nil, fmt.Errorf("初始化 MagicDNS netstack 失败: %w", err)
+	}
+
 	statePath := filepath.Join(cfg.StateDir, "tailscaled.state")
 	st, err := store.New(logf, statePath)
 	if err != nil {
+		_ = ns.Close()
 		eng.Close()
 		_ = dnsCfg.Close()
 		_ = r.Close()
@@ -191,6 +244,7 @@ func StartWintunEngine(cfg WintunEngineConfig) (*WintunEngine, error) {
 	var logID logid.PublicID
 	lb, err := ipnlocal.NewLocalBackend(logf, logID, sys, wintunLocalBackendLoginFlags())
 	if err != nil {
+		_ = ns.Close()
 		eng.Close()
 		_ = dnsCfg.Close()
 		_ = r.Close()
@@ -201,12 +255,25 @@ func StartWintunEngine(cfg WintunEngineConfig) (*WintunEngine, error) {
 	}
 	lb.SetVarRoot(cfg.StateDir)
 
+	if err := ns.Start(lb); err != nil {
+		_ = ns.Close()
+		lb.Shutdown()
+		eng.Close()
+		_ = dnsCfg.Close()
+		_ = r.Close()
+		dialer.Close()
+		netMon.Close()
+		sys.Bus.Get().Close()
+		return nil, fmt.Errorf("启动 MagicDNS netstack 失败: %w", err)
+	}
+
 	prefs := buildWintunInitialPrefs(cfg)
 
 	if err := lb.Start(ipn.Options{
 		UpdatePrefs: prefs,
 		AuthKey:     cfg.AuthKey,
 	}); err != nil {
+		_ = ns.Close()
 		lb.Shutdown()
 		eng.Close()
 		_ = dnsCfg.Close()
@@ -246,6 +313,7 @@ func StartWintunEngine(cfg WintunEngineConfig) (*WintunEngine, error) {
 		router:      r,
 		dnsCfg:      dnsCfg,
 		eng:         eng,
+		ns:          ns,
 		lb:          lb,
 		lal:         lal,
 		apiServer:   apiSrv,
@@ -300,6 +368,9 @@ func (w *WintunEngine) Close() error {
 		}
 		if w.lal != nil {
 			_ = w.lal.Close()
+		}
+		if w.ns != nil {
+			_ = w.ns.Close()
 		}
 		if w.lb != nil {
 			w.lb.Shutdown()

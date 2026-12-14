@@ -442,10 +442,14 @@ impl VirtualDisplayManager {
                 .apply_virtual_only(width, height, refresh_hz, effective_exclusive)
         {
             // Rollback immediately on failure so physical displays are never stranded.
-            if let Some(ref snap) = guard.saved_snapshot {
-                let _ = self.backend.restore_topology(snap);
+            // `restore_topology` tears down SudoVDA and consumes any saved raw snapshot,
+            // so reset in-memory state to match OS reality and let the next retry re-snapshot.
+            if let Some(snap) = guard.saved_snapshot.take() {
+                let _ = self.backend.restore_topology(&snap);
             }
             let _ = self.backend.fallback_extend_all();
+            guard.exclusive_active = false;
+            guard.active_mode = None;
             return Err(err);
         }
 
@@ -527,7 +531,7 @@ mod windows_impl {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
-    use windows::core::{GUID, PCWSTR};
+    use windows::core::{BOOL, GUID, PCWSTR};
     use windows::Win32::Devices::DeviceAndDriverInstallation::{
         SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiEnumDeviceInterfaces,
         SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
@@ -543,7 +547,7 @@ mod windows_impl {
         DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS, SDC_ALLOW_CHANGES, SDC_APPLY,
         SDC_TOPOLOGY_EXTEND, SDC_USE_SUPPLIED_DISPLAY_CONFIG,
     };
-    use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, LUID};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, HWND, LPARAM, LUID, WPARAM};
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
     use windows::Win32::Graphics::Gdi::{
         ChangeDisplaySettingsExW, EnumDisplaySettingsW, CDS_UPDATEREGISTRY, DEVMODEW,
@@ -555,6 +559,251 @@ mod windows_impl {
         FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
     use windows::Win32::System::IO::DeviceIoControl;
+    use windows::Win32::System::Power::{SetThreadExecutionState, ES_DISPLAY_REQUIRED};
+    use windows::Win32::System::RemoteDesktop::{
+        ProcessIdToSessionId, WTSGetActiveConsoleSessionId,
+    };
+    use windows::Win32::System::StationsAndDesktops::{
+        CloseDesktop, EnumDesktopWindows, GetThreadDesktop, GetUserObjectInformationW,
+        OpenDesktopW, OpenInputDesktop, SetThreadDesktop, DESKTOP_ACCESS_FLAGS, HDESK, UOI_NAME,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, IsWindowVisible, PostMessageW, SystemParametersInfoW,
+        SM_REMOTESESSION, SPI_GETSCREENSAVERRUNNING, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CLOSE,
+    };
+
+    const DESKTOP_FULL_ACCESS: u32 = 0x01FF;
+    const DESKTOP_DISPLAY_FALLBACK_ACCESS: u32 = 0x0001 | 0x0040 | 0x0080 | 0x0100;
+    const DESKTOP_SCREENSAVER_CLOSE_ACCESS: u32 = 0x0001 | 0x0040 | 0x0080;
+
+    unsafe fn desktop_name_from_handle(desk: HDESK) -> Option<String> {
+        let mut buf = [0u16; 128];
+        let mut needed = 0u32;
+        if GetUserObjectInformationW(
+            HANDLE(desk.0),
+            UOI_NAME,
+            Some(buf.as_mut_ptr() as *mut std::ffi::c_void),
+            (buf.len() * std::mem::size_of::<u16>()) as u32,
+            Some(&mut needed),
+        )
+        .is_ok()
+        {
+            let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let name = OsString::from_wide(&buf[..nul])
+                .to_string_lossy()
+                .into_owned();
+            if !name.is_empty() {
+                return Some(name);
+            }
+        }
+        None
+    }
+
+    fn current_process_session_id() -> Option<u32> {
+        let mut session_id = 0u32;
+        unsafe {
+            ProcessIdToSessionId(GetCurrentProcessId(), &mut session_id)
+                .ok()
+                .map(|_| session_id)
+        }
+    }
+
+    fn is_screensaver_running() -> bool {
+        let mut running = BOOL(0);
+        unsafe {
+            SystemParametersInfoW(
+                SPI_GETSCREENSAVERRUNNING,
+                0,
+                Some(&mut running as *mut BOOL as *mut std::ffi::c_void),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+            .is_ok()
+                && running.as_bool()
+        }
+    }
+
+    unsafe extern "system" fn close_screensaver_window_proc(hwnd: HWND, _lparam: LPARAM) -> BOOL {
+        if IsWindowVisible(hwnd).as_bool() {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+        BOOL(1)
+    }
+
+    fn try_wake_display_and_dismiss_screensaver() {
+        unsafe {
+            // Single-shot display-idle reset (never persistent, never unlocks workstation).
+            let _ = SetThreadExecutionState(ES_DISPLAY_REQUIRED);
+        }
+        if !is_screensaver_running() {
+            return;
+        }
+        unsafe {
+            let wide: Vec<u16> = "Screen-saver"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            // Only ever targets the dedicated Screen-saver desktop (never Default or Winlogon).
+            // If password-on-resume is enabled, Windows transitions directly to the Winlogon lock screen.
+            if let Ok(desk) = OpenDesktopW(
+                PCWSTR(wide.as_ptr()),
+                Default::default(),
+                false,
+                DESKTOP_SCREENSAVER_CLOSE_ACCESS,
+            ) {
+                let _ = EnumDesktopWindows(
+                    Some(desk),
+                    Some(close_screensaver_window_proc),
+                    LPARAM(0),
+                );
+                let _ = CloseDesktop(desk);
+            }
+        }
+    }
+
+    struct ActiveDesktopGuard {
+        orig_desk: Option<HDESK>,
+        attached_desk: Option<HDESK>,
+    }
+
+    impl Drop for ActiveDesktopGuard {
+        fn drop(&mut self) {
+            if let Some(desk) = self.attached_desk.take() {
+                unsafe {
+                    // Detach back to the original desktop before closing our opened handle so
+                    // Win32 CloseDesktop does not fail with ERROR_BUSY.
+                    if let Some(orig) = self.orig_desk {
+                        let _ = SetThreadDesktop(orig);
+                    }
+                    let _ = CloseDesktop(desk);
+                }
+            }
+        }
+    }
+
+    fn execute_with_active_input_desktop_on_this_thread<T, F>(attach: bool, f: F) -> T
+    where
+        F: FnOnce(&DisplayDesktopContext) -> T,
+    {
+        unsafe {
+            let orig_desk = GetThreadDesktop(GetCurrentThreadId()).ok();
+            let initial_thread_desktop = orig_desk.and_then(|d| desktop_name_from_handle(d));
+            let process_session_id = current_process_session_id();
+            let active_console_session_id = Some(WTSGetActiveConsoleSessionId());
+            let remote_session = GetSystemMetrics(SM_REMOTESESSION) != 0;
+            let screensaver_running = is_screensaver_running();
+
+            let mut guard = ActiveDesktopGuard {
+                orig_desk,
+                attached_desk: None,
+            };
+            let mut input_desktop = None;
+            let mut attached_input_desktop = false;
+            let mut desktop_attach_error = None;
+
+            match OpenInputDesktop(
+                Default::default(),
+                false,
+                DESKTOP_ACCESS_FLAGS(DESKTOP_FULL_ACCESS),
+            )
+            .or_else(|_| {
+                OpenInputDesktop(
+                    Default::default(),
+                    false,
+                    DESKTOP_ACCESS_FLAGS(DESKTOP_DISPLAY_FALLBACK_ACCESS),
+                )
+            }) {
+                Ok(desk) => {
+                    input_desktop = desktop_name_from_handle(desk);
+                    let already_matching = initial_thread_desktop
+                        .as_deref()
+                        .zip(input_desktop.as_deref())
+                        .is_some_and(|(cur, active)| cur.eq_ignore_ascii_case(active));
+                    if !attach || already_matching {
+                        let _ = CloseDesktop(desk);
+                        attached_input_desktop = already_matching;
+                    } else if let Err(e) = SetThreadDesktop(desk) {
+                        let _ = CloseDesktop(desk);
+                        desktop_attach_error = Some(format!("SetThreadDesktop: {e}"));
+                    } else {
+                        guard.attached_desk = Some(desk);
+                        attached_input_desktop = true;
+                    }
+                }
+                Err(e) => {
+                    desktop_attach_error = Some(format!("OpenInputDesktop: {e}"));
+                }
+            }
+
+            let ctx = DisplayDesktopContext {
+                process_session_id,
+                active_console_session_id,
+                remote_session,
+                initial_thread_desktop,
+                input_desktop,
+                attached_input_desktop,
+                desktop_attach_error,
+                screensaver_running,
+                active_path_count: None,
+            };
+            let result = f(&ctx);
+            drop(guard);
+            result
+        }
+    }
+
+    /// Runs a display-topology operation (`SetDisplayConfig` / `ChangeDisplaySettingsExW`) on a
+    /// fresh dedicated OS thread attached to the currently active input desktop (`Default`,
+    /// `Winlogon`, etc.). Using a dedicated thread avoids `SetThreadDesktop` returning `ERROR_BUSY`
+    /// on threads with GDI/window state and prevents mutating Tokio runtime pool threads.
+    pub(crate) fn run_on_active_input_desktop<T, F>(f: F) -> T
+    where
+        T: Send + 'static,
+        F: FnOnce(&DisplayDesktopContext) -> T + Send + 'static,
+    {
+        let f_slot = Arc::new(Mutex::new(Some(f)));
+        let f_worker = f_slot.clone();
+        match std::thread::Builder::new()
+            .name("prismdesk-vda-desktop".to_string())
+            .spawn(move || {
+                let func = f_worker
+                    .lock()
+                    .expect("vda desktop closure mutex poisoned")
+                    .take()
+                    .expect("vda desktop closure already consumed");
+                execute_with_active_input_desktop_on_this_thread(true, func)
+            }) {
+            Ok(handle) => match handle.join() {
+                Ok(val) => val,
+                Err(payload) => std::panic::resume_unwind(payload),
+            },
+            Err(_) => {
+                // Thread spawn failure fallback: never mutate the caller's thread desktop.
+                let func = f_slot
+                    .lock()
+                    .expect("vda desktop closure mutex poisoned")
+                    .take()
+                    .expect("vda desktop closure already consumed");
+                execute_with_active_input_desktop_on_this_thread(false, func)
+            }
+        }
+    }
+
+    fn matches_add_out_target(
+        path: &DISPLAYCONFIG_PATH_INFO,
+        add_out: &VirtualDisplayAddOut,
+    ) -> bool {
+        if path.targetInfo.id != add_out.target_id {
+            return false;
+        }
+        let has_luid = add_out.adapter_luid.HighPart != 0 || add_out.adapter_luid.LowPart != 0;
+        if has_luid {
+            path.targetInfo.adapterId.HighPart == add_out.adapter_luid.HighPart
+                && path.targetInfo.adapterId.LowPart == add_out.adapter_luid.LowPart
+        } else {
+            true
+        }
+    }
 
     const IOCTL_ADD_VIRTUAL_DISPLAY: u32 = 0x0022_2000;
     const IOCTL_REMOVE_VIRTUAL_DISPLAY: u32 = 0x0022_2004;
@@ -1041,7 +1290,7 @@ mod windows_impl {
 
     fn resolve_added_display_gdi_name(add_out: &VirtualDisplayAddOut) -> Option<String> {
         let (paths, _modes) = query_raw_active_config().ok()?;
-        let matched = paths.iter().find(|p| p.targetInfo.id == add_out.target_id)?;
+        let matched = paths.iter().find(|p| matches_add_out_target(p, add_out))?;
         unsafe {
             let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
                 header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
@@ -1063,7 +1312,8 @@ mod windows_impl {
     }
 
     fn ensure_gdi_display_mode(device_name: &str, width: u32, height: u32, refresh_hz: u32) {
-        unsafe {
+        let device_name = device_name.to_string();
+        run_on_active_input_desktop(move |_ctx| unsafe {
             let wide: Vec<u16> = device_name
                 .encode_utf16()
                 .chain(std::iter::once(0))
@@ -1086,8 +1336,13 @@ mod windows_impl {
             dm.dmPelsHeight = height;
             dm.dmDisplayFrequency = refresh_hz;
             dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
-            let status =
-                ChangeDisplaySettingsExW(PCWSTR(wide.as_ptr()), Some(&dm), None, CDS_UPDATEREGISTRY, None);
+            let status = ChangeDisplaySettingsExW(
+                PCWSTR(wide.as_ptr()),
+                Some(&dm),
+                None,
+                CDS_UPDATEREGISTRY,
+                None,
+            );
             if status != DISP_CHANGE_SUCCESSFUL {
                 dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
                 let _ = ChangeDisplaySettingsExW(
@@ -1098,7 +1353,7 @@ mod windows_impl {
                     None,
                 );
             }
-        }
+        });
     }
 
     unsafe fn remove_single_virtual_monitor(handle: HANDLE, monitor_guid: GUID) {
@@ -1418,27 +1673,211 @@ mod windows_impl {
     }
 
     fn matches_virtual_target(path: &DISPLAYCONFIG_PATH_INFO, mon: &ActiveVirtualMonitor) -> bool {
-        path.targetInfo.id == mon.target.target_id
-            && path.targetInfo.adapterId.HighPart == mon.target.adapter_luid.HighPart
-            && path.targetInfo.adapterId.LowPart == mon.target.adapter_luid.LowPart
+        matches_add_out_target(path, &mon.target)
+    }
+
+    fn apply_exclusive_virtual_blackout_with_retry(
+        add_out: VirtualDisplayAddOut,
+        width: u32,
+        height: u32,
+    ) -> Result<(), VdaError> {
+        let mut last_status = WIN32_ERROR_ACCESS_DENIED;
+        let mut last_ctx = DisplayDesktopContext::default();
+
+        for attempt in 0..=EXCLUSIVE_SET_DISPLAY_CONFIG_RETRY_BACKOFFS_MS.len() {
+            let outcome = run_on_active_input_desktop(move |base_ctx| {
+                let (paths, mut modes) = query_raw_active_config().map_err(|e| {
+                    VdaError::TopologyError(format!(
+                        "Failed to query active display config for exclusive blackout: {e}"
+                    ))
+                })?;
+                let active_path_count = paths.len();
+                let virtual_paths: Vec<DISPLAYCONFIG_PATH_INFO> = paths
+                    .into_iter()
+                    .filter(|p| matches_add_out_target(p, &add_out))
+                    .collect();
+                let vp = virtual_paths.first().ok_or_else(|| {
+                    VdaError::TopologyError(
+                        "Virtual display path missing from active config during exclusive blackout"
+                            .to_string(),
+                    )
+                })?;
+                let status = unsafe {
+                    let s_idx = vp.sourceInfo.Anonymous.modeInfoIdx as usize;
+                    if let Some(m) = modes.get_mut(s_idx) {
+                        if m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+                            m.Anonymous.sourceMode.position.x = 0;
+                            m.Anonymous.sourceMode.position.y = 0;
+                            m.Anonymous.sourceMode.width = width;
+                            m.Anonymous.sourceMode.height = height;
+                        }
+                    }
+                    SetDisplayConfig(
+                        Some(&virtual_paths),
+                        Some(&modes),
+                        SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
+                    )
+                };
+                let mut ctx = base_ctx.clone();
+                ctx.active_path_count = Some(active_path_count);
+                Ok((status, ctx))
+            })?;
+
+            let (status, ctx) = outcome;
+            if status == 0 {
+                return Ok(());
+            }
+            last_status = status;
+            last_ctx = ctx;
+
+            if should_retry_set_display_config_status(status) {
+                if let Some(&delay_ms) =
+                    EXCLUSIVE_SET_DISPLAY_CONFIG_RETRY_BACKOFFS_MS.get(attempt)
+                {
+                    try_wake_display_and_dismiss_screensaver();
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                    continue;
+                }
+            }
+            break;
+        }
+
+        // Headless safety check: if SetDisplayConfig returned ERROR_ACCESS_DENIED after retries
+        // yet Windows confirms our newly created virtual display is already the SOLE active path
+        // (zero physical monitors active), strict privacy is already satisfied.
+        if last_status == WIN32_ERROR_ACCESS_DENIED {
+            if let Ok((paths, _modes)) = query_raw_active_config() {
+                let sole_virtual =
+                    paths.len() == 1 && matches_add_out_target(&paths[0], &add_out);
+                if is_already_exclusive_virtual_only(paths.len(), sole_virtual) {
+                    return Ok(());
+                }
+                last_ctx.active_path_count = Some(paths.len());
+            }
+        }
+
+        Err(format_exclusive_set_display_config_error(
+            last_status,
+            Some(&last_ctx),
+        ))
+    }
+
+    fn apply_non_exclusive_primary_shift_with_retry(add_out: VirtualDisplayAddOut) {
+        for attempt in 0..=RESTORE_SET_DISPLAY_CONFIG_RETRY_BACKOFFS_MS.len() {
+            let status = run_on_active_input_desktop(move |_ctx| {
+                let Ok((paths, mut modes)) = query_raw_active_config() else {
+                    return None;
+                };
+                let vp = paths.iter().find(|p| matches_add_out_target(p, &add_out))?;
+                unsafe {
+                    let s_idx = vp.sourceInfo.Anonymous.modeInfoIdx as usize;
+                    let (vx, vy) = modes
+                        .get(s_idx)
+                        .filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+                        .map(|m| {
+                            (
+                                m.Anonymous.sourceMode.position.x,
+                                m.Anonymous.sourceMode.position.y,
+                            )
+                        })
+                        .unwrap_or((0, 0));
+                    if vx == 0 && vy == 0 {
+                        return None;
+                    }
+                    for m in modes.iter_mut() {
+                        if m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+                            m.Anonymous.sourceMode.position.x -= vx;
+                            m.Anonymous.sourceMode.position.y -= vy;
+                        }
+                    }
+                    Some(SetDisplayConfig(
+                        Some(&paths),
+                        Some(&modes),
+                        SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
+                    ))
+                }
+            });
+            match status {
+                None => return,
+                Some(0) => {
+                    std::thread::sleep(Duration::from_millis(200));
+                    return;
+                }
+                Some(code) if should_retry_set_display_config_status(code) => {
+                    if let Some(&delay_ms) =
+                        RESTORE_SET_DISPLAY_CONFIG_RETRY_BACKOFFS_MS.get(attempt)
+                    {
+                        try_wake_display_and_dismiss_screensaver();
+                        std::thread::sleep(Duration::from_millis(delay_ms));
+                        continue;
+                    }
+                    return;
+                }
+                Some(_) => return,
+            }
+        }
     }
 
     // Never unplug the last virtual monitor or restore physical outputs during recovery.
     pub(crate) fn refresh_exclusive_virtual_display() -> Result<(), VdaError> {
         use windows::Win32::Devices::Display::SDC_NO_OPTIMIZATION;
-        let session = ACTIVE_SUDOVDA.lock().map_err(|_| VdaError::TopologyError("VDA busy".into()))?;
-        let mon = session.as_ref().filter(|s| s.monitors.len() == 1)
-            .and_then(|s| s.monitors.first()).filter(|m| m.slot == 0)
-            .ok_or_else(|| VdaError::TopologyError("no single primary virtual monitor".into()))?;
-        let (paths, modes) = query_raw_active_config()?;
-        if paths.len() != 1 || !matches_virtual_target(&paths[0], mon) {
-            return Err(VdaError::TopologyError("exclusive virtual path changed".into()));
+        let target = {
+            let session = ACTIVE_SUDOVDA
+                .lock()
+                .map_err(|_| VdaError::TopologyError("VDA busy".into()))?;
+            session
+                .as_ref()
+                .filter(|s| s.monitors.len() == 1)
+                .and_then(|s| s.monitors.first())
+                .filter(|m| m.slot == 0)
+                .map(|m| m.target)
+                .ok_or_else(|| VdaError::TopologyError("no single primary virtual monitor".into()))?
+        };
+
+        let mut last_status = WIN32_ERROR_ACCESS_DENIED;
+        let mut last_ctx = DisplayDesktopContext::default();
+
+        for attempt in 0..=RESTORE_SET_DISPLAY_CONFIG_RETRY_BACKOFFS_MS.len() {
+            let outcome = run_on_active_input_desktop(move |base_ctx| {
+                let (paths, modes) = query_raw_active_config()?;
+                if paths.len() != 1 || !matches_add_out_target(&paths[0], &target) {
+                    return Err(VdaError::TopologyError(
+                        "exclusive virtual path changed".into(),
+                    ));
+                }
+                let status = unsafe {
+                    SetDisplayConfig(
+                        Some(&paths),
+                        Some(&modes),
+                        SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_NO_OPTIMIZATION,
+                    )
+                };
+                let mut ctx = base_ctx.clone();
+                ctx.active_path_count = Some(paths.len());
+                Ok((status, ctx))
+            })?;
+
+            let (status, ctx) = outcome;
+            if status == 0 {
+                return Ok(());
+            }
+            last_status = status;
+            last_ctx = ctx;
+
+            if should_retry_set_display_config_status(status) {
+                if let Some(&delay_ms) = RESTORE_SET_DISPLAY_CONFIG_RETRY_BACKOFFS_MS.get(attempt) {
+                    try_wake_display_and_dismiss_screensaver();
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                    continue;
+                }
+            }
+            break;
         }
-        let status = unsafe { SetDisplayConfig(
-            Some(&paths), Some(&modes),
-            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_NO_OPTIMIZATION,
-        ) };
-        check_exclusive_set_display_config_status(status)
+
+        Err(format_exclusive_set_display_config_error(
+            last_status,
+            Some(&last_ctx),
+        ))
     }
 
     pub fn apply_virtual_only_live(
@@ -1480,62 +1919,12 @@ mod windows_impl {
             // ALL desktop icons, taskbar, and open windows onto the streamed display.
             // (Windows SetDisplayConfig requires the primary/sole source mode to sit at (0, 0).)
             if exclusive {
-                let (paths, mut modes) = query_raw_active_config().map_err(|e| {
-                    VdaError::TopologyError(format!(
-                        "Failed to query active display config for exclusive blackout: {e}"
-                    ))
-                })?;
-                let virtual_paths: Vec<DISPLAYCONFIG_PATH_INFO> = paths
-                    .into_iter()
-                    .filter(|p| p.targetInfo.id == add_out.target_id)
-                    .collect();
-                let vp = virtual_paths.first().ok_or_else(|| {
-                    VdaError::TopologyError(
-                        "Virtual display path missing from active config during exclusive blackout"
-                            .to_string(),
-                    )
-                })?;
-                let s_idx = vp.sourceInfo.Anonymous.modeInfoIdx as usize;
-                if let Some(m) = modes.get_mut(s_idx) {
-                    if m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
-                        m.Anonymous.sourceMode.position.x = 0;
-                        m.Anonymous.sourceMode.position.y = 0;
-                        m.Anonymous.sourceMode.width = width;
-                        m.Anonymous.sourceMode.height = height;
-                    }
-                }
-                let status = SetDisplayConfig(
-                    Some(&virtual_paths),
-                    Some(&modes),
-                    SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
-                );
-                check_exclusive_set_display_config_status(status)?;
+                apply_exclusive_virtual_blackout_with_retry(add_out, width, height)?;
                 std::thread::sleep(Duration::from_millis(250));
                 ensure_gdi_display_mode(&output_name, width, height, refresh_hz);
-            } else if let Ok((paths, mut modes)) = query_raw_active_config() {
+            } else {
                 // Non-exclusive: shift all active displays so the virtual display becomes (0, 0) Primary
-                if let Some(vp) = paths.iter().find(|p| p.targetInfo.id == add_out.target_id) {
-                    let s_idx = vp.sourceInfo.Anonymous.modeInfoIdx as usize;
-                    let (vx, vy) = modes
-                        .get(s_idx)
-                        .filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
-                        .map(|m| (m.Anonymous.sourceMode.position.x, m.Anonymous.sourceMode.position.y))
-                        .unwrap_or((0, 0));
-                    if vx != 0 || vy != 0 {
-                        for m in modes.iter_mut() {
-                            if m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
-                                m.Anonymous.sourceMode.position.x -= vx;
-                                m.Anonymous.sourceMode.position.y -= vy;
-                            }
-                        }
-                        let _ = SetDisplayConfig(
-                            Some(&paths),
-                            Some(&modes),
-                            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
-                        );
-                        std::thread::sleep(Duration::from_millis(200));
-                    }
-                }
+                apply_non_exclusive_primary_shift_with_retry(add_out);
             }
 
             Ok(())
@@ -1552,15 +1941,29 @@ mod windows_impl {
 
         if let Some(raw) = saved {
             if raw.captured_at == snapshot.captured_at && !raw.paths.is_empty() {
-                let status = unsafe {
-                    SetDisplayConfig(
-                        Some(&raw.paths),
-                        Some(&raw.modes),
-                        SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
-                    )
-                };
-                if status == 0 {
-                    return Ok(());
+                for attempt in 0..=RESTORE_SET_DISPLAY_CONFIG_RETRY_BACKOFFS_MS.len() {
+                    let paths = raw.paths.clone();
+                    let modes = raw.modes.clone();
+                    let status = run_on_active_input_desktop(move |_ctx| unsafe {
+                        SetDisplayConfig(
+                            Some(&paths),
+                            Some(&modes),
+                            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
+                        )
+                    });
+                    if status == 0 {
+                        return Ok(());
+                    }
+                    if should_retry_set_display_config_status(status) {
+                        if let Some(&delay_ms) =
+                            RESTORE_SET_DISPLAY_CONFIG_RETRY_BACKOFFS_MS.get(attempt)
+                        {
+                            try_wake_display_and_dismiss_screensaver();
+                            std::thread::sleep(Duration::from_millis(delay_ms));
+                            continue;
+                        }
+                    }
+                    break;
                 }
             }
         }
@@ -1569,15 +1972,27 @@ mod windows_impl {
     }
 
     pub fn fallback_extend_all_live() -> Result<(), VdaError> {
-        unsafe {
-            let status = SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_EXTEND);
-            if status != 0 {
-                return Err(VdaError::TopologyError(format!(
-                    "SetDisplayConfig(SDC_TOPOLOGY_EXTEND) returned error {status}"
-                )));
+        let mut last_status = WIN32_ERROR_ACCESS_DENIED;
+        for attempt in 0..=RESTORE_SET_DISPLAY_CONFIG_RETRY_BACKOFFS_MS.len() {
+            let status = run_on_active_input_desktop(|_ctx| unsafe {
+                SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_EXTEND)
+            });
+            if status == 0 {
+                return Ok(());
             }
-            Ok(())
+            last_status = status;
+            if should_retry_set_display_config_status(status) {
+                if let Some(&delay_ms) = RESTORE_SET_DISPLAY_CONFIG_RETRY_BACKOFFS_MS.get(attempt) {
+                    try_wake_display_and_dismiss_screensaver();
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                    continue;
+                }
+            }
+            break;
         }
+        Err(VdaError::TopologyError(format!(
+            "SetDisplayConfig(SDC_TOPOLOGY_EXTEND) returned error {last_status}"
+        )))
     }
 
     fn utf16_cstr(slice: &[u16]) -> String {
@@ -1588,6 +2003,102 @@ mod windows_impl {
     }
 }
 
+const WIN32_ERROR_ACCESS_DENIED: i32 = 5;
+const EXCLUSIVE_SET_DISPLAY_CONFIG_RETRY_BACKOFFS_MS: &[u64] = &[100, 200, 300, 400];
+const RESTORE_SET_DISPLAY_CONFIG_RETRY_BACKOFFS_MS: &[u64] = &[100, 200];
+
+/// Diagnostic snapshot captured when invoking Win32 display topology APIs (`SetDisplayConfig`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct DisplayDesktopContext {
+    pub process_session_id: Option<u32>,
+    pub active_console_session_id: Option<u32>,
+    pub remote_session: bool,
+    pub initial_thread_desktop: Option<String>,
+    pub input_desktop: Option<String>,
+    pub attached_input_desktop: bool,
+    pub desktop_attach_error: Option<String>,
+    pub screensaver_running: bool,
+    pub active_path_count: Option<usize>,
+}
+
+pub(crate) fn should_retry_set_display_config_status(status: i32) -> bool {
+    status == WIN32_ERROR_ACCESS_DENIED
+}
+
+/// Strict privacy fallback check for headless hosts: only when Windows reports exactly ONE
+/// active display path and it is our newly mounted target virtual monitor (zero active physical
+/// monitors) is exclusive virtual-only blackout already satisfied.
+pub(crate) fn is_already_exclusive_virtual_only(
+    active_path_count: usize,
+    sole_path_is_target_virtual: bool,
+) -> bool {
+    active_path_count == 1 && sole_path_is_target_virtual
+}
+
+pub(crate) fn format_exclusive_set_display_config_error(
+    status: i32,
+    ctx: Option<&DisplayDesktopContext>,
+) -> VdaError {
+    let base = format!(
+        "SetDisplayConfig exclusive virtual-only blackout failed with Win32 error {status}"
+    );
+    let Some(c) = ctx.filter(|_| status == WIN32_ERROR_ACCESS_DENIED) else {
+        return VdaError::TopologyError(base);
+    };
+
+    let hint = if c.remote_session {
+        Some("host process is running inside a remote RDP session")
+    } else if c.process_session_id == Some(0) {
+        Some("host process is running in non-interactive Session 0")
+    } else if c.active_console_session_id == Some(0xFFFF_FFFF) {
+        Some("no active physical console session (e.g. disconnected RDP or console switch)")
+    } else if matches!(
+        (c.process_session_id, c.active_console_session_id),
+        (Some(p), Some(a)) if p != a
+    ) {
+        Some("host process session does not match active console session")
+    } else if c.screensaver_running {
+        Some("screensaver is active")
+    } else if !c.attached_input_desktop && c.desktop_attach_error.is_some() {
+        Some("unable to attach to active input desktop (ensure PrismDeskService runs as elevated Windows Service)")
+    } else if c
+        .input_desktop
+        .as_deref()
+        .is_some_and(|d| !d.eq_ignore_ascii_case("Default"))
+    {
+        Some("secure/non-default input desktop active")
+    } else {
+        None
+    };
+
+    let fmt_opt_u32 = |v: Option<u32>| match v {
+        Some(0xFFFF_FFFF) => "none".to_string(),
+        Some(n) => n.to_string(),
+        None => "unknown".to_string(),
+    };
+    let mut detail = format!(
+        "session={}, console={}, remote={}, thread_desk={}, input_desk={}, attached={}, screensaver={}",
+        fmt_opt_u32(c.process_session_id),
+        fmt_opt_u32(c.active_console_session_id),
+        c.remote_session,
+        c.initial_thread_desktop.as_deref().unwrap_or("unknown"),
+        c.input_desktop.as_deref().unwrap_or("unknown"),
+        c.attached_input_desktop,
+        c.screensaver_running,
+    );
+    if let Some(paths) = c.active_path_count {
+        detail.push_str(&format!(", active_paths={paths}"));
+    }
+    if let Some(ref attach_err) = c.desktop_attach_error {
+        detail.push_str(&format!(", attach_err={attach_err}"));
+    }
+
+    match hint {
+        Some(h) => VdaError::TopologyError(format!("{base}: {h} [{detail}]")),
+        None => VdaError::TopologyError(format!("{base} [{detail}]")),
+    }
+}
+
 /// Validates the Win32 `SetDisplayConfig` return code for exclusive privacy blackout.
 /// Any non-zero status MUST fail so `exclusive_active` is never falsely reported when
 /// physical monitors remain visible.
@@ -1595,9 +2106,7 @@ pub fn check_exclusive_set_display_config_status(status: i32) -> Result<(), VdaE
     if status == 0 {
         Ok(())
     } else {
-        Err(VdaError::TopologyError(format!(
-            "SetDisplayConfig exclusive virtual-only blackout failed with Win32 error {status}"
-        )))
+        Err(format_exclusive_set_display_config_error(status, None))
     }
 }
 
@@ -1609,6 +2118,7 @@ mod tests {
     struct MockDisplayBackend {
         sudovda_present: AtomicBool,
         fail_apply: AtomicBool,
+        snapshot_calls: AtomicUsize,
         apply_calls: AtomicUsize,
         restore_calls: AtomicUsize,
         extend_calls: AtomicUsize,
@@ -1620,6 +2130,7 @@ mod tests {
             Self {
                 sudovda_present: AtomicBool::new(sudovda_present),
                 fail_apply: AtomicBool::new(false),
+                snapshot_calls: AtomicUsize::new(0),
                 apply_calls: AtomicUsize::new(0),
                 restore_calls: AtomicUsize::new(0),
                 extend_calls: AtomicUsize::new(0),
@@ -1648,6 +2159,7 @@ mod tests {
         }
 
         fn snapshot_topology(&self) -> Result<DisplayTopologySnapshot, VdaError> {
+            self.snapshot_calls.fetch_add(1, Ordering::SeqCst);
             Ok(DisplayTopologySnapshot {
                 captured_at: "2026-12-07T00:00:00Z".into(),
                 displays: self.detect_sudovda().active_displays,
@@ -1773,8 +2285,134 @@ mod tests {
         let mgr = VirtualDisplayManager::new(backend.clone());
         assert!(mgr.ensure_virtual_display(2560, 1440, 60, true).is_err());
         assert!(!mgr.state().exclusive_active);
+        assert!(!mgr.state().has_restore_snapshot);
+        assert_eq!(backend.snapshot_calls.load(Ordering::SeqCst), 1);
         assert_eq!(backend.restore_calls.load(Ordering::SeqCst), 1);
         assert_eq!(backend.extend_calls.load(Ordering::SeqCst), 1);
+
+        // A subsequent retry must capture a fresh raw topology snapshot and succeed cleanly.
+        backend.fail_apply.store(false, Ordering::SeqCst);
+        let active = mgr.ensure_virtual_display(2560, 1440, 60, true).unwrap();
+        assert!(active.exclusive_active);
+        assert!(active.has_restore_snapshot);
+        assert_eq!(backend.snapshot_calls.load(Ordering::SeqCst), 2);
+
+        // If a subsequent mode-change ensure fails and rolls back, in-memory state resets too.
+        backend.fail_apply.store(true, Ordering::SeqCst);
+        assert!(mgr.ensure_virtual_display(1920, 1080, 60, true).is_err());
+        let after_rollback = mgr.state();
+        assert!(!after_rollback.exclusive_active);
+        assert_eq!(after_rollback.active_mode, None);
+        assert!(!after_rollback.has_restore_snapshot);
+    }
+
+    #[test]
+    fn retries_only_on_win32_error_access_denied() {
+        assert!(should_retry_set_display_config_status(5));
+        for code in [0, 31, 87, 1168] {
+            assert!(!should_retry_set_display_config_status(code));
+        }
+    }
+
+    #[test]
+    fn headless_already_exclusive_virtual_only_requires_single_matching_virtual_path() {
+        assert!(is_already_exclusive_virtual_only(1, true));
+        assert!(!is_already_exclusive_virtual_only(0, true));
+        assert!(!is_already_exclusive_virtual_only(1, false));
+        assert!(!is_already_exclusive_virtual_only(2, true));
+    }
+
+    #[test]
+    fn formats_access_denied_diagnostics_with_actionable_hints() {
+        let rdp = format_exclusive_set_display_config_error(
+            5,
+            Some(&DisplayDesktopContext {
+                process_session_id: Some(2),
+                active_console_session_id: Some(1),
+                remote_session: true,
+                initial_thread_desktop: Some("Default".into()),
+                input_desktop: Some("Default".into()),
+                attached_input_desktop: true,
+                active_path_count: Some(2),
+                ..Default::default()
+            }),
+        )
+        .to_string();
+        assert!(rdp.contains("Win32 error 5"));
+        assert!(rdp.contains("remote RDP session"));
+        assert!(rdp.contains("active_paths=2"));
+
+        let s0 = format_exclusive_set_display_config_error(
+            5,
+            Some(&DisplayDesktopContext {
+                process_session_id: Some(0),
+                active_console_session_id: Some(1),
+                ..Default::default()
+            }),
+        )
+        .to_string();
+        assert!(s0.contains("non-interactive Session 0"));
+
+        let mismatch = format_exclusive_set_display_config_error(
+            5,
+            Some(&DisplayDesktopContext {
+                process_session_id: Some(2),
+                active_console_session_id: Some(1),
+                ..Default::default()
+            }),
+        )
+        .to_string();
+        assert!(mismatch.contains("does not match active console session"));
+
+        let no_console = format_exclusive_set_display_config_error(
+            5,
+            Some(&DisplayDesktopContext {
+                process_session_id: Some(1),
+                active_console_session_id: Some(0xFFFF_FFFF),
+                ..Default::default()
+            }),
+        )
+        .to_string();
+        assert!(no_console.contains("no active physical console session"));
+        assert!(no_console.contains("console=none"));
+
+        let attach_err = format_exclusive_set_display_config_error(
+            5,
+            Some(&DisplayDesktopContext {
+                process_session_id: Some(1),
+                active_console_session_id: Some(1),
+                initial_thread_desktop: Some("Default".into()),
+                attached_input_desktop: false,
+                desktop_attach_error: Some("OpenInputDesktop: Access is denied".into()),
+                ..Default::default()
+            }),
+        )
+        .to_string();
+        assert!(attach_err.contains("unable to attach to active input desktop"));
+        assert!(attach_err.contains("attach_err=OpenInputDesktop: Access is denied"));
+
+        let non_access_denied = format_exclusive_set_display_config_error(
+            87,
+            Some(&DisplayDesktopContext {
+                remote_session: true,
+                ..Default::default()
+            }),
+        )
+        .to_string();
+        assert!(non_access_denied.contains("Win32 error 87"));
+        assert!(!non_access_denied.contains("remote RDP session"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_on_active_input_desktop_preserves_caller_thread_desktop_and_reports_context() {
+        let before = crate::input::windows_impl::thread_desktop_name();
+        let ctx = windows_impl::run_on_active_input_desktop(|ctx| ctx.clone());
+        let after = crate::input::windows_impl::thread_desktop_name();
+        assert_eq!(before, after);
+        assert!(ctx.process_session_id.is_some());
+        assert!(ctx.active_console_session_id.is_some());
+        assert!(ctx.initial_thread_desktop.is_some());
     }
 
     #[test]

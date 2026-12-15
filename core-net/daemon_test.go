@@ -696,3 +696,61 @@ func TestToPeerSnapshotPropagatesActiveFlagForIdleCachedDirectPeers(t *testing.T
 		t.Fatalf("expected hot peer to report direct + active=true, got %+v", snapHot)
 	}
 }
+
+func TestToPeerSnapshotPrefersTailscaleDNSNameOverOSHostname(t *testing.T) {
+	renamed := &ipnstate.PeerStatus{
+		ID:           "peer-renamed",
+		HostName:     "prismdesk-knight",
+		DNSName:      "p-knight.tail1234.ts.net.",
+		TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.106.7.106")},
+		Online:       true,
+	}
+	if got := toPeerSnapshot(renamed, "fallback", false, 1, false).Hostname; got != "p-knight" {
+		t.Fatalf("expected Tailscale console name p-knight, got %q", got)
+	}
+
+	sameCaseInsensitive := &ipnstate.PeerStatus{
+		ID:           "peer-case",
+		HostName:     "Workstation-B",
+		DNSName:      "workstation-b.tail1234.ts.net.",
+		TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.106.7.107")},
+		Online:       true,
+	}
+	if got := toPeerSnapshot(sameCaseInsensitive, "fallback", false, 1, false).Hostname; got != "Workstation-B" {
+		t.Fatalf("expected original HostName casing Workstation-B, got %q", got)
+	}
+
+	noDNS := &ipnstate.PeerStatus{
+		ID:           "peer-nodns",
+		HostName:     "pd-knight",
+		DNSName:      "",
+		TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.106.7.108")},
+		Online:       true,
+	}
+	if got := toPeerSnapshot(noDNS, "fallback", false, 1, false).Hostname; got != "pd-knight" {
+		t.Fatalf("expected fallback to HostName pd-knight, got %q", got)
+	}
+
+	onlyIP := &ipnstate.PeerStatus{
+		ID:           "peer-ip",
+		HostName:     "",
+		DNSName:      "",
+		TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.106.7.109")},
+		Online:       true,
+	}
+	if got := toPeerSnapshot(onlyIP, "fallback", false, 1, false).Hostname; got != "100.106.7.109" {
+		t.Fatalf("expected fallback to Tailscale IP, got %q", got)
+	}
+}
+
+func TestFormatEmbeddedHostnameUsesShortPdPrefix(t *testing.T) {
+	if got := formatEmbeddedHostname("Knight"); got != "pd-knight" {
+		t.Fatalf("expected pd-knight, got %q", got)
+	}
+	if got := formatEmbeddedHostname("  My_PC 01!  "); got != "pd-mypc01" {
+		t.Fatalf("expected pd-mypc01, got %q", got)
+	}
+	if got := formatEmbeddedHostname("!!!"); got != "pd-pc" {
+		t.Fatalf("expected pd-pc, got %q", got)
+	}
+}

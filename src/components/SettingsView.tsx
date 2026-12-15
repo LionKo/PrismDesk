@@ -282,9 +282,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           ).map((tab) => {
             const active = subTab === tab.id;
             const showDiagDot =
-              tab.id === "diagnostics" &&
-              (diagnosticsSeverity === "error" ||
-                diagnosticsSeverity === "warn");
+              tab.id === "diagnostics" && diagnosticsSeverity === "error";
 
             return (
               <button
@@ -299,13 +297,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               >
                 <span>{tab.label}</span>
                 {showDiagDot && (
-                  <span
-                    className={`h-1.5 w-1.5 rounded-full ${
-                      diagnosticsSeverity === "error"
-                        ? "bg-rose-500"
-                        : "bg-amber-500"
-                    }`}
-                  />
+                  <span className="h-1.5 w-1.5 rounded-full bg-rose-500" />
                 )}
               </button>
             );

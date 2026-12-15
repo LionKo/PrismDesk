@@ -172,9 +172,8 @@ func defaultDaemonStateRoot() string {
 	return filepath.Join(base, "PrismDesk", "tsnet-state")
 }
 
-func defaultEmbeddedHostname() string {
-	host, _ := os.Hostname()
-	host = strings.ToLower(strings.TrimSpace(host))
+func formatEmbeddedHostname(osHost string) string {
+	host := strings.ToLower(strings.TrimSpace(osHost))
 	var b strings.Builder
 	for _, r := range host {
 		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
@@ -185,11 +184,16 @@ func defaultEmbeddedHostname() string {
 	if clean == "" {
 		clean = "pc"
 	}
-	name := "prismdesk-" + clean
+	name := "pd-" + clean
 	if len(name) > 60 {
 		name = strings.TrimRight(name[:60], "-")
 	}
 	return name
+}
+
+func defaultEmbeddedHostname() string {
+	host, _ := os.Hostname()
+	return formatEmbeddedHostname(host)
 }
 
 func openURLInBrowser(u string) error {
@@ -486,19 +490,34 @@ func classifyPeer(p *ipnstate.PeerStatus, isSelf bool, online bool) (string, *st
 	return "unknown", nil
 }
 
+func resolvePeerDisplayName(hostName, dnsName, tailscaleIP, fallbackID string) string {
+	host := strings.TrimSpace(hostName)
+	dnsShort := ""
+	if trimmedDNS := strings.TrimRight(strings.TrimSpace(dnsName), "."); trimmedDNS != "" {
+		dnsShort = strings.TrimSpace(strings.Split(trimmedDNS, ".")[0])
+	}
+	if dnsShort != "" {
+		if host != "" && strings.EqualFold(dnsShort, host) {
+			return host
+		}
+		return dnsShort
+	}
+	if host != "" {
+		return host
+	}
+	if ip := strings.TrimSpace(tailscaleIP); ip != "" {
+		return ip
+	}
+	return strings.TrimSpace(fallbackID)
+}
+
 func toPeerSnapshot(p *ipnstate.PeerStatus, fallbackID string, isSelf bool, selfUID tailcfg.UserID, backendRunning bool) PeerSnapshot {
 	id := string(p.ID)
 	if id == "" {
 		id = fallbackID
 	}
 	ip := preferredIP(p.TailscaleIPs)
-	hostname := strings.TrimSpace(p.HostName)
-	if hostname == "" {
-		hostname = strings.Split(strings.TrimSuffix(p.DNSName, "."), ".")[0]
-	}
-	if hostname == "" {
-		hostname = ip
-	}
+	hostname := resolvePeerDisplayName(p.HostName, p.DNSName, ip, id)
 	osName := strings.TrimSpace(p.OS)
 	if osName == "" {
 		osName = "unknown"

@@ -484,6 +484,42 @@ fn parse_last_seen(node: &Value, online: bool) -> Option<String> {
     non_empty_str(node, "LastSeen").filter(|ts| !ts.starts_with("0001-01-01"))
 }
 
+fn resolve_peer_display_name(
+    host_name: Option<&str>,
+    dns_name: &str,
+    tailscale_ip: &str,
+    fallback_id: &str,
+) -> String {
+    let host = host_name.map(str::trim).filter(|s| !s.is_empty());
+    let dns_short = dns_name
+        .trim()
+        .trim_end_matches('.')
+        .split('.')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(dns) = dns_short {
+        if let Some(h) = host {
+            if dns.eq_ignore_ascii_case(h) {
+                return h.to_string();
+            }
+        }
+        return dns.to_string();
+    }
+
+    if let Some(h) = host {
+        return h.to_string();
+    }
+
+    let ip = tailscale_ip.trim();
+    if !ip.is_empty() {
+        return ip.to_string();
+    }
+
+    fallback_id.to_string()
+}
+
 fn parse_peer_node(
     node: &Value,
     fallback_id: &str,
@@ -495,23 +531,13 @@ fn parse_peer_node(
     let id = non_empty_str(node, "ID").unwrap_or_else(|| fallback_id.to_string());
     let dns_name = non_empty_str(node, "DNSName").unwrap_or_default();
     let tailscale_ip = extract_preferred_tailscale_ip(node);
-    let hostname = non_empty_str(node, "HostName")
-        .or_else(|| {
-            dns_name
-                .split('.')
-                .next()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-        })
-        .or_else(|| {
-            if tailscale_ip.is_empty() {
-                None
-            } else {
-                Some(tailscale_ip.clone())
-            }
-        })
-        .unwrap_or_else(|| id.clone());
+    let raw_hostname = non_empty_str(node, "HostName");
+    let hostname = resolve_peer_display_name(
+        raw_hostname.as_deref(),
+        &dns_name,
+        &tailscale_ip,
+        &id,
+    );
 
     let os = non_empty_str(node, "OS").unwrap_or_else(|| "unknown".to_string());
     let online = node
@@ -1448,5 +1474,65 @@ SERVICE_NAME: Tailscale
 
         let paired = paired_host_ips_from_config_entries(&entries);
         assert_eq!(paired, vec!["100.64.0.20"]);
+    }
+
+    #[test]
+    fn prefers_tailscale_dns_name_when_renamed_in_admin_console() {
+        let sample = r#"{
+            "BackendState": "Running",
+            "Self": {
+                "ID": "self-1",
+                "UserID": 100,
+                "HostName": "prismdesk-knight",
+                "DNSName": "p-knight.tail1234.ts.net.",
+                "OS": "windows",
+                "TailscaleIPs": ["100.64.0.10"],
+                "Online": true
+            },
+            "Peer": {
+                "nodekey:renamed": {
+                    "ID": "peer-renamed",
+                    "UserID": 100,
+                    "HostName": "DESKTOP-LONGNAME123",
+                    "DNSName": "office-pc.tail1234.ts.net.",
+                    "OS": "windows",
+                    "TailscaleIPs": ["100.64.0.20"],
+                    "Online": true
+                },
+                "nodekey:same": {
+                    "ID": "peer-same",
+                    "UserID": 100,
+                    "HostName": "Workstation-B",
+                    "DNSName": "workstation-b.tail1234.ts.net.",
+                    "OS": "windows",
+                    "TailscaleIPs": ["100.64.0.21"],
+                    "Online": true
+                },
+                "nodekey:nodns": {
+                    "ID": "peer-nodns",
+                    "UserID": 100,
+                    "HostName": "pd-laptop",
+                    "DNSName": "",
+                    "OS": "windows",
+                    "TailscaleIPs": ["100.64.0.22"],
+                    "Online": true
+                }
+            }
+        }"#;
+
+        let status = parse_tailscale_status_json(sample, None, &[]).unwrap();
+        assert_eq!(status.self_node.as_ref().unwrap().hostname, "p-knight");
+        assert_eq!(
+            status.peers.iter().find(|p| p.id == "peer-renamed").unwrap().hostname,
+            "office-pc"
+        );
+        assert_eq!(
+            status.peers.iter().find(|p| p.id == "peer-same").unwrap().hostname,
+            "Workstation-B"
+        );
+        assert_eq!(
+            status.peers.iter().find(|p| p.id == "peer-nodns").unwrap().hostname,
+            "pd-laptop"
+        );
     }
 }

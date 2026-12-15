@@ -46,7 +46,7 @@ export function isTauriRuntime(): boolean {
   );
 }
 
-/** Normalizes a peer hostname (e.g. `prismdesk-readytowork.tail123.ts.net.`) for reverse-loop matching. */
+/** Normalizes a peer hostname (e.g. `pd-readytowork.tail123.ts.net.` or `prismdesk-readytowork`) for reverse-loop matching. */
 export function normalizePeerHostname(raw: string): string | null {
   const trimmed = raw.trim().replace(/\.+$/, "");
   if (!trimmed) return null;
@@ -59,10 +59,12 @@ export function normalizePeerHostname(raw: string): string | null {
   }
   const short = trimmed.split(".")[0]?.trim().toLowerCase() ?? "";
   if (!short) return null;
-  const stripped =
-    short.startsWith("prismdesk-") && short.length > "prismdesk-".length
-      ? short.slice("prismdesk-".length)
-      : short;
+  let stripped = short;
+  if (short.startsWith("prismdesk-") && short.length > "prismdesk-".length) {
+    stripped = short.slice("prismdesk-".length);
+  } else if (short.startsWith("pd-") && short.length > "pd-".length) {
+    stripped = short.slice("pd-".length);
+  }
   if (
     !stripped ||
     stripped === "localhost" ||
@@ -72,6 +74,8 @@ export function normalizePeerHostname(raw: string): string | null {
     stripped === "unknown" ||
     short === "prismdesk-client" ||
     short === "prismdesk-host" ||
+    short === "pd-client" ||
+    short === "pd-host" ||
     short.startsWith("moonlight-") ||
     short.startsWith("peer-")
   ) {

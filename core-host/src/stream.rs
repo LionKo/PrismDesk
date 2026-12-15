@@ -1617,6 +1617,7 @@ pub fn normalize_peer_hostname(raw: &str) -> Option<String> {
     let lower = short.to_ascii_lowercase();
     let stripped = lower
         .strip_prefix("prismdesk-")
+        .or_else(|| lower.strip_prefix("pd-"))
         .filter(|rest| !rest.is_empty())
         .unwrap_or(&lower);
     if matches!(
@@ -1624,6 +1625,8 @@ pub fn normalize_peer_hostname(raw: &str) -> Option<String> {
         "" | "localhost" | "client" | "host" | "desktop" | "unknown"
     ) || lower == "prismdesk-client"
         || lower == "prismdesk-host"
+        || lower == "pd-client"
+        || lower == "pd-host"
         || lower.starts_with("moonlight-")
         || lower.starts_with("peer-")
     {
@@ -5084,8 +5087,17 @@ mod tests {
             normalize_peer_hostname("prismdesk-knight"),
             Some("knight".to_string())
         );
+        assert_eq!(
+            normalize_peer_hostname("pd-readytowork.tail1234.ts.net."),
+            Some("readytowork".to_string())
+        );
+        assert_eq!(
+            normalize_peer_hostname("pd-knight"),
+            Some("knight".to_string())
+        );
         assert_eq!(normalize_peer_hostname("100.98.34.107"), None);
         assert_eq!(normalize_peer_hostname("PrismDesk-Client"), None);
+        assert_eq!(normalize_peer_hostname("pd-client"), None);
         assert_eq!(normalize_peer_hostname("Moonlight-100.98.34.107"), None);
         assert_eq!(normalize_peer_hostname("localhost"), None);
     }

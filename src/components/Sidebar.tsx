@@ -57,7 +57,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const peers = tailscaleStatus?.peers ?? [];
   const onlinePeerCount = peers.filter((p) => p.online).length;
   const pendingPairCount = hostStatus?.pending_pair_requests?.length ?? 0;
-  const hostRunning = Boolean(hostStatus?.service_running);
   const tsReady = Boolean(
     tailscaleStatus?.installed &&
       tailscaleStatus?.running &&
@@ -118,11 +117,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <span className="tabular-metric flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-semibold text-white">
             {pendingPairCount}
           </span>
-        ) : hostRunning ? (
-          <span
-            className="h-1.5 w-1.5 rounded-full bg-emerald-500"
-            title="本机可被控"
-          />
         ) : undefined,
     },
     {
@@ -132,8 +126,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
       badge:
         diagOverall === "error" ? (
           <span className="h-1.5 w-1.5 rounded-full bg-rose-500" title="存在异常项" />
-        ) : diagOverall === "warn" ? (
-          <span className="h-1.5 w-1.5 rounded-full bg-amber-500" title="存在提醒项" />
         ) : availableUpdateVersion ? (
           <span
             className="h-1.5 w-1.5 rounded-full bg-blue-500"

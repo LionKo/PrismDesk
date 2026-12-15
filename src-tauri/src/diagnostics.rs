@@ -987,7 +987,7 @@ fn build_clash_diagnostic_item(
                 category: DiagnosticCategory::Clash,
                 title: "检测到 Clash / Mihomo 正在运行（只读体检）".to_string(),
                 summary: format!("活跃进程：{} · 未发现 Fake-IP 污染", clash_procs.join(", ")),
-                severity: DiagnosticSeverity::Warn,
+                severity: DiagnosticSeverity::Info,
                 detail: format!(
                     "{} PrismDesk 保持 100% 只读，绝不自动修改用户代理配置；如遇连接退化为 DERP，可手动复制下方规则。",
                     route_note

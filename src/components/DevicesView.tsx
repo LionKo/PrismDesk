@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowRight,
   Check,
+  ChevronDown,
   Copy,
   Keyboard,
   LayoutGrid,
@@ -25,7 +26,7 @@ import type {
   TailscaleStatus,
   UnifiedHostStatus,
 } from "../types/prismdesk";
-import { DeviceCard } from "./DeviceCard";
+import { DeviceCard, isRemoteControlSupported } from "./DeviceCard";
 import { isPeerControllingThisHost } from "../lib/tauri";
 import type { SelectablePowerAction } from "./RemotePowerModal";
 
@@ -96,6 +97,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   const [searchQuery, setSearchQuery] = useState("");
   const [filterMode, setFilterMode] = useState<FilterMode>("all");
   const [layoutMode, setLayoutMode] = useState<LayoutMode>("grid");
+  const [otherOpen, setOtherOpen] = useState(false);
   const [copiedSelfIp, setCopiedSelfIp] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
 
@@ -140,6 +142,43 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
         return a.hostname.localeCompare(b.hostname);
       });
   }, [peers, filterMode, searchQuery, activeSessionByIp]);
+
+  const computers: TailscalePeer[] = [];
+  const others: TailscalePeer[] = [];
+  for (const peer of filteredPeers) {
+    const ip = peer.tailscale_ip;
+    const primary = activeSessionByIp.has(ip) || connectingIps[ip] ||
+      (peer.online && isRemoteControlSupported(peer) && !isPeerControllingThisHost(peer, hostStatus));
+    (primary ? computers : others).push(peer);
+  }
+  const forceShowOthers = !computers.length || !!searchQuery.trim() || filterMode !== "all";
+  const showOthers = forceShowOthers || otherOpen;
+  const renderDevice = (peer: TailscalePeer, mode: LayoutMode) => (
+    <DeviceCard
+      key={peer.id || peer.tailscale_ip}
+      peer={peer}
+      viewMode={mode}
+      presets={presets}
+      options={getOptionsForPeer(peer)}
+      isCustomized={isPeerCustomized(peer)}
+      activeSession={activeSessionByIp.get(peer.tailscale_ip)}
+      controllingThisHost={isPeerControllingThisHost(peer, hostStatus)}
+      pinging={Boolean(pingingIps[peer.tailscale_ip])}
+      connecting={Boolean(connectingIps[peer.tailscale_ip])}
+      disconnecting={Boolean(disconnectingIps[peer.tailscale_ip])}
+      onSelectPreset={(presetId) => onSelectPreset(peer, presetId)}
+      onConnect={() => onConnectPeer(peer)}
+      onDisconnect={() => onDisconnectPeer(peer.tailscale_ip)}
+      onStartPairing={() => onStartPairing(peer)}
+      onOpenAdvanced={() => onOpenAdvanced(peer)}
+      onPing={() => onPingPeer(peer)}
+      onOpenRemotePower={(action) =>
+        onOpenRemotePower(peer.tailscale_ip, peer.hostname, action)
+      }
+      onRevokePairing={() => onRevokePairing(peer.tailscale_ip)}
+      onNotify={onNotify}
+    />
+  );
 
   const selfNode = tailscaleStatus?.self_node ?? null;
   const hostRunning = Boolean(hostStatus?.service_running);
@@ -561,63 +600,42 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
             </button>
           )}
         </div>
-      ) : layoutMode === "grid" ? (
-        <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2 xl:grid-cols-3">
-          {filteredPeers.map((peer) => (
-            <DeviceCard
-              key={peer.id || peer.tailscale_ip}
-              peer={peer}
-              viewMode="grid"
-              presets={presets}
-              options={getOptionsForPeer(peer)}
-              isCustomized={isPeerCustomized(peer)}
-              activeSession={activeSessionByIp.get(peer.tailscale_ip)}
-              controllingThisHost={isPeerControllingThisHost(peer, hostStatus)}
-              pinging={Boolean(pingingIps[peer.tailscale_ip])}
-              connecting={Boolean(connectingIps[peer.tailscale_ip])}
-              disconnecting={Boolean(disconnectingIps[peer.tailscale_ip])}
-              onSelectPreset={(presetId) => onSelectPreset(peer, presetId)}
-              onConnect={() => onConnectPeer(peer)}
-              onDisconnect={() => onDisconnectPeer(peer.tailscale_ip)}
-              onStartPairing={() => onStartPairing(peer)}
-              onOpenAdvanced={() => onOpenAdvanced(peer)}
-              onPing={() => onPingPeer(peer)}
-              onOpenRemotePower={(action) =>
-                onOpenRemotePower(peer.tailscale_ip, peer.hostname, action)
-              }
-              onRevokePairing={() => onRevokePairing(peer.tailscale_ip)}
-              onNotify={onNotify}
-            />
-          ))}
-        </div>
       ) : (
-        <div className="space-y-2">
-          {filteredPeers.map((peer) => (
-            <DeviceCard
-              key={peer.id || peer.tailscale_ip}
-              peer={peer}
-              viewMode="list"
-              presets={presets}
-              options={getOptionsForPeer(peer)}
-              isCustomized={isPeerCustomized(peer)}
-              activeSession={activeSessionByIp.get(peer.tailscale_ip)}
-              controllingThisHost={isPeerControllingThisHost(peer, hostStatus)}
-              pinging={Boolean(pingingIps[peer.tailscale_ip])}
-              connecting={Boolean(connectingIps[peer.tailscale_ip])}
-              disconnecting={Boolean(disconnectingIps[peer.tailscale_ip])}
-              onSelectPreset={(presetId) => onSelectPreset(peer, presetId)}
-              onConnect={() => onConnectPeer(peer)}
-              onDisconnect={() => onDisconnectPeer(peer.tailscale_ip)}
-              onStartPairing={() => onStartPairing(peer)}
-              onOpenAdvanced={() => onOpenAdvanced(peer)}
-              onPing={() => onPingPeer(peer)}
-              onOpenRemotePower={(action) =>
-                onOpenRemotePower(peer.tailscale_ip, peer.hostname, action)
-              }
-              onRevokePairing={() => onRevokePairing(peer.tailscale_ip)}
-              onNotify={onNotify}
-            />
-          ))}
+        <div className="space-y-5">
+          {computers.length > 0 && (
+            <section>
+              <h2 className="mb-2.5 text-sm font-semibold text-slate-700 dark:text-slate-200">
+                远控电脑 · {computers.length}
+              </h2>
+              <div className={layoutMode === "grid"
+                ? "grid grid-cols-[repeat(auto-fit,minmax(min(100%,340px),1fr))] gap-4"
+                : "space-y-2"}>
+                {computers.map((peer) => renderDevice(peer, layoutMode))}
+              </div>
+            </section>
+          )}
+          {others.length > 0 && (
+            <section>
+              <button
+                type="button"
+                aria-expanded={showOthers}
+                onClick={() => setOtherOpen(!showOthers)}
+                disabled={forceShowOthers}
+                className="flex w-full items-center gap-2 py-2 text-sm font-medium text-slate-600 enabled:hover:text-blue-600 dark:text-slate-300"
+              >
+                {!forceShowOthers && <ChevronDown className={`h-4 w-4 transition-transform ${showOthers ? "" : "-rotate-90"}`} />}
+                其他设备 · {others.length}
+                <span className="text-xs font-normal text-slate-500 dark:text-slate-400">
+                  {computers.length ? "当前无法连接" : "当前没有可连接的电脑"}
+                </span>
+              </button>
+              {showOthers && (
+                <div className="mt-1 space-y-2">
+                  {others.map((peer) => renderDevice(peer, "list"))}
+                </div>
+              )}
+            </section>
+          )}
         </div>
       )}
     </div>

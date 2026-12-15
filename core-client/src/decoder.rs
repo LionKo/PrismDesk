@@ -916,14 +916,15 @@ float4 ps_main(VSOut inp) : SV_TARGET {
         y = sample_y_catmull_rom(uv);
     }
 
+    float2 dx = float2(inv_tex_size.x, 0.0);
+    float yw = texY.SampleLevel(sampLinear, float3(clamp(uv - dx, 0.0, max_uv), 0.0), 0);
+    float ye = texY.SampleLevel(sampLinear, float3(clamp(uv + dx, 0.0, max_uv), 0.0), 0);
+    float contrast = (max(y, max(yw, ye)) - min(y, min(yw, ye))) * yuv_range.y;
     float sharpness = yuv_range.w;
     if (sharpness > 0.001) {
-        float2 dx = float2(inv_tex_size.x, 0.0);
         float2 dy = float2(0.0, inv_tex_size.y);
         float yn = texY.SampleLevel(sampLinear, float3(clamp(uv - dy, 0.0, max_uv), 0.0), 0);
         float ys = texY.SampleLevel(sampLinear, float3(clamp(uv + dy, 0.0, max_uv), 0.0), 0);
-        float yw = texY.SampleLevel(sampLinear, float3(clamp(uv - dx, 0.0, max_uv), 0.0), 0);
-        float ye = texY.SampleLevel(sampLinear, float3(clamp(uv + dx, 0.0, max_uv), 0.0), 0);
         float mn = min(y, min(min(yn, ys), min(yw, ye)));
         float mx = max(y, max(max(yn, ys), max(yw, ye)));
         float amp = sqrt(saturate(min(mn, 1.0 - mx) / max(mx, 1e-4)));
@@ -931,10 +932,26 @@ float4 ps_main(VSOut inp) : SV_TARGET {
         y = saturate((y + w * (yn + ys + yw + ye)) / max(1.0 + 4.0 * w, 0.25));
     }
 
-    float2 cbcr = texUV.SampleLevel(sampLinear, float3(uv, 0.0), 0);
+    // One NV12 chroma texel spans two luma pixels. Subpixel text can leave
+    // opposite tints on either side of a stroke. Reduce only that residual,
+    // preserving luma, same-hue edges and strongly colored content.
+    float neutral = 128.0 / 255.0;
+    float2 uvMax = max(inv_tex_size, uv_scale_src - inv_tex_size);
+    float2 pos = clamp(uv, inv_tex_size, uvMax);
+    float2 cbcr = (texUV.SampleLevel(sampLinear, float3(pos, 0.0), 0) - neutral) * yuv_range.z;
+    float energy = dot(cbcr, cbcr);
+    [branch] if (contrast > 0.10 && energy > 0.000015 && energy < 0.04) {
+        float2 left = (texUV.SampleLevel(sampLinear, float3(max(pos - 2.0 * dx, inv_tex_size), 0.0), 0) - neutral) * yuv_range.z;
+        float2 right = (texUV.SampleLevel(sampLinear, float3(min(pos + 2.0 * dx, uvMax), 0.0), 0) - neutral) * yuv_range.z;
+        float opposition = -min(dot(cbcr, left), dot(cbcr, right)) / energy;
+        float peak = max(energy, max(dot(left, left), dot(right, right)));
+        float mask = smoothstep(0.10, 0.35, contrast) * smoothstep(0.10, 0.55, opposition)
+                   * (1.0 - smoothstep(0.016, 0.04, peak));
+        cbcr *= 1.0 - mask;
+    }
     float y_lin = (y - yuv_range.x) * yuv_range.y;
-    float cb = (cbcr.x - (128.0 / 255.0)) * yuv_range.z;
-    float cr = (cbcr.y - (128.0 / 255.0)) * yuv_range.z;
+    float cb = cbcr.x;
+    float cr = cbcr.y;
 
     float r = saturate(y_lin + yuv_matrix.x * cr);
     float g = saturate(y_lin + yuv_matrix.y * cb + yuv_matrix.z * cr);
@@ -3032,11 +3049,15 @@ mod tests {
                     .unwrap();
                 let staging_tex = staging_tex.unwrap();
 
-                let mut try_nv12_and_draw = |array_size: u32,
-                                             target_slice: u32,
-                                             bind_srv: bool,
-                                             y_val: u8,
-                                             full_range: bool|
+                // At x=16 model a thin antialiased stroke. Its two adjacent NV12
+                // samples carry opposite residual colors from subpixel rendering.
+                let mut draw = |array_size: u32,
+                                target_slice: u32,
+                                bind_srv: bool,
+                                y_val: u8,
+                                full_range: bool,
+                                stroke: Option<([u8; 2], [u8; 2])>,
+                                sharpness: u8|
                  -> Option<[u8; 4]> {
                     let mut bind_flags = if bind_srv {
                         D3D11_BIND_SHADER_RESOURCE.0 as u32
@@ -3071,6 +3092,17 @@ mod tests {
 
                     let mut nv12_bytes = vec![y_val; (w * h) as usize];
                     nv12_bytes.resize((w * h * 3 / 2) as usize, 128u8);
+                    if let Some((left, right)) = stroke {
+                        let (luma, uv) = nv12_bytes.split_at_mut((w * h) as usize);
+                        for row in luma.chunks_exact_mut(w as usize) {
+                            row[15] = 235;
+                            row[17] = 16;
+                        }
+                        for row in uv.chunks_exact_mut(w as usize) {
+                            row[14..16].copy_from_slice(&left);
+                            row[16..18].copy_from_slice(&right);
+                        }
+                    }
                     if array_size > 1 {
                         let upload_desc = D3D11_TEXTURE2D_DESC {
                             Width: w,
@@ -3136,7 +3168,7 @@ mod tests {
                             (0, 0, w as i32, h as i32),
                             full_range,
                             false,
-                            25,
+                            sharpness,
                         )
                         .is_err()
                     {
@@ -3157,6 +3189,9 @@ mod tests {
                     Some(px)
                 };
 
+                let mut try_nv12_and_draw = |size, slice, srv, y, full| {
+                    draw(size, slice, srv, y, full, None, 25)
+                };
                 // 1. D3D11VA Texture2DArray (ArraySize=4, slice=2, zero-copy SRV): Limited white -> ~(255,255,255)
                 if let Some(px_arr) = try_nv12_and_draw(4, 2, true, 235, false) {
                     assert!(
@@ -3202,6 +3237,28 @@ mod tests {
                         );
                         prev_luma = px[0];
                     }
+                }
+                for (full, sharpness) in [(true, 0), (true, 20), (false, 20)] {
+                    let mut stroke = |left, right| {
+                        draw(1, 0, true, 128, full, Some((left, right)), sharpness)
+                    };
+                    let Some(gray) = stroke([128; 2], [128; 2]) else {
+                        // Some WARP/CI devices cannot create NV12 shader views.
+                        break;
+                    };
+                    for fringe in [
+                        stroke([104, 152], [152, 104]).unwrap(),
+                        stroke([152, 104], [104, 152]).unwrap(),
+                    ] {
+                        assert!(
+                            (0..3).all(|i| fringe[i].abs_diff(gray[i]) <= 3),
+                            "[{label}] full={full} sharpness={sharpness} gray={gray:?} fringe={fringe:?}"
+                        );
+                    }
+                    let color = stroke([152, 104], [152, 104]).unwrap();
+                    assert!(color[0] > gray[0] + 35 && color[2] + 30 < gray[2]);
+                    let saturated = stroke([48, 208], [208, 48]).unwrap();
+                    assert!(saturated[0] > gray[0] + 65 && saturated[2] + 55 < gray[2]);
                 }
             };
 

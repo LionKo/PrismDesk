@@ -321,10 +321,12 @@ impl Nv12ScalerScratch {
         let (y_plane, uv_plane) = out_nv12.split_at_mut(y_plane_len);
         let src_stride = src_w * 4;
 
-        // Fast pixel-exact 1:1 path with proper 2x2 chroma averaging (prevents ClearType color fringes)
+        // Fast pixel-exact 1:1 path with center-sited 4x2 anti-aliased chroma ([1/6, 2/6, 2/6, 1/6]
+        // horizontal = [1/2, 1/2] * [1/3, 1/3, 1/3], vertical [1/2, 1/2]) matching GpuNv12Converter.
         if src_w == dst_w && src_h == dst_h {
             let pair_rows = dst_h / 2;
             let pair_cols = dst_w / 2;
+            let last_x = dst_w - 1;
             for py in 0..pair_rows {
                 let y0 = py * 2;
                 let y1 = y0 + 1;
@@ -336,8 +338,13 @@ impl Nv12ScalerScratch {
 
                 for px in 0..pair_cols {
                     let x0 = px * 2;
+                    let x1 = x0 + 1;
+                    let xm = x0.saturating_sub(1);
+                    let xp = (x1 + 1).min(last_x);
+                    let om = xm * 4;
                     let o0 = x0 * 4;
-                    let o1 = o0 + 4;
+                    let o1 = x1 * 4;
+                    let op = xp * 4;
 
                     let b00 = src0[o0] as i32;
                     let g00 = src0[o0 + 1] as i32;
@@ -354,16 +361,23 @@ impl Nv12ScalerScratch {
                     let r11 = src1[o1 + 2] as i32;
 
                     y_top[x0] = Self::rgb_to_y_bt709(r00, g00, b00, color_range_full);
-                    y_top[x0 + 1] = Self::rgb_to_y_bt709(r10, g10, b10, color_range_full);
+                    y_top[x1] = Self::rgb_to_y_bt709(r10, g10, b10, color_range_full);
                     y_bot[x0] = Self::rgb_to_y_bt709(r01, g01, b01, color_range_full);
-                    y_bot[x0 + 1] = Self::rgb_to_y_bt709(r11, g11, b11, color_range_full);
+                    y_bot[x1] = Self::rgb_to_y_bt709(r11, g11, b11, color_range_full);
 
-                    let r_avg = (r00 + r10 + r01 + r11 + 2) >> 2;
-                    let g_avg = (g00 + g10 + g01 + g11 + 2) >> 2;
-                    let b_avg = (b00 + b10 + b01 + b11 + 2) >> 2;
+                    let r_m = src0[om + 2] as i32 + src1[om + 2] as i32;
+                    let g_m = src0[om + 1] as i32 + src1[om + 1] as i32;
+                    let b_m = src0[om] as i32 + src1[om] as i32;
+                    let r_p = src0[op + 2] as i32 + src1[op + 2] as i32;
+                    let g_p = src0[op + 1] as i32 + src1[op + 1] as i32;
+                    let b_p = src0[op] as i32 + src1[op] as i32;
+
+                    let r_avg = (r_m + 2 * (r00 + r10 + r01 + r11) + r_p + 6) / 12;
+                    let g_avg = (g_m + 2 * (g00 + g10 + g01 + g11) + g_p + 6) / 12;
+                    let b_avg = (b_m + 2 * (b00 + b10 + b01 + b11) + b_p + 6) / 12;
                     let (u, v) = Self::rgb_to_uv_bt709(r_avg, g_avg, b_avg, color_range_full);
                     uv_row[x0] = u;
-                    uv_row[x0 + 1] = v;
+                    uv_row[x1] = v;
                 }
                 if (dst_w & 1) != 0 {
                     let x = dst_w - 1;
@@ -2182,6 +2196,38 @@ mod tests {
         assert!((yb_f as i32 - 18).abs() <= 1, "Full blue Y={yb_f}");
         assert!((ub_f as i32 - 255).abs() <= 1, "Full blue U={ub_f}");
         assert!((vb_f as i32 - 116).abs() <= 1, "Full blue V={vb_f}");
+
+        // Alternating 2px ClearType orange/blue grating must cancel to neutral (128, 128).
+        let (gw, gh) = (16usize, 4usize);
+        let mut grating = vec![0u8; gw * gh * 4];
+        for y in 0..gh {
+            for x in 0..gw {
+                let o = (y * gw + x) * 4;
+                if (x & 1) == 0 {
+                    grating[o] = 0;
+                    grating[o + 1] = 128;
+                    grating[o + 2] = 255;
+                } else {
+                    grating[o] = 255;
+                    grating[o + 1] = 128;
+                    grating[o + 2] = 0;
+                }
+                grating[o + 3] = 255;
+            }
+        }
+        for full in [false, true] {
+            let mut out = Vec::new();
+            scratch.convert_into_with_range(&grating, gw, gh, gw, gh, full, &mut out);
+            let uv = &out[gw * gh..];
+            for cx in 1..(gw / 2 - 1) {
+                assert!(
+                    uv[cx * 2].abs_diff(128) <= 1 && uv[cx * 2 + 1].abs_diff(128) <= 1,
+                    "CPU 4x2 ClearType grating (full={full}, cx={cx}) expected neutral (128,128), got ({},{})",
+                    uv[cx * 2],
+                    uv[cx * 2 + 1]
+                );
+            }
+        }
     }
 
     #[test]

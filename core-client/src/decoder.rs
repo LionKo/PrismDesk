@@ -919,35 +919,45 @@ float4 ps_main(VSOut inp) : SV_TARGET {
     float2 dx = float2(inv_tex_size.x, 0.0);
     float yw = texY.SampleLevel(sampLinear, float3(clamp(uv - dx, 0.0, max_uv), 0.0), 0);
     float ye = texY.SampleLevel(sampLinear, float3(clamp(uv + dx, 0.0, max_uv), 0.0), 0);
-    float contrast = (max(y, max(yw, ye)) - min(y, min(yw, ye))) * yuv_range.y;
+    float y_min_h = min(y, min(yw, ye));
+    float y_max_h = max(y, max(yw, ye));
     float sharpness = yuv_range.w;
     if (sharpness > 0.001) {
         float2 dy = float2(0.0, inv_tex_size.y);
         float yn = texY.SampleLevel(sampLinear, float3(clamp(uv - dy, 0.0, max_uv), 0.0), 0);
         float ys = texY.SampleLevel(sampLinear, float3(clamp(uv + dy, 0.0, max_uv), 0.0), 0);
-        float mn = min(y, min(min(yn, ys), min(yw, ye)));
-        float mx = max(y, max(max(yn, ys), max(yw, ye)));
+        float mn = min(y_min_h, min(yn, ys));
+        float mx = max(y_max_h, max(yn, ys));
         float amp = sqrt(saturate(min(mn, 1.0 - mx) / max(mx, 1e-4)));
         float w = -amp * lerp(0.0, 0.16, sharpness);
         y = saturate((y + w * (yn + ys + yw + ye)) / max(1.0 + 4.0 * w, 0.25));
     }
 
     // One NV12 chroma texel spans two luma pixels. Subpixel text can leave
-    // opposite tints on either side of a stroke. Reduce only that residual,
-    // preserving luma, same-hue edges and strongly colored content.
+    // opposite tints on either side of a 1-2px stroke (and spill 1px onto the
+    // adjacent background). Reduce only that residual, preserving luma,
+    // same-hue edges and strongly colored content.
     float neutral = 128.0 / 255.0;
     float2 uvMax = max(inv_tex_size, uv_scale_src - inv_tex_size);
     float2 pos = clamp(uv, inv_tex_size, uvMax);
     float2 cbcr = (texUV.SampleLevel(sampLinear, float3(pos, 0.0), 0) - neutral) * yuv_range.z;
     float energy = dot(cbcr, cbcr);
-    [branch] if (contrast > 0.10 && energy > 0.000015 && energy < 0.04) {
-        float2 left = (texUV.SampleLevel(sampLinear, float3(max(pos - 2.0 * dx, inv_tex_size), 0.0), 0) - neutral) * yuv_range.z;
-        float2 right = (texUV.SampleLevel(sampLinear, float3(min(pos + 2.0 * dx, uvMax), 0.0), 0) - neutral) * yuv_range.z;
-        float opposition = -min(dot(cbcr, left), dot(cbcr, right)) / energy;
-        float peak = max(energy, max(dot(left, left), dot(right, right)));
-        float mask = smoothstep(0.10, 0.35, contrast) * smoothstep(0.10, 0.55, opposition)
-                   * (1.0 - smoothstep(0.016, 0.04, peak));
-        cbcr *= 1.0 - mask;
+    [branch] if (energy > 0.000015 && energy < 0.04) {
+        float yw2 = texY.SampleLevel(sampLinear, float3(clamp(uv - 2.0 * dx, 0.0, max_uv), 0.0), 0);
+        float ye2 = texY.SampleLevel(sampLinear, float3(clamp(uv + 2.0 * dx, 0.0, max_uv), 0.0), 0);
+        float contrast = (max(y_max_h, max(yw2, ye2)) - min(y_min_h, min(yw2, ye2))) * yuv_range.y;
+        [branch] if (contrast > 0.10) {
+            float2 left2 = (texUV.SampleLevel(sampLinear, float3(max(pos - 2.0 * dx, inv_tex_size), 0.0), 0) - neutral) * yuv_range.z;
+            float2 right2 = (texUV.SampleLevel(sampLinear, float3(min(pos + 2.0 * dx, uvMax), 0.0), 0) - neutral) * yuv_range.z;
+            float2 left4 = (texUV.SampleLevel(sampLinear, float3(max(pos - 4.0 * dx, inv_tex_size), 0.0), 0) - neutral) * yuv_range.z;
+            float2 right4 = (texUV.SampleLevel(sampLinear, float3(min(pos + 4.0 * dx, uvMax), 0.0), 0) - neutral) * yuv_range.z;
+            float min_dot = min(min(dot(cbcr, left2), dot(cbcr, right2)), min(dot(cbcr, left4), dot(cbcr, right4)));
+            float opposition = -min_dot / energy;
+            float peak = max(energy, max(max(dot(left2, left2), dot(right2, right2)), max(dot(left4, left4), dot(right4, right4))));
+            float mask = smoothstep(0.10, 0.35, contrast) * smoothstep(0.10, 0.55, opposition)
+                       * (1.0 - smoothstep(0.016, 0.04, peak));
+            cbcr *= 1.0 - mask;
+        }
     }
     float y_lin = (y - yuv_range.x) * yuv_range.y;
     float cb = cbcr.x;

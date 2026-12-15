@@ -410,7 +410,7 @@ mod windows_impl {
     use std::collections::HashMap;
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
-    use windows::core::{Interface, PCWSTR};
+    use windows::core::{Interface, PCSTR, PCWSTR};
     use windows::Win32::Devices::Display::{
         DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
         DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
@@ -419,32 +419,41 @@ mod windows_impl {
     };
     use windows::Win32::Foundation::{ERROR_SUCCESS, RECT};
     use windows::Win32::Graphics::Gdi::{EnumDisplayDevicesW, DISPLAY_DEVICEW};
-    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+    use windows::Win32::Graphics::Direct3D::{
+        ID3DBlob, D3D_DRIVER_TYPE_UNKNOWN, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+    };
     use windows::Win32::Graphics::Direct3D11::{
-        D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
-        ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor,
-        ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
-        ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
-        D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-        D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
-        D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+        D3D11CreateDevice, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
+        ID3D11PixelShader, ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
+        ID3D11Texture2D, ID3D11VertexShader, ID3D11VideoContext, ID3D11VideoContext1,
+        ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
+        ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView, D3D11_BIND_CONSTANT_BUFFER,
+        D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC,
+        D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+        D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
+        D3D11_RENDER_TARGET_VIEW_DESC, D3D11_RENDER_TARGET_VIEW_DESC_0, D3D11_RTV_DIMENSION_TEXTURE2D,
+        D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_RTV,
+        D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP,
+        D3D11_USAGE_DEFAULT, D3D11_USAGE_IMMUTABLE, D3D11_USAGE_STAGING,
         D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
         D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
         D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
         D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
-        D3D11_VIDEO_USAGE_OPTIMAL_SPEED, D3D11_VPIV_DIMENSION_TEXTURE2D,
-        D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV,
+        D3D11_VIDEO_USAGE_OPTIMAL_SPEED, D3D11_VIEWPORT, D3D11_VPIV_DIMENSION_TEXTURE2D,
+        D3D11_VPOV_DIMENSION_TEXTURE2D,
     };
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
         DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12,
-        DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+        DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
     };
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput1, IDXGIOutput5,
         IDXGIOutputDuplication, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_WAIT_TIMEOUT,
         DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
     };
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     pub fn enumerate_dxgi_adapters_live() -> Result<Vec<(String, u32, u32)>, CaptureError> {
         unsafe {
             let factory: IDXGIFactory1 = CreateDXGIFactory1()
@@ -632,6 +641,155 @@ mod windows_impl {
 
     pub const GPU_NV12_RING_LEN: usize = 6;
 
+    /// Deterministic cross-vendor D3D11 HLSL BGRA8 -> NV12 converter.
+    ///
+    /// Replaces vendor-specific `ID3D11VideoProcessor` chroma decimation (notably AMD's 1x1
+    /// top-left point sampling, which aliases ClearType subpixel strokes into solid orange/blue
+    /// blocks) with exact BT.709 Full/Limited conversion and center-sited 4x2 anti-aliased chroma
+    /// filtering (`[1/6, 2/6, 2/6, 1/6]` horizontal = `[1/2, 1/2] * [1/3, 1/3, 1/3]`, vertical
+    /// `[1/2, 1/2]`) in 2 hardware bilinear taps per UV texel.
+    const BGRA_TO_NV12_HLSL: &str = r#"
+Texture2D<float4> texBgra : register(t0);
+SamplerState sampPoint : register(s0);
+SamplerState sampLinear : register(s1);
+
+cbuffer Params : register(b0) {
+    float4 y_params;   // x=y_scale, y=y_offset, z=y_min, w=y_max
+    float4 uv_params;  // x=uv_scale, y=uv_offset (128/255), z=uv_min, w=uv_max
+    float2 uv_tap;     // x=horizontal bilinear tap offset (5/6)/min(src_w, dst_w), y=0
+    uint flags;        // bit 0 = is_1to1_exact (point sample Y)
+    uint _pad;
+};
+
+struct VSOut {
+    float4 pos : SV_POSITION;
+    float2 uv  : TEXCOORD0;
+};
+
+VSOut vs_main(uint id : SV_VertexID) {
+    VSOut o;
+    float2 p = float2((id << 1) & 2, id & 2);
+    o.uv = p;
+    o.pos = float4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0);
+    return o;
+}
+
+float4 ps_y(VSOut inp) : SV_TARGET {
+    float3 rgb;
+    if ((flags & 1u) != 0u) {
+        rgb = texBgra.SampleLevel(sampPoint, inp.uv, 0).rgb;
+    } else {
+        rgb = texBgra.SampleLevel(sampLinear, inp.uv, 0).rgb;
+    }
+    float y_norm = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+    float y = clamp(y_norm * y_params.x + y_params.y, y_params.z, y_params.w);
+    return float4(y, 0.0, 0.0, 1.0);
+}
+
+float4 ps_uv(VSOut inp) : SV_TARGET {
+    float3 rgb0 = texBgra.SampleLevel(sampLinear, float2(inp.uv.x - uv_tap.x, inp.uv.y), 0).rgb;
+    float3 rgb1 = texBgra.SampleLevel(sampLinear, float2(inp.uv.x + uv_tap.x, inp.uv.y), 0).rgb;
+    float3 rgb = 0.5 * (rgb0 + rgb1);
+    float cb_norm = dot(rgb, float3(-0.114572106, -0.385427894,  0.500000000));
+    float cr_norm = dot(rgb, float3( 0.500000000, -0.454152908, -0.045847092));
+    float cb = clamp(cb_norm * uv_params.x + uv_params.y, uv_params.z, uv_params.w);
+    float cr = clamp(cr_norm * uv_params.x + uv_params.y, uv_params.z, uv_params.w);
+    return float4(cb, cr, 0.0, 1.0);
+}
+"#;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct BgraToNv12Constants {
+        y_params: [f32; 4],
+        uv_params: [f32; 4],
+        uv_tap: [f32; 2],
+        flags: u32,
+        _pad: u32,
+    }
+
+    unsafe fn compile_hlsl(source: &str, entry: &str, target: &str) -> Result<ID3DBlob, String> {
+        type D3dCompileFn = unsafe extern "system" fn(
+            p_src_data: *const std::ffi::c_void,
+            src_data_size: usize,
+            p_source_name: *const u8,
+            p_defines: *const std::ffi::c_void,
+            p_include: *const std::ffi::c_void,
+            p_entrypoint: *const u8,
+            p_target: *const u8,
+            flags1: u32,
+            flags2: u32,
+            pp_code: *mut Option<ID3DBlob>,
+            pp_error_msgs: *mut Option<ID3DBlob>,
+        ) -> windows::core::HRESULT;
+
+        let dll_name: Vec<u16> = "d3dcompiler_47.dll\0".encode_utf16().collect();
+        let hmod = LoadLibraryW(PCWSTR(dll_name.as_ptr()))
+            .map_err(|e| format!("LoadLibraryW(d3dcompiler_47.dll): {e}"))?;
+        let proc = GetProcAddress(hmod, PCSTR(b"D3DCompile\0".as_ptr()))
+            .ok_or_else(|| "GetProcAddress(D3DCompile) failed".to_string())?;
+        let d3d_compile: D3dCompileFn = std::mem::transmute(proc);
+
+        let entry_c = std::ffi::CString::new(entry).map_err(|e| e.to_string())?;
+        let target_c = std::ffi::CString::new(target).map_err(|e| e.to_string())?;
+        let mut code: Option<ID3DBlob> = None;
+        let mut err_blob: Option<ID3DBlob> = None;
+        let hr = d3d_compile(
+            source.as_ptr() as *const std::ffi::c_void,
+            source.len(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            entry_c.as_ptr() as *const u8,
+            target_c.as_ptr() as *const u8,
+            1 << 15, // D3DCOMPILE_OPTIMIZATION_LEVEL3
+            0,
+            &mut code,
+            &mut err_blob,
+        );
+        if hr.is_err() {
+            let detail = err_blob
+                .map(|b| {
+                    let slice = std::slice::from_raw_parts(
+                        b.GetBufferPointer() as *const u8,
+                        b.GetBufferSize(),
+                    );
+                    String::from_utf8_lossy(slice).trim().to_string()
+                })
+                .unwrap_or_else(|| format!("{hr:?}"));
+            return Err(format!("D3DCompile({entry}/{target}) failed: {detail}"));
+        }
+        code.ok_or_else(|| format!("D3DCompile({entry}/{target}) returned null blob"))
+    }
+
+    struct ShaderNv12Backend {
+        device: ID3D11Device,
+        vs: ID3D11VertexShader,
+        ps_y: ID3D11PixelShader,
+        ps_uv: ID3D11PixelShader,
+        cb: ID3D11Buffer,
+        samp_point: ID3D11SamplerState,
+        samp_linear: ID3D11SamplerState,
+        rtvs_y: [ID3D11RenderTargetView; GPU_NV12_RING_LEN],
+        rtvs_uv: [ID3D11RenderTargetView; GPU_NV12_RING_LEN],
+        /// Optional private SRV copy surface if an acquired BGRA texture ever lacks BIND_SHADER_RESOURCE.
+        srv_copy_tex: Option<ID3D11Texture2D>,
+        srv_copy_view: Option<ID3D11ShaderResourceView>,
+    }
+
+    struct VideoProcessorNv12Backend {
+        video_device: ID3D11VideoDevice,
+        video_context: ID3D11VideoContext,
+        enumerator: ID3D11VideoProcessorEnumerator,
+        processor: ID3D11VideoProcessor,
+        output_views: [ID3D11VideoProcessorOutputView; GPU_NV12_RING_LEN],
+    }
+
+    enum GpuNv12Backend {
+        Shader(ShaderNv12Backend),
+        VideoProcessor(VideoProcessorNv12Backend),
+    }
+
     pub(crate) struct GpuNv12Converter {
         src_w: u32,
         src_h: u32,
@@ -639,21 +797,305 @@ mod windows_impl {
         dst_h: u32,
         color_range_full: bool,
         context: ID3D11DeviceContext,
-        video_device: ID3D11VideoDevice,
-        video_context: ID3D11VideoContext,
-        enumerator: ID3D11VideoProcessorEnumerator,
-        processor: ID3D11VideoProcessor,
         /// 6-slot NV12 texture ring so async hardware MFT encoders (NVENC / AMD VCN / QSV)
-        /// never race against VideoProcessorBlt writes on in-flight textures.
+        /// never race against GPU writes on in-flight textures.
         nv12_ring: [ID3D11Texture2D; GPU_NV12_RING_LEN],
-        output_views: [ID3D11VideoProcessorOutputView; GPU_NV12_RING_LEN],
+        backend: GpuNv12Backend,
         next_slot: usize,
     }
 
-    impl GpuNv12Converter {
-        pub(crate) unsafe fn create(
+    impl ShaderNv12Backend {
+        unsafe fn create(
+            device: &ID3D11Device,
+            nv12_ring: &[ID3D11Texture2D; GPU_NV12_RING_LEN],
+            src_w: u32,
+            src_h: u32,
+            dst_w: u32,
+            dst_h: u32,
+            color_range_full: bool,
+        ) -> Result<Self, CaptureError> {
+            let vs_blob = compile_hlsl(BGRA_TO_NV12_HLSL, "vs_main", "vs_5_0")
+                .map_err(CaptureError::Dxgi)?;
+            let ps_y_blob = compile_hlsl(BGRA_TO_NV12_HLSL, "ps_y", "ps_5_0")
+                .map_err(CaptureError::Dxgi)?;
+            let ps_uv_blob = compile_hlsl(BGRA_TO_NV12_HLSL, "ps_uv", "ps_5_0")
+                .map_err(CaptureError::Dxgi)?;
+
+            let vs_bytes = std::slice::from_raw_parts(
+                vs_blob.GetBufferPointer() as *const u8,
+                vs_blob.GetBufferSize(),
+            );
+            let ps_y_bytes = std::slice::from_raw_parts(
+                ps_y_blob.GetBufferPointer() as *const u8,
+                ps_y_blob.GetBufferSize(),
+            );
+            let ps_uv_bytes = std::slice::from_raw_parts(
+                ps_uv_blob.GetBufferPointer() as *const u8,
+                ps_uv_blob.GetBufferSize(),
+            );
+
+            let mut vs = None;
+            device
+                .CreateVertexShader(vs_bytes, None, Some(&mut vs))
+                .map_err(|e| CaptureError::Dxgi(format!("CreateVertexShader(NV12): {e}")))?;
+            let vs = vs.ok_or_else(|| CaptureError::Dxgi("CreateVertexShader returned null".into()))?;
+
+            let mut ps_y = None;
+            device
+                .CreatePixelShader(ps_y_bytes, None, Some(&mut ps_y))
+                .map_err(|e| CaptureError::Dxgi(format!("CreatePixelShader(Y): {e}")))?;
+            let ps_y =
+                ps_y.ok_or_else(|| CaptureError::Dxgi("CreatePixelShader(Y) returned null".into()))?;
+
+            let mut ps_uv = None;
+            device
+                .CreatePixelShader(ps_uv_bytes, None, Some(&mut ps_uv))
+                .map_err(|e| CaptureError::Dxgi(format!("CreatePixelShader(UV): {e}")))?;
+            let ps_uv = ps_uv
+                .ok_or_else(|| CaptureError::Dxgi("CreatePixelShader(UV) returned null".into()))?;
+
+            let constants = BgraToNv12Constants {
+                y_params: if color_range_full {
+                    [1.0, 0.0, 0.0, 1.0]
+                } else {
+                    [219.0 / 255.0, 16.0 / 255.0, 16.0 / 255.0, 235.0 / 255.0]
+                },
+                uv_params: if color_range_full {
+                    [1.0, 128.0 / 255.0, 0.0, 1.0]
+                } else {
+                    [224.0 / 255.0, 128.0 / 255.0, 16.0 / 255.0, 240.0 / 255.0]
+                },
+                uv_tap: [(5.0 / 6.0) / (src_w.min(dst_w).max(1) as f32), 0.0],
+                flags: if src_w == dst_w && src_h == dst_h { 1 } else { 0 },
+                _pad: 0,
+            };
+            let cb_desc = D3D11_BUFFER_DESC {
+                ByteWidth: std::mem::size_of::<BgraToNv12Constants>() as u32,
+                Usage: D3D11_USAGE_IMMUTABLE,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+                StructureByteStride: 0,
+            };
+            let cb_init = D3D11_SUBRESOURCE_DATA {
+                pSysMem: &constants as *const BgraToNv12Constants as *const std::ffi::c_void,
+                SysMemPitch: 0,
+                SysMemSlicePitch: 0,
+            };
+            let mut cb = None;
+            device
+                .CreateBuffer(&cb_desc, Some(&cb_init), Some(&mut cb))
+                .map_err(|e| CaptureError::Dxgi(format!("CreateBuffer(NV12 CB): {e}")))?;
+            let cb = cb.ok_or_else(|| CaptureError::Dxgi("CreateBuffer(NV12 CB) returned null".into()))?;
+
+            let mk_sampler = |filter| -> Result<ID3D11SamplerState, CaptureError> {
+                let desc = D3D11_SAMPLER_DESC {
+                    Filter: filter,
+                    AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    ComparisonFunc: D3D11_COMPARISON_NEVER,
+                    MaxLOD: f32::MAX,
+                    ..Default::default()
+                };
+                let mut s = None;
+                device
+                    .CreateSamplerState(&desc, Some(&mut s))
+                    .map_err(|e| CaptureError::Dxgi(format!("CreateSamplerState(NV12): {e}")))?;
+                s.ok_or_else(|| CaptureError::Dxgi("CreateSamplerState returned null".into()))
+            };
+            let samp_point = mk_sampler(D3D11_FILTER_MIN_MAG_MIP_POINT)?;
+            let samp_linear = mk_sampler(D3D11_FILTER_MIN_MAG_MIP_LINEAR)?;
+
+            let rtv_y_desc = D3D11_RENDER_TARGET_VIEW_DESC {
+                Format: DXGI_FORMAT_R8_UNORM,
+                ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_RENDER_TARGET_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_RTV { MipSlice: 0 },
+                },
+            };
+            let rtv_uv_desc = D3D11_RENDER_TARGET_VIEW_DESC {
+                Format: DXGI_FORMAT_R8G8_UNORM,
+                ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_RENDER_TARGET_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_RTV { MipSlice: 0 },
+                },
+            };
+
+            let mut rtvs_y_vec = Vec::with_capacity(GPU_NV12_RING_LEN);
+            let mut rtvs_uv_vec = Vec::with_capacity(GPU_NV12_RING_LEN);
+            for tex in nv12_ring {
+                let mut rtv_y = None;
+                device
+                    .CreateRenderTargetView(tex, Some(&rtv_y_desc), Some(&mut rtv_y))
+                    .map_err(|e| CaptureError::Dxgi(format!("CreateRenderTargetView(NV12 Y): {e}")))?;
+                let mut rtv_uv = None;
+                device
+                    .CreateRenderTargetView(tex, Some(&rtv_uv_desc), Some(&mut rtv_uv))
+                    .map_err(|e| CaptureError::Dxgi(format!("CreateRenderTargetView(NV12 UV): {e}")))?;
+                rtvs_y_vec.push(
+                    rtv_y.ok_or_else(|| CaptureError::Dxgi("NV12 Y RTV returned null".into()))?,
+                );
+                rtvs_uv_vec.push(
+                    rtv_uv.ok_or_else(|| CaptureError::Dxgi("NV12 UV RTV returned null".into()))?,
+                );
+            }
+            let rtvs_y: [ID3D11RenderTargetView; GPU_NV12_RING_LEN] = rtvs_y_vec
+                .try_into()
+                .map_err(|_| CaptureError::Dxgi("NV12 Y RTV ring sizing mismatch".into()))?;
+            let rtvs_uv: [ID3D11RenderTargetView; GPU_NV12_RING_LEN] = rtvs_uv_vec
+                .try_into()
+                .map_err(|_| CaptureError::Dxgi("NV12 UV RTV ring sizing mismatch".into()))?;
+
+            Ok(Self {
+                device: device.clone(),
+                vs,
+                ps_y,
+                ps_uv,
+                cb,
+                samp_point,
+                samp_linear,
+                rtvs_y,
+                rtvs_uv,
+                srv_copy_tex: None,
+                srv_copy_view: None,
+            })
+        }
+
+        unsafe fn resolve_input_srv(
+            &mut self,
+            context: &ID3D11DeviceContext,
+            bgra_tex: &ID3D11Texture2D,
+        ) -> Result<ID3D11ShaderResourceView, CaptureError> {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            bgra_tex.GetDesc(&mut desc);
+            if (desc.BindFlags & (D3D11_BIND_SHADER_RESOURCE.0 as u32)) != 0 {
+                let mut srv = None;
+                if self
+                    .device
+                    .CreateShaderResourceView(bgra_tex, None, Some(&mut srv))
+                    .is_ok()
+                {
+                    if let Some(view) = srv {
+                        return Ok(view);
+                    }
+                }
+            }
+            // Fallback for synthetic/non-SRV textures: copy once into a reusable SRV-bound BGRA texture.
+            let need_alloc = match &self.srv_copy_tex {
+                Some(t) => {
+                    let mut cdesc = D3D11_TEXTURE2D_DESC::default();
+                    t.GetDesc(&mut cdesc);
+                    cdesc.Width != desc.Width
+                        || cdesc.Height != desc.Height
+                        || cdesc.Format != desc.Format
+                }
+                None => true,
+            };
+            if need_alloc {
+                let copy_desc = D3D11_TEXTURE2D_DESC {
+                    Width: desc.Width,
+                    Height: desc.Height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: desc.Format,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                };
+                let mut tex = None;
+                self.device
+                    .CreateTexture2D(&copy_desc, None, Some(&mut tex))
+                    .map_err(|e| CaptureError::Dxgi(format!("CreateTexture2D(BGRA SRV copy): {e}")))?;
+                let tex = tex.ok_or_else(|| {
+                    CaptureError::Dxgi("CreateTexture2D(BGRA SRV copy) returned null".into())
+                })?;
+                let mut srv = None;
+                self.device
+                    .CreateShaderResourceView(&tex, None, Some(&mut srv))
+                    .map_err(|e| CaptureError::Dxgi(format!("CreateShaderResourceView(BGRA copy): {e}")))?;
+                let srv = srv.ok_or_else(|| {
+                    CaptureError::Dxgi("CreateShaderResourceView(BGRA copy) returned null".into())
+                })?;
+                self.srv_copy_tex = Some(tex);
+                self.srv_copy_view = Some(srv);
+            }
+            context.CopyResource(self.srv_copy_tex.as_ref().unwrap(), bgra_tex);
+            Ok(self.srv_copy_view.as_ref().unwrap().clone())
+        }
+
+        unsafe fn convert_slot(
+            &mut self,
+            context: &ID3D11DeviceContext,
+            bgra_tex: &ID3D11Texture2D,
+            slot: usize,
+            dst_w: u32,
+            dst_h: u32,
+        ) -> Result<(), CaptureError> {
+            let srv = self.resolve_input_srv(context, bgra_tex)?;
+            let srvs = [Some(srv)];
+            let samps = [Some(self.samp_point.clone()), Some(self.samp_linear.clone())];
+            let cbs = [Some(self.cb.clone())];
+
+            context.IASetInputLayout(None);
+            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.RSSetState(None);
+            context.OMSetBlendState(None, None, 0xFFFF_FFFF);
+            context.OMSetDepthStencilState(None, 0);
+            context.VSSetShader(&self.vs, None);
+            context.PSSetConstantBuffers(0, Some(&cbs));
+            context.PSSetShaderResources(0, Some(&srvs));
+            context.PSSetSamplers(0, Some(&samps));
+
+            // Pass 1: Y plane (dst_w x dst_h, R8_UNORM)
+            let vp_y = D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: dst_w as f32,
+                Height: dst_h as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            let rtv_y = [Some(self.rtvs_y[slot].clone())];
+            context.OMSetRenderTargets(Some(&rtv_y), None);
+            context.RSSetViewports(Some(&[vp_y]));
+            context.PSSetShader(&self.ps_y, None);
+            context.Draw(3, 0);
+
+            // Pass 2: UV plane (dst_w/2 x dst_h/2, R8G8_UNORM, center-sited 4x2 anti-aliased)
+            let vp_uv = D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: (dst_w / 2).max(1) as f32,
+                Height: (dst_h / 2).max(1) as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            let rtv_uv = [Some(self.rtvs_uv[slot].clone())];
+            context.OMSetRenderTargets(Some(&rtv_uv), None);
+            context.RSSetViewports(Some(&[vp_uv]));
+            context.PSSetShader(&self.ps_uv, None);
+            context.Draw(3, 0);
+
+            // Unbind RTV and SRV immediately so DXGI ReleaseFrame & async MFT encoders never stall/hazard.
+            let null_rtv: [Option<ID3D11RenderTargetView>; 1] = [None];
+            let null_srv: [Option<ID3D11ShaderResourceView>; 1] = [None];
+            context.OMSetRenderTargets(Some(&null_rtv), None);
+            context.PSSetShaderResources(0, Some(&null_srv));
+            Ok(())
+        }
+    }
+
+    impl VideoProcessorNv12Backend {
+        unsafe fn create(
             device: &ID3D11Device,
             context: &ID3D11DeviceContext,
+            nv12_ring: &[ID3D11Texture2D; GPU_NV12_RING_LEN],
             src_w: u32,
             src_h: u32,
             dst_w: u32,
@@ -693,9 +1135,6 @@ mod windows_impl {
                 .CreateVideoProcessor(&enumerator, 0)
                 .map_err(|e| CaptureError::Dxgi(format!("CreateVideoProcessor: {e}")))?;
 
-            // Explicit color spaces: BGRA Full-Range BT.709 -> NV12 BT.709 (Limited 16..235 or Full 0..255).
-            // D3D11_VIDEO_PROCESSOR_COLOR_SPACE bitfield:
-            // bit 0: Usage(0), bit 1: RGB_Range(0=full), bit 2: YCbCr_Matrix(1=BT709), bits 4..5: Nominal_Range(1=16..235, 2=0..255)
             let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0x20 };
             let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
                 _bitfield: if color_range_full { 0x24 } else { 0x14 },
@@ -734,82 +1173,43 @@ mod windows_impl {
             video_context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&dst_rect));
             video_context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&dst_rect));
 
-            let nv12_desc = D3D11_TEXTURE2D_DESC {
-                Width: dst_w,
-                Height: dst_h,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_NV12,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
+            let ov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
                 },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
-                CPUAccessFlags: 0,
-                MiscFlags: 0,
             };
-
-            let make_slot = || -> Result<(ID3D11Texture2D, ID3D11VideoProcessorOutputView), CaptureError> {
-                let mut tex_opt = None;
-                device
-                    .CreateTexture2D(&nv12_desc, None, Some(&mut tex_opt))
-                    .map_err(|e| CaptureError::Dxgi(format!("CreateTexture2D NV12: {e}")))?;
-                let tex = tex_opt
-                    .ok_or_else(|| CaptureError::Dxgi("CreateTexture2D NV12 returned null".into()))?;
-                let ov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-                    ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-                    Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
-                        Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
-                    },
-                };
+            let mut ov_vec = Vec::with_capacity(GPU_NV12_RING_LEN);
+            for tex in nv12_ring {
                 let mut ov_opt = None;
                 video_device
-                    .CreateVideoProcessorOutputView(&tex, &enumerator, &ov_desc, Some(&mut ov_opt))
+                    .CreateVideoProcessorOutputView(tex, &enumerator, &ov_desc, Some(&mut ov_opt))
                     .map_err(|e| {
                         CaptureError::Dxgi(format!("CreateVideoProcessorOutputView: {e}"))
                     })?;
                 let ov = ov_opt.ok_or_else(|| {
                     CaptureError::Dxgi("CreateVideoProcessorOutputView returned null".into())
                 })?;
-                Ok((tex, ov))
-            };
-
-            let mut ring_vec = Vec::with_capacity(GPU_NV12_RING_LEN);
-            let mut ov_vec = Vec::with_capacity(GPU_NV12_RING_LEN);
-            for _ in 0..GPU_NV12_RING_LEN {
-                let (tex, ov) = make_slot()?;
-                ring_vec.push(tex);
                 ov_vec.push(ov);
             }
-            let nv12_ring: [ID3D11Texture2D; GPU_NV12_RING_LEN] = ring_vec
-                .try_into()
-                .map_err(|_| CaptureError::Dxgi("NV12 ring sizing mismatch".into()))?;
             let output_views: [ID3D11VideoProcessorOutputView; GPU_NV12_RING_LEN] = ov_vec
                 .try_into()
                 .map_err(|_| CaptureError::Dxgi("NV12 output view ring sizing mismatch".into()))?;
 
             Ok(Self {
-                src_w,
-                src_h,
-                dst_w,
-                dst_h,
-                color_range_full,
-                context: context.clone(),
                 video_device,
                 video_context,
                 enumerator,
                 processor,
-                nv12_ring,
                 output_views,
-                next_slot: 0,
             })
         }
 
-        pub(crate) unsafe fn convert(
+        unsafe fn convert_slot(
             &mut self,
             bgra_tex: &ID3D11Texture2D,
-        ) -> Result<ID3D11Texture2D, CaptureError> {
+            slot: usize,
+        ) -> Result<(), CaptureError> {
             let iv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
                 FourCC: 0,
                 ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
@@ -833,9 +1233,6 @@ mod windows_impl {
                 CaptureError::Dxgi("CreateVideoProcessorInputView returned null".into())
             })?;
 
-            let slot = self.next_slot;
-            self.next_slot = (slot + 1) % GPU_NV12_RING_LEN;
-
             let streams = [D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
                 OutputIndex: 0,
@@ -854,14 +1251,116 @@ mod windows_impl {
                 .video_context
                 .VideoProcessorBlt(&self.processor, &self.output_views[slot], 0, &streams);
 
-            // Release ManuallyDrop input surface COM ref unconditionally.
             let [s0] = streams;
             let _ = std::mem::ManuallyDrop::into_inner(s0.pInputSurface);
             let _ = std::mem::ManuallyDrop::into_inner(s0.pInputSurfaceRight);
 
             blt_res.map_err(|e| CaptureError::Dxgi(format!("VideoProcessorBlt: {e}")))?;
-            // Flush queued VideoProcessorBlt commands immediately so the async hardware video
-            // encoder engine (AMD VCN / NVENC / QSV) never reads stale or partially written VRAM.
+            Ok(())
+        }
+    }
+
+    impl GpuNv12Converter {
+        pub(crate) unsafe fn create(
+            device: &ID3D11Device,
+            context: &ID3D11DeviceContext,
+            src_w: u32,
+            src_h: u32,
+            dst_w: u32,
+            dst_h: u32,
+            color_range_full: bool,
+        ) -> Result<Self, CaptureError> {
+            let nv12_desc = D3D11_TEXTURE2D_DESC {
+                Width: dst_w,
+                Height: dst_h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+
+            let mut ring_vec = Vec::with_capacity(GPU_NV12_RING_LEN);
+            for _ in 0..GPU_NV12_RING_LEN {
+                let mut tex_opt = None;
+                device
+                    .CreateTexture2D(&nv12_desc, None, Some(&mut tex_opt))
+                    .map_err(|e| CaptureError::Dxgi(format!("CreateTexture2D NV12: {e}")))?;
+                let tex = tex_opt
+                    .ok_or_else(|| CaptureError::Dxgi("CreateTexture2D NV12 returned null".into()))?;
+                ring_vec.push(tex);
+            }
+            let nv12_ring: [ID3D11Texture2D; GPU_NV12_RING_LEN] = ring_vec
+                .try_into()
+                .map_err(|_| CaptureError::Dxgi("NV12 ring sizing mismatch".into()))?;
+
+            // Prefer deterministic cross-vendor HLSL shader backend (eliminates AMD/vendor
+            // VideoProcessor point-sampled chroma aliasing); fall back cleanly to VideoProcessor
+            // only if a legacy driver rejects NV12 RTVs or d3dcompiler_47.dll is unavailable.
+            let backend = match ShaderNv12Backend::create(
+                device,
+                &nv12_ring,
+                src_w,
+                src_h,
+                dst_w,
+                dst_h,
+                color_range_full,
+            ) {
+                Ok(shader) => GpuNv12Backend::Shader(shader),
+                Err(_) => GpuNv12Backend::VideoProcessor(VideoProcessorNv12Backend::create(
+                    device,
+                    context,
+                    &nv12_ring,
+                    src_w,
+                    src_h,
+                    dst_w,
+                    dst_h,
+                    color_range_full,
+                )?),
+            };
+
+            Ok(Self {
+                src_w,
+                src_h,
+                dst_w,
+                dst_h,
+                color_range_full,
+                context: context.clone(),
+                nv12_ring,
+                backend,
+                next_slot: 0,
+            })
+        }
+
+        #[cfg(test)]
+        pub(crate) fn is_shader_backend(&self) -> bool {
+            matches!(self.backend, GpuNv12Backend::Shader(_))
+        }
+
+        pub(crate) unsafe fn convert(
+            &mut self,
+            bgra_tex: &ID3D11Texture2D,
+        ) -> Result<ID3D11Texture2D, CaptureError> {
+            let slot = self.next_slot;
+            self.next_slot = (slot + 1) % GPU_NV12_RING_LEN;
+
+            match &mut self.backend {
+                GpuNv12Backend::Shader(shader) => {
+                    shader.convert_slot(&self.context, bgra_tex, slot, self.dst_w, self.dst_h)?;
+                }
+                GpuNv12Backend::VideoProcessor(vp) => {
+                    vp.convert_slot(bgra_tex, slot)?;
+                }
+            }
+
+            // Flush queued GPU commands immediately so the async hardware video encoder engine
+            // (AMD VCN / NVENC / QSV) never reads stale or partially written VRAM.
             self.context.Flush();
             Ok(self.nv12_ring[slot].clone())
         }
@@ -1523,6 +2022,254 @@ mod tests {
             assert!(
                 total_encoded > 0,
                 "expected at least one encoded frame from live D3D11 zero-copy pipeline"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn live_gpu_nv12_shader_eliminates_cleartype_aliasing_and_matches_bt709() {
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11CreateDevice, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+            D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA,
+            D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC,
+        };
+
+        unsafe {
+            let mut dev_opt = None;
+            let mut ctx_opt = None;
+            let res = D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                Default::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut dev_opt),
+                None,
+                Some(&mut ctx_opt),
+            );
+            let (Ok(()), Some(device), Some(context)) = (res, dev_opt, ctx_opt) else {
+                return;
+            };
+
+            let read_nv12 = |conv: &mut windows_impl::GpuNv12Converter,
+                             src_w: u32,
+                             src_h: u32,
+                             dst_w: u32,
+                             dst_h: u32,
+                             bgra: &[u8]|
+             -> (Vec<u8>, Vec<[u8; 2]>) {
+                let src_desc = D3D11_TEXTURE2D_DESC {
+                    Width: src_w,
+                    Height: src_h,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                };
+                let init = D3D11_SUBRESOURCE_DATA {
+                    pSysMem: bgra.as_ptr() as *const std::ffi::c_void,
+                    SysMemPitch: src_w * 4,
+                    SysMemSlicePitch: 0,
+                };
+                let mut bgra_tex = None;
+                device
+                    .CreateTexture2D(&src_desc, Some(&init), Some(&mut bgra_tex))
+                    .expect("CreateTexture2D BGRA");
+                let nv12_tex = conv
+                    .convert(&bgra_tex.unwrap())
+                    .expect("GpuNv12Converter::convert");
+
+                let stg_desc = D3D11_TEXTURE2D_DESC {
+                    Width: dst_w,
+                    Height: dst_h,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_NV12,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_STAGING,
+                    BindFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    MiscFlags: 0,
+                };
+                let mut stg_tex = None;
+                device
+                    .CreateTexture2D(&stg_desc, None, Some(&mut stg_tex))
+                    .expect("CreateTexture2D staging NV12");
+                let stg_tex = stg_tex.unwrap();
+                context.CopyResource(&stg_tex, &nv12_tex);
+
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                context
+                    .Map(&stg_tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .expect("Map staging NV12");
+                let pitch = mapped.RowPitch as usize;
+                let base = mapped.pData as *const u8;
+                let mut y_plane = Vec::with_capacity((dst_w * dst_h) as usize);
+                for row in 0..dst_h as usize {
+                    let s = std::slice::from_raw_parts(base.add(row * pitch), dst_w as usize);
+                    y_plane.extend_from_slice(s);
+                }
+                let mut uv_plane = Vec::with_capacity(((dst_w / 2) * (dst_h / 2)) as usize);
+                for row in 0..(dst_h / 2) as usize {
+                    let s = std::slice::from_raw_parts(
+                        base.add((dst_h as usize + row) * pitch),
+                        dst_w as usize,
+                    );
+                    for pair in s.chunks_exact(2) {
+                        uv_plane.push([pair[0], pair[1]]);
+                    }
+                }
+                context.Unmap(&stg_tex, 0);
+                (y_plane, uv_plane)
+            };
+
+            // 1. Verify shader backend activates and eliminates 2px ClearType aliasing + odd-pixel drops.
+            let (w, h) = (64u32, 32u32);
+            let mut conv_full = windows_impl::GpuNv12Converter::create(
+                &device, &context, w, h, w, h, true,
+            )
+            .expect("GpuNv12Converter::create full");
+            assert!(
+                conv_full.is_shader_backend(),
+                "expected deterministic D3D11 HLSL shader backend on hardware GPU"
+            );
+
+            let mut bgra = vec![128u8; (w * h * 4) as usize];
+            for px in bgra.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+            // Odd column red stripe (x=17) must NOT be dropped (AMD VideoProcessor drops it to 128).
+            for y in 0..h as usize {
+                let o = (y * w as usize + 17) * 4;
+                bgra[o] = 0;
+                bgra[o + 1] = 0;
+                bgra[o + 2] = 255;
+            }
+            // Alternating 2px ClearType grating (even=Orange, odd=Blue) at x=36..56 must neutralize to gray.
+            for y in 0..h as usize {
+                for x in (36..56).step_by(2) {
+                    let o0 = (y * w as usize + x) * 4;
+                    bgra[o0] = 0;
+                    bgra[o0 + 1] = 128;
+                    bgra[o0 + 2] = 255;
+                    let o1 = o0 + 4;
+                    bgra[o1] = 255;
+                    bgra[o1 + 1] = 128;
+                    bgra[o1 + 2] = 0;
+                }
+            }
+            let (_y_plane, uv_plane) = read_nv12(&mut conv_full, w, h, w, h, &bgra);
+            let uv_w = (w / 2) as usize;
+            let mid_row = (h / 4) as usize;
+            let odd_stripe_uv = uv_plane[mid_row * uv_w + 8]; // covers x=16,17
+            assert!(
+                odd_stripe_uv[1] >= 165,
+                "odd-column red stripe x=17 must contribute to chroma Cr, got UV={odd_stripe_uv:?}"
+            );
+            for cx in 19..27 {
+                let uv = uv_plane[mid_row * uv_w + cx];
+                assert!(
+                    uv[0].abs_diff(128) <= 1 && uv[1].abs_diff(128) <= 1,
+                    "2px ClearType grating at cx={cx} must cancel to neutral (128,128), got {uv:?}"
+                );
+            }
+
+            // Odd row red stripe (y=17) must NOT be dropped either.
+            let mut bgra_row = vec![128u8; (w * h * 4) as usize];
+            for px in bgra_row.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+            for x in 0..w as usize {
+                let o = (17 * w as usize + x) * 4;
+                bgra_row[o] = 0;
+                bgra_row[o + 1] = 0;
+                bgra_row[o + 2] = 255;
+            }
+            let (_y_row, uv_row) = read_nv12(&mut conv_full, w, h, w, h, &bgra_row);
+            let odd_row_uv = uv_row[8 * uv_w + 10]; // covers y=16,17
+            assert!(
+                odd_row_uv[1] >= 185,
+                "odd-row red stripe y=17 must contribute 50% to chroma Cr, got UV={odd_row_uv:?}"
+            );
+
+            // 2. Verify BT.709 Full & Limited primary color parity with Nv12ScalerScratch.
+            let mut conv_lim = windows_impl::GpuNv12Converter::create(
+                &device, &context, w, h, w, h, false,
+            )
+            .expect("GpuNv12Converter::create limited");
+            for (full, conv, cases) in [
+                (
+                    true,
+                    &mut conv_full,
+                    [
+                        ([0u8, 0, 0], (0u8, 128u8, 128u8)),
+                        ([255, 255, 255], (255, 128, 128)),
+                        ([255, 0, 0], (54, 99, 255)),
+                        ([0, 255, 0], (182, 30, 12)),
+                        ([0, 0, 255], (18, 255, 116)),
+                    ],
+                ),
+                (
+                    false,
+                    &mut conv_lim,
+                    [
+                        ([0u8, 0, 0], (16u8, 128u8, 128u8)),
+                        ([255, 255, 255], (235, 128, 128)),
+                        ([255, 0, 0], (63, 102, 240)),
+                        ([0, 255, 0], (173, 42, 26)),
+                        ([0, 0, 255], (32, 240, 118)),
+                    ],
+                ),
+            ] {
+                for ([r, g, b], (ey, eu, ev)) in cases {
+                    let mut solid = vec![0u8; (w * h * 4) as usize];
+                    for px in solid.chunks_exact_mut(4) {
+                        px[0] = b;
+                        px[1] = g;
+                        px[2] = r;
+                        px[3] = 255;
+                    }
+                    let (yp, uvp) = read_nv12(conv, w, h, w, h, &solid);
+                    let got_y = yp[(h as usize / 2) * w as usize + (w as usize / 2)];
+                    let got_uv = uvp[(h as usize / 4) * uv_w + (uv_w / 2)];
+                    assert!(
+                        got_y.abs_diff(ey) <= 1
+                            && got_uv[0].abs_diff(eu) <= 1
+                            && got_uv[1].abs_diff(ev) <= 1,
+                        "BT.709 mismatch (full={full}, rgb=[{r},{g},{b}]): got ({got_y},{},{}), expected ({ey},{eu},{ev})",
+                        got_uv[0],
+                        got_uv[1]
+                    );
+                }
+            }
+
+            // 3. Verify downscaling path (128x64 -> 64x32) produces exact color output.
+            let mut conv_scale = windows_impl::GpuNv12Converter::create(
+                &device, &context, 128, 64, 64, 32, true,
+            )
+            .expect("GpuNv12Converter::create scaled");
+            let mut solid_green = vec![0u8; 128 * 64 * 4];
+            for px in solid_green.chunks_exact_mut(4) {
+                px[1] = 255;
+                px[3] = 255;
+            }
+            let (yp, uvp) = read_nv12(&mut conv_scale, 128, 64, 64, 32, &solid_green);
+            let got_y = yp[16 * 64 + 32];
+            let got_uv = uvp[8 * 32 + 16];
+            assert!(
+                got_y.abs_diff(182) <= 1 && got_uv[0].abs_diff(30) <= 1 && got_uv[1].abs_diff(12) <= 1,
+                "scaled green mismatch: got ({got_y}, {got_uv:?})"
             );
         }
     }

@@ -34,10 +34,12 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 #[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
-    FillRect, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromWindow, ScreenToClient,
-    SelectObject, SetBkMode, SetTextColor, DT_CENTER, DT_SINGLELINE, DT_VCENTER, FW_MEDIUM, HBRUSH,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT, TRANSPARENT,
+    BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
+    CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect,
+    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromWindow, RoundRect,
+    ScreenToClient, SelectObject, SetBkMode, SetTextColor, DT_CENTER, DT_SINGLELINE, DT_VCENTER,
+    FW_MEDIUM, FW_SEMIBOLD, HBRUSH, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 #[cfg(windows)]
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -133,6 +135,58 @@ const WM_CLIPBOARDUPDATE_MSG: u32 = 0x031D;
 const WM_APP_CURSOR_UPDATE: u32 = 0x8001;
 #[cfg(windows)]
 const WM_APP_HUD_SYNC: u32 = 0x8002;
+#[cfg(windows)]
+const WM_APP_HUD_REPAINT: u32 = 0x8003;
+
+#[cfg(windows)]
+unsafe fn request_hud_repaint(hud_hwnd: HWND) {
+    if !hud_hwnd.0.is_null() {
+        let _ = PostMessageW(hud_hwnd, WM_APP_HUD_REPAINT, WPARAM(0), LPARAM(0));
+    }
+}
+
+#[cfg(windows)]
+unsafe fn apply_stream_window_dark_chrome(hwnd: HWND) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: *mut std::ffi::c_void,
+            dw_attribute: u32,
+            pv_attribute: *const std::ffi::c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWA_CAPTION_COLOR: u32 = 35;
+    const DWMWCP_ROUND: u32 = 2;
+
+    let dark: i32 = 1;
+    let corner: u32 = DWMWCP_ROUND;
+    // Deep obsidian #0B0D12 (COLORREF = 0x00BBGGRR) matching PrismDesk Dark canvas
+    let caption_color: u32 = 0x0012_0D0B;
+    let _ = DwmSetWindowAttribute(
+        hwnd.0,
+        DWMWA_USE_IMMERSIVE_DARK_MODE,
+        (&dark as *const i32).cast(),
+        std::mem::size_of::<i32>() as u32,
+    );
+    let _ = DwmSetWindowAttribute(
+        hwnd.0,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+        (&corner as *const u32).cast(),
+        std::mem::size_of::<u32>() as u32,
+    );
+    let _ = DwmSetWindowAttribute(
+        hwnd.0,
+        DWMWA_CAPTION_COLOR,
+        (&caption_color as *const u32).cast(),
+        std::mem::size_of::<u32>() as u32,
+    );
+}
 #[cfg(windows)]
 const HTCLIENT_CODE: u16 = 1;
 #[cfg(windows)]
@@ -425,7 +479,7 @@ impl StreamWindowHandle {
             let raw = self.hud_hwnd_raw.load(Ordering::Acquire);
             if raw != 0 {
                 unsafe {
-                    let _ = InvalidateRect(HWND(raw as *mut _), None, false);
+                    request_hud_repaint(HWND(raw as *mut _));
                 }
             }
         }
@@ -842,6 +896,7 @@ fn run_win32_window_loop(
                 return;
             }
         };
+        apply_stream_window_dark_chrome(hwnd);
 
         let dpi_scale = crate::hud::get_window_dpi_scale(hwnd);
         let mut client_rect = RECT::default();
@@ -1180,15 +1235,21 @@ unsafe fn sync_hud_window(parent: HWND, ctx: &mut WindowContext, force_geometry:
     }
 
     let mut just_shown = false;
+    let should_paint = paint_dirty || !ctx.hud_visible;
+    if should_paint {
+        ctx.last_hud_paint_sig = paint_sig;
+        if let Ok(state) = ctx.hud.lock() {
+            crate::hud::paint_hud_window(ctx.hud_hwnd, &state, ctx.dpi_scale);
+        }
+    }
     if !ctx.hud_visible {
         let _ = ShowWindow(ctx.hud_hwnd, SW_SHOWNOACTIVATE);
         ctx.hud_visible = true;
         just_shown = true;
     }
 
-    if paint_dirty || just_shown {
-        ctx.last_hud_paint_sig = paint_sig;
-        let _ = InvalidateRect(ctx.hud_hwnd, None, false);
+    if just_shown && !should_paint {
+        request_hud_repaint(ctx.hud_hwnd);
     }
 }
 
@@ -1320,9 +1381,7 @@ unsafe fn trigger_display_switch(
         s.peek_for_feedback(now_ms);
     }
     sync_hud_window(parent, ctx, false);
-    if !hud_hwnd.0.is_null() {
-        let _ = InvalidateRect(hud_hwnd, None, false);
-    }
+    request_hud_repaint(hud_hwnd);
     (ctx.callbacks.log_fn)(&format!(
         "正在切换远端显示器至 {} ({})...",
         display.detailed_menu_label(),
@@ -1350,7 +1409,7 @@ unsafe fn show_display_switcher_menu(
     };
 
     sync_hud_window(parent, ctx, false);
-    let _ = InvalidateRect(hud_hwnd, None, false);
+    request_hud_repaint(hud_hwnd);
 
     let removable_displays: Vec<HudDisplayItem> = displays_snapshot
         .iter()
@@ -1439,7 +1498,7 @@ unsafe fn show_display_switcher_menu(
                 s.peek_for_feedback(after_ms);
             }
             sync_hud_window(parent, ctx, false);
-            let _ = InvalidateRect(hud_hwnd, None, false);
+            request_hud_repaint(hud_hwnd);
             (ctx.callbacks.on_add_virtual_display)();
         }
         cmd if (HUD_MENU_REMOVE_VIRTUAL_BASE..HUD_MENU_REMOVE_VIRTUAL_MAX).contains(&cmd) => {
@@ -1450,7 +1509,7 @@ unsafe fn show_display_switcher_menu(
                     s.peek_for_feedback(after_ms);
                 }
                 sync_hud_window(parent, ctx, false);
-                let _ = InvalidateRect(hud_hwnd, None, false);
+                request_hud_repaint(hud_hwnd);
                 (ctx.callbacks.on_remove_virtual_display)(d.output_name.clone());
             }
         }
@@ -1460,11 +1519,11 @@ unsafe fn show_display_switcher_menu(
                 s.peek_for_feedback(after_ms);
             }
             sync_hud_window(parent, ctx, false);
-            let _ = InvalidateRect(hud_hwnd, None, false);
+            request_hud_repaint(hud_hwnd);
             (ctx.callbacks.on_refresh_displays)();
         }
         _ => {
-            let _ = InvalidateRect(hud_hwnd, None, false);
+            request_hud_repaint(hud_hwnd);
         }
     }
 }
@@ -1488,9 +1547,7 @@ unsafe fn trigger_privacy_toggle(parent: HWND, ctx: &mut WindowContext) {
     };
 
     sync_hud_window(parent, ctx, false);
-    if !ctx.hud_hwnd.0.is_null() {
-        let _ = InvalidateRect(ctx.hud_hwnd, None, false);
-    }
+    request_hud_repaint(ctx.hud_hwnd);
 
     match toggle_target {
         Some(enable) => {
@@ -1516,41 +1573,143 @@ unsafe fn paint_obsidian_backdrop(hwnd: HWND, status_text: &str) {
     }
     let mut rc = RECT::default();
     let _ = GetClientRect(hwnd, &mut rc);
-    // Obsidian #0B0E14 (COLORREF = 0x00BBGGRR)
-    let bg_brush = CreateSolidBrush(COLORREF(0x00140E0B));
-    let _ = FillRect(hdc, &rc, bg_brush);
+    let w = (rc.right - rc.left).max(1);
+    let h = (rc.bottom - rc.top).max(1);
+
+    let mem_dc = CreateCompatibleDC(hdc);
+    let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
+    let (target_dc, old_bmp) = if !mem_dc.is_invalid() && !mem_bmp.is_invalid() {
+        let prev = SelectObject(mem_dc, mem_bmp);
+        (mem_dc, Some(prev))
+    } else {
+        (hdc, None)
+    };
+
+    // Deep obsidian canvas #0B0D12 (COLORREF = 0x00BBGGRR)
+    let bg_brush = CreateSolidBrush(COLORREF(0x0012_0D0B));
+    let _ = FillRect(target_dc, &rc, bg_brush);
     let _ = DeleteObject(bg_brush);
 
-    if !status_text.is_empty() {
-        let font_name: Vec<u16> = "Microsoft YaHei UI\0".encode_utf16().collect();
-        let font = CreateFontW(
-            -16,
-            0,
-            0,
-            0,
-            FW_MEDIUM.0 as i32,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            5,
-            0,
-            PCWSTR(font_name.as_ptr()),
-        );
-        let old_font = SelectObject(hdc, font);
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, COLORREF(0x00C8B8A8));
-        let mut wide: Vec<u16> = status_text.encode_utf16().collect();
-        let _ = DrawTextW(
-            hdc,
-            &mut wide,
-            &mut rc,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-        );
-        SelectObject(hdc, old_font);
-        let _ = DeleteObject(font);
+    // Centered elevated glass-obsidian status card
+    let scale = crate::hud::get_window_dpi_scale(hwnd).clamp(1.0, 2.5);
+    let s = |v: i32| ((v as f32) * scale).round() as i32;
+    let card_w = s(360).min((w - s(48)).max(s(220)));
+    let card_h = s(108);
+    let cx = w / 2;
+    let cy = h / 2;
+    let card_l = cx - card_w / 2;
+    let card_t = cy - card_h / 2;
+    let card_r = card_l + card_w;
+    let card_b = card_t + card_h;
+
+    let card_brush = CreateSolidBrush(COLORREF(0x0021_1814)); // #141821
+    let card_pen = CreatePen(PS_SOLID, 1, COLORREF(0x0038_2C25)); // subtle hairline border
+    let old_b = SelectObject(target_dc, card_brush);
+    let old_p = SelectObject(target_dc, card_pen);
+    let rad = s(16);
+    let _ = RoundRect(target_dc, card_l, card_t, card_r, card_b, rad, rad);
+
+    // Subtle cobalt brand accent dot
+    let dot_sz = s(8);
+    let dot_x = cx - dot_sz / 2;
+    let dot_y = card_t + s(20);
+    let dot_brush = CreateSolidBrush(COLORREF(0x00F6_823B)); // #3B82F6 cobalt blue
+    let dot_pen = CreatePen(PS_SOLID, 1, COLORREF(0x00F6_823B));
+    SelectObject(target_dc, dot_brush);
+    SelectObject(target_dc, dot_pen);
+    let _ = Ellipse(target_dc, dot_x, dot_y, dot_x + dot_sz, dot_y + dot_sz);
+    SelectObject(target_dc, old_b);
+    SelectObject(target_dc, old_p);
+    let _ = DeleteObject(dot_brush);
+    let _ = DeleteObject(dot_pen);
+    let _ = DeleteObject(card_brush);
+    let _ = DeleteObject(card_pen);
+
+    let font_name: Vec<u16> = "Microsoft YaHei UI\0".encode_utf16().collect();
+    let title_font = CreateFontW(
+        -s(15),
+        0,
+        0,
+        0,
+        FW_SEMIBOLD.0 as i32,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        5,
+        0,
+        PCWSTR(font_name.as_ptr()),
+    );
+    let sub_font = CreateFontW(
+        -s(13),
+        0,
+        0,
+        0,
+        FW_MEDIUM.0 as i32,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        5,
+        0,
+        PCWSTR(font_name.as_ptr()),
+    );
+
+    SetBkMode(target_dc, TRANSPARENT);
+    let old_font = SelectObject(target_dc, title_font);
+    SetTextColor(target_dc, COLORREF(0x00F8_F4F1));
+    let mut title_wide: Vec<u16> = "PrismDesk".encode_utf16().collect();
+    let mut title_rc = RECT {
+        left: card_l + s(16),
+        top: card_t + s(36),
+        right: card_r - s(16),
+        bottom: card_t + s(62),
+    };
+    let _ = DrawTextW(
+        target_dc,
+        &mut title_wide,
+        &mut title_rc,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
+
+    let subtitle = if status_text.is_empty() {
+        "正在建立加密串流会话…"
+    } else {
+        status_text
+    };
+    SelectObject(target_dc, sub_font);
+    SetTextColor(target_dc, COLORREF(0x00B8_A394));
+    let mut sub_wide: Vec<u16> = subtitle.encode_utf16().collect();
+    let mut sub_rc = RECT {
+        left: card_l + s(16),
+        top: card_t + s(64),
+        right: card_r - s(16),
+        bottom: card_b - s(14),
+    };
+    let _ = DrawTextW(
+        target_dc,
+        &mut sub_wide,
+        &mut sub_rc,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
+
+    SelectObject(target_dc, old_font);
+    let _ = DeleteObject(title_font);
+    let _ = DeleteObject(sub_font);
+
+    if let Some(prev_bmp) = old_bmp {
+        let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+        SelectObject(mem_dc, prev_bmp);
+    }
+    if !mem_bmp.is_invalid() {
+        let _ = DeleteObject(mem_bmp);
+    }
+    if !mem_dc.is_invalid() {
+        let _ = DeleteDC(mem_dc);
     }
 
     let _ = EndPaint(hwnd, &ps);
@@ -1822,7 +1981,7 @@ unsafe fn show_hud_context_menu(
         .collect();
 
     sync_hud_window(parent, ctx, false);
-    let _ = InvalidateRect(hud_hwnd, None, false);
+    request_hud_repaint(hud_hwnd);
 
     let selected_cmd = if let Ok(hmenu) = CreatePopupMenu() {
         // Multi-display submenu (shown when host advertises attached outputs or virtual display support)
@@ -1999,7 +2158,7 @@ unsafe fn show_hud_context_menu(
                 s.peek_for_feedback(after_ms);
             }
             sync_hud_window(parent, ctx, false);
-            let _ = InvalidateRect(hud_hwnd, None, false);
+            request_hud_repaint(hud_hwnd);
             (ctx.callbacks.on_add_virtual_display)();
         }
         cmd if (HUD_MENU_REMOVE_VIRTUAL_BASE..HUD_MENU_REMOVE_VIRTUAL_MAX).contains(&cmd) => {
@@ -2010,7 +2169,7 @@ unsafe fn show_hud_context_menu(
                     s.peek_for_feedback(after_ms);
                 }
                 sync_hud_window(parent, ctx, false);
-                let _ = InvalidateRect(hud_hwnd, None, false);
+                request_hud_repaint(hud_hwnd);
                 (ctx.callbacks.on_remove_virtual_display)(d.output_name.clone());
             }
         }
@@ -2020,7 +2179,7 @@ unsafe fn show_hud_context_menu(
                 s.peek_for_feedback(after_ms);
             }
             sync_hud_window(parent, ctx, false);
-            let _ = InvalidateRect(hud_hwnd, None, false);
+            request_hud_repaint(hud_hwnd);
             (ctx.callbacks.on_refresh_displays)();
         }
         HUD_MENU_SAS => {
@@ -2029,7 +2188,7 @@ unsafe fn show_hud_context_menu(
                 s.peek_for_feedback(after_ms);
             }
             sync_hud_window(parent, ctx, false);
-            let _ = InvalidateRect(hud_hwnd, None, false);
+            request_hud_repaint(hud_hwnd);
             (ctx.callbacks.log_fn)("正在发送 Ctrl+Alt+Del (SAS)...");
             (ctx.callbacks.on_remote_sas)();
         }
@@ -2039,7 +2198,7 @@ unsafe fn show_hud_context_menu(
                 s.peek_for_feedback(after_ms);
             }
             sync_hud_window(parent, ctx, false);
-            let _ = InvalidateRect(hud_hwnd, None, false);
+            request_hud_repaint(hud_hwnd);
             (ctx.callbacks.log_fn)("正在发送远端锁屏指令...");
             (ctx.callbacks.on_remote_lock)();
         }
@@ -2059,7 +2218,7 @@ unsafe fn show_hud_context_menu(
                     s.peek_for_feedback(confirm_ms);
                 }
                 sync_hud_window(parent, ctx, false);
-                let _ = InvalidateRect(hud_hwnd, None, false);
+                request_hud_repaint(hud_hwnd);
                 (ctx.callbacks.log_fn)("远程关机已确认，正在发送远程关机指令...");
                 (ctx.callbacks.on_remote_shutdown)();
             }
@@ -2073,7 +2232,7 @@ unsafe fn show_hud_context_menu(
                 s.peek_for_feedback(after_ms);
             }
             sync_hud_window(parent, ctx, false);
-            let _ = InvalidateRect(hud_hwnd, None, false);
+            request_hud_repaint(hud_hwnd);
             (ctx.callbacks.on_download_copied_files)();
         }
         HUD_MENU_CLIPBOARD_SYNC => {
@@ -2084,7 +2243,7 @@ unsafe fn show_hud_context_menu(
                 s.peek_for_feedback(after_ms);
             }
             sync_hud_window(parent, ctx, false);
-            let _ = InvalidateRect(hud_hwnd, None, false);
+            request_hud_repaint(hud_hwnd);
             (ctx.callbacks.log_fn)(if next {
                 "剪贴板双向同步已开启"
             } else {
@@ -2107,7 +2266,7 @@ unsafe fn show_hud_context_menu(
                 s.peek_for_feedback(after_ms);
             }
             sync_hud_window(parent, ctx, false);
-            let _ = InvalidateRect(hud_hwnd, None, false);
+            request_hud_repaint(hud_hwnd);
             (ctx.callbacks.log_fn)(if ctx.local_ime_mode {
                 "已切换为本地输入法上屏（通过 Unicode 文本直发远端）"
             } else {
@@ -2121,7 +2280,7 @@ unsafe fn show_hud_context_menu(
                 .map(|mut s| s.toggle_pin(after_ms))
                 .unwrap_or(HudVisibilityMode::AutoHide);
             sync_hud_window(parent, ctx, false);
-            let _ = InvalidateRect(hud_hwnd, None, false);
+            request_hud_repaint(hud_hwnd);
             (ctx.callbacks.log_fn)(if new_mode == HudVisibilityMode::Pinned {
                 "顶部状态栏已固定显示"
             } else {
@@ -2139,7 +2298,7 @@ unsafe fn show_hud_context_menu(
             let _ = PostMessageW(parent, WM_CLOSE, WPARAM(0), LPARAM(0));
         }
         _ => {
-            let _ = InvalidateRect(hud_hwnd, None, false);
+            request_hud_repaint(hud_hwnd);
         }
     }
 }
@@ -2155,7 +2314,7 @@ unsafe extern "system" fn hud_wnd_proc(
     match msg {
         WM_ERASEBKGND => return LRESULT(1),
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
-        WM_PAINT => {
+        WM_PAINT | WM_APP_HUD_REPAINT => {
             if !ctx_ptr.is_null() {
                 let ctx = &mut *ctx_ptr;
                 if let Ok(state) = ctx.hud.lock() {
@@ -2209,7 +2368,10 @@ unsafe extern "system" fn hud_wnd_proc(
                         sync_hud_window(parent, ctx, false);
                     }
                 } else if hover_changed {
-                    let _ = InvalidateRect(hwnd, None, false);
+                    if let Ok(state) = ctx.hud.lock() {
+                        ctx.last_hud_paint_sig = HudPaintSignature::from_state(&state);
+                        crate::hud::paint_hud_window(hwnd, &state, ctx.dpi_scale);
+                    }
                 }
                 return LRESULT(0);
             }
@@ -2226,7 +2388,10 @@ unsafe extern "system" fn hud_wnd_proc(
                     false
                 };
                 if hover_changed {
-                    let _ = InvalidateRect(hwnd, None, false);
+                    if let Ok(state) = ctx.hud.lock() {
+                        ctx.last_hud_paint_sig = HudPaintSignature::from_state(&state);
+                        crate::hud::paint_hud_window(hwnd, &state, ctx.dpi_scale);
+                    }
                 }
                 return LRESULT(0);
             }
@@ -2624,7 +2789,9 @@ unsafe extern "system" fn stream_wnd_proc(
                     && !ctx.hud_hwnd.0.is_null()
                 {
                     ctx.last_hud_paint_sig = next_sig;
-                    let _ = InvalidateRect(ctx.hud_hwnd, None, false);
+                    if let Ok(state) = ctx.hud.lock() {
+                        crate::hud::paint_hud_window(ctx.hud_hwnd, &state, ctx.dpi_scale);
+                    }
                 }
             }
             return LRESULT(0);

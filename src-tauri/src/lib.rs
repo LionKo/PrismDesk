@@ -12,6 +12,60 @@ pub mod updater;
 use crate::models::{LogComponent, LogLevel};
 use tauri::Manager;
 
+#[cfg(windows)]
+fn apply_win11_window_chrome(window: &tauri::WebviewWindow, dark: bool) {
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: *mut std::ffi::c_void,
+            dw_attribute: u32,
+            pv_attribute: *const std::ffi::c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWCP_ROUND: u32 = 2;
+
+    if let Ok(hwnd) = window.hwnd() {
+        let raw = hwnd.0 as *mut std::ffi::c_void;
+        let dark_val: i32 = if dark { 1 } else { 0 };
+        let corner_val: u32 = DWMWCP_ROUND;
+        // COLORREF = 0x00BBGGRR: subtle hairline window border matching Light/Dark canvas
+        let border_color: u32 = if dark { 0x0033_2823 } else { 0x00E4_DCE0 };
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                raw,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&dark_val as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                raw,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&corner_val as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                raw,
+                DWMWA_BORDER_COLOR,
+                (&border_color as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_win11_window_chrome(_window: &tauri::WebviewWindow, _dark: bool) {}
+
+#[tauri::command]
+fn sync_window_theme(window: tauri::WebviewWindow, dark: bool) {
+    apply_win11_window_chrome(&window, dark);
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let start_minimized = std::env::args().any(|arg| arg == "--minimized");
@@ -182,14 +236,15 @@ pub fn run() {
                     });
             }
 
-            if start_minimized {
-                if let Some(window) = app.get_webview_window("main") {
+            if let Some(window) = app.get_webview_window("main") {
+                apply_win11_window_chrome(&window, false);
+                if start_minimized {
                     let _ = window.hide();
+                } else {
+                    let _ = window.unminimize();
+                    let _ = window.show();
+                    let _ = window.set_focus();
                 }
-            } else if let Some(window) = app.get_webview_window("main") {
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
             }
             Ok(())
         })
@@ -241,6 +296,7 @@ pub fn run() {
             logger::get_unified_logs,
             logger::export_unified_logs,
             tray::hide_to_tray,
+            sync_window_theme,
             updater::get_app_version_info,
             updater::check_for_updates,
             updater::download_update,

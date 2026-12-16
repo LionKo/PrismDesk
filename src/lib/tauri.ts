@@ -1676,3 +1676,12 @@ export async function openReleasePage(url?: string | null): Promise<boolean> {
   }
   return invoke<boolean>("open_release_page", { url: url ?? null });
 }
+
+export async function syncWindowTheme(dark: boolean): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke("sync_window_theme", { dark });
+  } catch {
+    // non-fatal on unsupported platforms
+  }
+}

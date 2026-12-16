@@ -87,14 +87,14 @@ export const IncomingPairModal: React.FC<IncomingPairModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/40 p-4 backdrop-blur-[2px] dark:bg-black/65"
+      className="pd-modal-backdrop"
       onClick={onClose}
       role="dialog"
       aria-modal="true"
       aria-labelledby="incoming-pair-title"
     >
       <div
-        className="w-full max-w-md overflow-hidden rounded-xl border border-slate-900/[0.07] bg-white shadow-modal dark:border-white/[0.07] dark:bg-[#161922]"
+        className="pd-modal-shell w-full max-w-md"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}

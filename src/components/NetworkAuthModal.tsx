@@ -337,7 +337,7 @@ export const NetworkAuthModal: React.FC<NetworkAuthModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/40 p-4 backdrop-blur-[2px] dark:bg-black/65"
+      className="pd-modal-backdrop"
       onClick={() => {
         if (!busy) onClose();
       }}
@@ -346,7 +346,7 @@ export const NetworkAuthModal: React.FC<NetworkAuthModalProps> = ({
       aria-labelledby="network-auth-modal-title"
     >
       <div
-        className="w-full max-w-xl overflow-hidden rounded-xl border border-slate-900/[0.07] bg-white shadow-modal dark:border-white/[0.07] dark:bg-[#161922]"
+        className="pd-modal-shell w-full max-w-xl"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -378,9 +378,9 @@ export const NetworkAuthModal: React.FC<NetworkAuthModalProps> = ({
                   key={t.id}
                   type="button"
                   onClick={() => setSelectedTab(t.id)}
-                  className={`flex items-center justify-center gap-1.5 rounded-md px-2 py-1.5 text-xs font-medium transition ${
+                  className={`flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium transition-all ${
                     selected
-                      ? "bg-white text-slate-900 shadow-sm dark:bg-[#232836] dark:text-slate-100 dark:shadow-none"
+                      ? "bg-white text-slate-900 shadow-sm dark:bg-[#202635] dark:text-slate-100 dark:shadow-none"
                       : "text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
                   }`}
                 >

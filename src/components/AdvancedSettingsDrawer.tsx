@@ -144,14 +144,14 @@ export const AdvancedSettingsDrawer: React.FC<AdvancedSettingsDrawerProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex justify-end bg-slate-950/35 backdrop-blur-[2px] dark:bg-black/60"
+      className="pd-drawer-backdrop"
       onClick={onClose}
       role="dialog"
       aria-modal="true"
       aria-labelledby="advanced-drawer-title"
     >
       <aside
-        className="flex h-full w-full max-w-[460px] flex-col border-l border-slate-900/[0.07] bg-white shadow-modal dark:border-white/[0.07] dark:bg-[#161922]"
+        className="pd-drawer-shell"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}

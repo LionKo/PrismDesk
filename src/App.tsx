@@ -65,10 +65,12 @@ import {
   subscribeDisplayProfileChanged,
   subscribeTrayQuickConnect,
   subscribeUpdateDownloadProgress,
+  syncWindowTheme,
   updateAppConfig,
   updateHostPrivacyPolicy,
 } from "./lib/tauri";
 import { Sidebar, type NavTab, type ThemeMode } from "./components/Sidebar";
+import { TitleBar } from "./components/TitleBar";
 import { DevicesView } from "./components/DevicesView";
 import { HostView } from "./components/HostView";
 import { DiagnosticsView } from "./components/DiagnosticsView";
@@ -280,14 +282,16 @@ export function App() {
     useState<SettingsSubTab>("general");
   const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
 
-  // Sync theme with <html class="dark"> & localStorage
+  // Sync theme with <html class="dark">, Win11 DWM chrome & localStorage
   useEffect(() => {
     const root = document.documentElement;
-    if (theme === "dark") {
+    const isDark = theme === "dark";
+    if (isDark) {
       root.classList.add("dark");
     } else {
       root.classList.remove("dark");
     }
+    void syncWindowTheme(isDark);
     try {
       localStorage.setItem("prismdesk-theme", theme);
     } catch {
@@ -1608,7 +1612,7 @@ export function App() {
   const isDemoMode = !isTauriRuntime();
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[#F7F8FA] text-slate-900 dark:bg-[#0D0F14] dark:text-slate-100">
+    <div className="flex h-screen w-screen overflow-hidden bg-[#F6F7F9] text-slate-900 dark:bg-[#0B0D12] dark:text-slate-100">
       {/* Left Sidebar Rail */}
       <Sidebar
         activeTab={activeTab}
@@ -1636,11 +1640,16 @@ export function App() {
 
       {/* Main Content Workspace */}
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        <div className="flex-1 overflow-y-auto px-7 py-6">
+        <TitleBar
+          activeSessions={activeSessions}
+          sessionTelemetry={sessionTelemetry}
+          onFocusDevices={() => setActiveTab("devices")}
+        />
+        <div className="flex-1 overflow-y-auto px-8 py-6">
           <div className="mx-auto max-w-[1040px] space-y-5">
             {/* Global Incoming Pair Request Banner (non-intrusive, visible from any tab) */}
             {pendingPairs.length > 0 && activeTab !== "host" && (
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/20 bg-amber-500/[0.07] px-3.5 py-2 dark:border-amber-400/20 dark:bg-amber-500/10">
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/20 bg-amber-500/[0.07] px-4 py-2.5 dark:border-amber-400/20 dark:bg-amber-500/10">
                 <div className="flex flex-wrap items-center gap-2 text-xs">
                   <KeyRound className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
                   <span className="font-medium text-amber-900 dark:text-amber-200">
@@ -1966,9 +1975,9 @@ export function App() {
       {powerUndoToast && (
         <div
           role="alert"
-          className="fixed right-5 bottom-5 z-50 flex items-center gap-3 rounded-xl border border-rose-500/20 bg-white px-4 py-3 shadow-popover dark:border-rose-500/30 dark:bg-[#161922]"
+          className="fixed right-5 bottom-5 z-50 flex items-center gap-3 rounded-2xl border border-rose-500/25 bg-white/95 px-4 py-3 shadow-popover backdrop-blur-xl animate-pd-toast-in dark:border-rose-500/30 dark:bg-[#141821]/95 dark:shadow-popover-dark"
         >
-          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-rose-500/10 text-rose-600 dark:bg-rose-500/15 dark:text-rose-400">
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-rose-500/10 text-rose-600 dark:bg-rose-500/15 dark:text-rose-400">
             {powerUndoToast.action === "shutdown" ? (
               <Power className="h-4 w-4" />
             ) : (
@@ -1993,7 +2002,7 @@ export function App() {
             type="button"
             disabled={powerUndoToast.cancelling}
             onClick={handleCancelScheduledPower}
-            className="ml-1 inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-rose-700 disabled:opacity-60"
+            className="ml-1 inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-rose-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-rose-700 active:scale-[0.985] disabled:opacity-60"
           >
             {powerUndoToast.cancelling ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -2007,24 +2016,51 @@ export function App() {
         </div>
       )}
 
-      {/* Subtle Toast Notification */}
+      {/* Install Update Confirmation Dialog */}
       {installChoice !== null && (
-        <div className="fixed inset-0 z-[200] flex items-center justify-center bg-black/45 p-5"
-          onKeyDown={(e) => { if (e.key === "Escape") setInstallChoice(null); }}>
-          <section role="alertdialog" aria-modal="true" aria-labelledby="install-title"
-            className="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl dark:bg-slate-900">
-            <h2 id="install-title" className="text-base font-semibold">安装更新会暂时断开远程连接</h2>
-            <p className="mt-3 text-sm leading-6 text-slate-600 dark:text-slate-300">
+        <div
+          className="pd-modal-backdrop z-[200]"
+          onClick={() => setInstallChoice(null)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") setInstallChoice(null);
+          }}
+        >
+          <section
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="install-title"
+            onClick={(e) => e.stopPropagation()}
+            className="pd-modal-shell w-full max-w-md p-6"
+          >
+            <h2
+              id="install-title"
+              className="text-[15px] font-semibold tracking-[-0.015em] text-slate-900 dark:text-slate-100"
+            >
+              安装更新会暂时断开远程连接
+            </h2>
+            <p className="mt-2.5 text-[13px] leading-6 text-slate-600 dark:text-slate-300">
               请先保存工作。安装时 PrismDesk 会关闭并重启远程服务。
               {installChoice && hostStatus?.run_mode === "windows_service_worker"
                 ? "系统服务将验证官方签名。支持此功能的控制端会等待最多两分钟，确认新版本上线后尝试重连。"
                 : "Windows 可能要求本机管理员确认。若无人能在这台电脑上确认，建议稍后安装。安装后请手动重连。"}
             </p>
-            <div className="mt-5 flex justify-end gap-3 text-sm">
-              <button type="button" autoFocus onClick={() => setInstallChoice(null)}
-                className="rounded-lg border border-slate-300 px-4 py-2">稍后安装</button>
-              <button type="button" className="rounded-lg bg-blue-600 px-4 py-2 text-white"
-                onClick={() => { setInstallChoice(null); void handleInstallUpdate(installChoice); }}>
+            <div className="mt-5 flex justify-end gap-2.5 text-xs">
+              <button
+                type="button"
+                autoFocus
+                onClick={() => setInstallChoice(null)}
+                className="pd-btn-secondary h-8 px-3.5"
+              >
+                稍后安装
+              </button>
+              <button
+                type="button"
+                className="pd-btn-primary h-8 px-3.5"
+                onClick={() => {
+                  setInstallChoice(null);
+                  void handleInstallUpdate(installChoice);
+                }}
+              >
                 确认安装
               </button>
             </div>
@@ -2032,23 +2068,33 @@ export function App() {
         </div>
       )}
       {updateResume && (
-        <div role="status" className="fixed inset-x-0 bottom-6 z-[120] mx-auto flex w-fit max-w-[90vw] items-center gap-4 rounded-xl bg-slate-900 px-5 py-3 text-sm text-white shadow-xl">
-          <Loader2 className="h-4 w-4 animate-spin" />
+        <div
+          role="status"
+          className="fixed inset-x-0 bottom-6 z-[120] mx-auto flex w-fit max-w-[90vw] items-center gap-4 rounded-2xl border border-white/10 bg-[#141821]/95 px-5 py-3 text-xs text-white shadow-modal backdrop-blur-xl animate-pd-toast-in"
+        >
+          <Loader2 className="h-4 w-4 animate-spin text-blue-400" />
           <span>{updateResume}</span>
-          <button className="whitespace-nowrap font-semibold text-blue-300"
-            onClick={() => { void invoke("cancel_update_reconnect"); setUpdateResume(""); }}>取消重连</button>
+          <button
+            className="whitespace-nowrap font-semibold text-blue-400 transition hover:text-blue-300"
+            onClick={() => {
+              void invoke("cancel_update_reconnect");
+              setUpdateResume("");
+            }}
+          >
+            取消重连
+          </button>
         </div>
       )}
 
       {toast && !powerUndoToast && (
         <div
           role="status"
-          className={`fixed right-5 bottom-5 z-50 flex max-w-md items-center gap-2.5 rounded-xl border bg-white px-4 py-2.5 text-xs text-slate-800 shadow-popover dark:bg-[#161922] dark:text-slate-100 ${
+          className={`fixed right-5 bottom-5 z-50 flex max-w-md items-center gap-2.5 rounded-2xl border bg-white/95 px-4 py-2.5 text-xs text-slate-800 shadow-popover backdrop-blur-xl animate-pd-toast-in dark:bg-[#141821]/95 dark:text-slate-100 dark:shadow-popover-dark ${
             toast.kind === "error"
               ? "border-rose-500/25 dark:border-rose-500/35"
               : toast.kind === "success"
                 ? "border-emerald-500/25 dark:border-emerald-500/35"
-                : "border-slate-900/[0.08] dark:border-white/[0.08]"
+                : "border-slate-900/[0.08] dark:border-white/[0.085]"
           }`}
         >
           <span
@@ -2065,7 +2111,7 @@ export function App() {
             type="button"
             onClick={() => setToast(null)}
             aria-label="关闭提示"
-            className="ml-1 rounded p-0.5 text-slate-400 transition hover:text-slate-700 dark:hover:text-slate-200"
+            className="ml-1 rounded-md p-0.5 text-slate-400 transition hover:text-slate-700 dark:hover:text-slate-200"
           >
             <X className="h-3.5 w-3.5" />
           </button>

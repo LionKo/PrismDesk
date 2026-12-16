@@ -13,14 +13,19 @@
 //!   System Key capture toggle, and Disconnect.
 
 #[cfg(windows)]
-use windows::Win32::Foundation::{COLORREF, HWND, RECT};
+use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 #[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
-    CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint,
-    FillRect, GetDC, GetDeviceCaps, LineTo, MoveToEx, ReleaseDC, RoundRect, SelectObject,
-    SetBkMode, SetTextColor, SetWindowRgn, DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER,
-    FW_MEDIUM, FW_SEMIBOLD, LOGPIXELSX, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW, GetDC,
+    GetDeviceCaps, ReleaseDC, SelectObject, SetBkMode, SetTextColor, ValidateRect, AC_SRC_ALPHA,
+    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, DT_CENTER,
+    DT_LEFT, DT_SINGLELINE, DT_VCENTER, FW_MEDIUM, FW_SEMIBOLD, HDC, HFONT, LOGPIXELSX,
+    TRANSPARENT,
+};
+#[cfg(windows)]
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowLongPtrW, GetWindowRect, SetWindowLongPtrW, UpdateLayeredWindow, GWL_EXSTYLE,
+    ULW_ALPHA, WS_EX_LAYERED,
 };
 
 /// Duration the HUD stays expanded right after connecting before collapsing to pull-tab.
@@ -909,168 +914,474 @@ pub unsafe fn get_window_dpi_scale(hwnd: HWND) -> f32 {
     }
 }
 
-/// Applies a crisp rounded clipping region to the HUD child window so zero square corners
-/// bleed over the remote video frame.
+/// Enables per-pixel alpha layered compositing (`WS_EX_LAYERED`) on the HUD popup window so DWM
+/// renders true anti-aliased glass pill corners without jagged 1-bit `SetWindowRgn` clipping.
 #[cfg(windows)]
 pub unsafe fn apply_hud_window_region(
     hud_hwnd: HWND,
-    width: i32,
-    height: i32,
-    visual: HudVisualState,
-    scale: f32,
+    _width: i32,
+    _height: i32,
+    _visual: HudVisualState,
+    _scale: f32,
 ) {
-    if hud_hwnd.0.is_null() || width <= 0 || height <= 0 {
+    if hud_hwnd.0.is_null() {
         return;
     }
-    let radius = match visual {
-        HudVisualState::Expanded => scale_px(14, scale),
-        HudVisualState::CollapsedTab => scale_px(7, scale),
-    };
-    let rgn = match visual {
-        // Flush top edge for the collapsed pull-tab: extend top slightly negative so only bottom corners round.
-        HudVisualState::CollapsedTab => {
-            CreateRoundRectRgn(0, -radius, width + 1, height + 1, radius, radius)
+    let ex = GetWindowLongPtrW(hud_hwnd, GWL_EXSTYLE);
+    if (ex & (WS_EX_LAYERED.0 as isize)) == 0 {
+        SetWindowLongPtrW(hud_hwnd, GWL_EXSTYLE, ex | (WS_EX_LAYERED.0 as isize));
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Rgba {
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+}
+
+impl Rgba {
+    const fn new(r: u8, g: u8, b: u8, a: f32) -> Self {
+        Self {
+            r: r as f32,
+            g: g as f32,
+            b: b as f32,
+            a,
         }
-        HudVisualState::Expanded => CreateRoundRectRgn(0, 0, width + 1, height + 1, radius, radius),
-    };
-    if !rgn.is_invalid() {
-        // SetWindowRgn takes ownership of `rgn` when it returns non-zero.
-        if SetWindowRgn(hud_hwnd, rgn, true) == 0 {
-            let _ = DeleteObject(rgn);
+    }
+
+    fn lerp(self, other: Self, t: f32) -> Self {
+        let t = t.clamp(0.0, 1.0);
+        Self {
+            r: self.r + (other.r - self.r) * t,
+            g: self.g + (other.g - self.g) * t,
+            b: self.b + (other.b - self.b) * t,
+            a: self.a + (other.a - self.a) * t,
         }
     }
 }
 
-#[cfg(windows)]
-fn latency_dot_color(level: LatencyLevel) -> COLORREF {
-    // COLORREF is 0x00BBGGRR
+fn latency_rgba(level: LatencyLevel) -> Rgba {
     match level {
-        LatencyLevel::Good => COLORREF(0x005EC522),     // #22C55E Emerald green (<25ms)
-        LatencyLevel::Moderate => COLORREF(0x000B9EF5), // #F59E0B Amber (<60ms)
-        LatencyLevel::Poor => COLORREF(0x004444EF),     // #EF4444 Red (>=60ms)
-        LatencyLevel::Unknown => COLORREF(0x008B7464),  // #64748B Slate neutral
+        LatencyLevel::Good => Rgba::new(52, 211, 153, 1.0),     // #34D399 emerald
+        LatencyLevel::Moderate => Rgba::new(251, 191, 36, 1.0), // #FBBF24 amber
+        LatencyLevel::Poor => Rgba::new(251, 113, 133, 1.0),    // #FB7185 rose
+        LatencyLevel::Unknown => Rgba::new(148, 163, 184, 0.8), // #94A3B8 slate
+    }
+}
+
+/// Premultiplied 32-bit BGRA surface for sub-pixel anti-aliased HUD rendering.
+struct AaCanvas {
+    w: i32,
+    h: i32,
+    pixels: Vec<u32>,
+}
+
+impl AaCanvas {
+    fn new(w: i32, h: i32) -> Self {
+        Self {
+            w,
+            h,
+            pixels: vec![0u32; (w.max(1) as usize) * (h.max(1) as usize)],
+        }
+    }
+
+    #[inline]
+    fn blend_pixel(&mut self, x: i32, y: i32, col: Rgba, cov: f32) {
+        let sa = (col.a * cov).clamp(0.0, 1.0);
+        if sa <= 0.001 || x < 0 || y < 0 || x >= self.w || y >= self.h {
+            return;
+        }
+        let idx = (y as usize) * (self.w as usize) + (x as usize);
+        let dst = self.pixels[idx];
+        let da = ((dst >> 24) & 0xFF) as f32 / 255.0;
+        let dr = ((dst >> 16) & 0xFF) as f32;
+        let dg = ((dst >> 8) & 0xFF) as f32;
+        let db = (dst & 0xFF) as f32;
+
+        let inv_sa = 1.0 - sa;
+        let out_a = (sa + da * inv_sa).clamp(0.0, 1.0);
+        let out_r = (col.r * sa + dr * inv_sa).clamp(0.0, 255.0);
+        let out_g = (col.g * sa + dg * inv_sa).clamp(0.0, 255.0);
+        let out_b = (col.b * sa + db * inv_sa).clamp(0.0, 255.0);
+
+        self.pixels[idx] = ((out_a * 255.0).round() as u32) << 24
+            | ((out_r.round() as u32) << 16)
+            | ((out_g.round() as u32) << 8)
+            | (out_b.round() as u32);
+    }
+
+    /// Signed distance to an axis-aligned rounded box `[x0, x1] x [y0, y1]` with corner radius `r`.
+    #[inline]
+    fn sdf_round_rect(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> f32 {
+        let cx = (x0 + x1) * 0.5;
+        let cy = (y0 + y1) * 0.5;
+        let hx = ((x1 - x0) * 0.5).max(0.0);
+        let hy = ((y1 - y0) * 0.5).max(0.0);
+        let rr = r.min(hx).min(hy).max(0.0);
+        let qx = (px - cx).abs() - (hx - rr);
+        let qy = (py - cy).abs() - (hy - rr);
+        let ox = qx.max(0.0);
+        let oy = qy.max(0.0);
+        (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - rr
+    }
+
+    fn fill_and_stroke_round_rect(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        r: f32,
+        fill_top: Rgba,
+        fill_bottom: Rgba,
+        border_top: Option<Rgba>,
+        border_bottom: Option<Rgba>,
+        border_w: f32,
+    ) {
+        let min_x = (x0.floor() as i32 - 1).max(0);
+        let max_x = (x1.ceil() as i32 + 1).min(self.w - 1);
+        let min_y = (y0.floor() as i32 - 1).max(0);
+        let max_y = (y1.ceil() as i32 + 1).min(self.h - 1);
+        let span_y = (y1 - y0).max(1.0);
+
+        for y in min_y..=max_y {
+            let py = y as f32 + 0.5;
+            let ty = ((py - y0) / span_y).clamp(0.0, 1.0);
+            let fill = fill_top.lerp(fill_bottom, ty);
+            let stroke = match (border_top, border_bottom) {
+                (Some(bt), Some(bb)) => Some(bt.lerp(bb, ty)),
+                (Some(bt), None) => Some(bt),
+                _ => None,
+            };
+            for x in min_x..=max_x {
+                let px = x as f32 + 0.5;
+                let d = Self::sdf_round_rect(px, py, x0, y0, x1, y1, r);
+                let fill_cov = (0.5 - d).clamp(0.0, 1.0);
+                if fill_cov > 0.0 {
+                    self.blend_pixel(x, y, fill, fill_cov);
+                    if let Some(sc) = stroke {
+                        // Crisp interior hairline border between [d = -border_w, d = 0]
+                        let inner_cov = (0.5 - (d + border_w)).clamp(0.0, 1.0);
+                        let ring_cov = (fill_cov - inner_cov).clamp(0.0, 1.0);
+                        if ring_cov > 0.0 {
+                            self.blend_pixel(x, y, sc, ring_cov);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, col: Rgba) {
+        let min_x = ((cx - radius).floor() as i32 - 1).max(0);
+        let max_x = ((cx + radius).ceil() as i32 + 1).min(self.w - 1);
+        let min_y = ((cy - radius).floor() as i32 - 1).max(0);
+        let max_y = ((cy + radius).ceil() as i32 + 1).min(self.h - 1);
+        for y in min_y..=max_y {
+            let dy = (y as f32 + 0.5) - cy;
+            for x in min_x..=max_x {
+                let dx = (x as f32 + 0.5) - cx;
+                let d = (dx * dx + dy * dy).sqrt() - radius;
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_pixel(x, y, col, cov);
+                }
+            }
+        }
+    }
+
+    fn draw_glow_dot(&mut self, cx: f32, cy: f32, radius: f32, col: Rgba) {
+        let halo_r = radius + 2.4;
+        let min_x = ((cx - halo_r).floor() as i32 - 1).max(0);
+        let max_x = ((cx + halo_r).ceil() as i32 + 1).min(self.w - 1);
+        let min_y = ((cy - halo_r).floor() as i32 - 1).max(0);
+        let max_y = ((cy + halo_r).ceil() as i32 + 1).min(self.h - 1);
+        for y in min_y..=max_y {
+            let dy = (y as f32 + 0.5) - cy;
+            for x in min_x..=max_x {
+                let dx = (x as f32 + 0.5) - cx;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist < halo_r {
+                    let t = (1.0 - (dist / halo_r)).clamp(0.0, 1.0);
+                    let halo = Rgba {
+                        a: col.a * 0.28 * t * t,
+                        ..col
+                    };
+                    self.blend_pixel(x, y, halo, 1.0);
+                }
+            }
+        }
+        self.fill_circle(cx, cy, radius, col);
+    }
+
+    fn draw_vertical_divider(&mut self, x: i32, y0: i32, y1: i32, col: Rgba) {
+        if x < 0 || x >= self.w {
+            return;
+        }
+        let ys = y0.max(0);
+        let ye = y1.min(self.h - 1);
+        for y in ys..=ye {
+            self.blend_pixel(x, y, col, 1.0);
+        }
+    }
+}
+
+/// Renders anti-aliased grayscale text via a temporary GDI 32-bit DIB mask and alpha-composites
+/// it cleanly onto `canvas` with zero ClearType subpixel fringes or black-alpha corruption.
+#[cfg(windows)]
+unsafe fn draw_aa_text(
+    canvas: &mut AaCanvas,
+    mask_dc: HDC,
+    mask_bits: *mut u32,
+    mask_w: i32,
+    mask_h: i32,
+    font: HFONT,
+    text: &str,
+    rect: RECT,
+    flags: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT,
+    col: Rgba,
+) {
+    if text.is_empty() || mask_bits.is_null() {
+        return;
+    }
+    let rx0 = rect.left.max(0).min(mask_w);
+    let ry0 = rect.top.max(0).min(mask_h);
+    let rx1 = rect.right.max(rx0).min(mask_w);
+    let ry1 = rect.bottom.max(ry0).min(mask_h);
+    if rx1 <= rx0 || ry1 <= ry0 {
+        return;
+    }
+
+    // Clear only the bounding rect in the grayscale mask buffer
+    for y in ry0..ry1 {
+        let row = mask_bits.add((y as usize) * (mask_w as usize) + (rx0 as usize));
+        std::ptr::write_bytes(row, 0, (rx1 - rx0) as usize);
+    }
+
+    let prev_font = SelectObject(mask_dc, font);
+    SetBkMode(mask_dc, TRANSPARENT);
+    SetTextColor(mask_dc, COLORREF(0x00FF_FFFF));
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    let mut draw_rc = rect;
+    DrawTextW(mask_dc, &mut wide, &mut draw_rc, flags);
+    SelectObject(mask_dc, prev_font);
+
+    // Composite grayscale mask onto premultiplied BGRA canvas with subtle dark-surface gamma lift
+    for y in ry0..ry1 {
+        let row_off = (y as usize) * (mask_w as usize);
+        for x in rx0..rx1 {
+            let px = *mask_bits.add(row_off + (x as usize));
+            let g = ((px >> 8) & 0xFF) as f32 / 255.0;
+            if g > 0.004 {
+                let cov = g.powf(0.84);
+                canvas.blend_pixel(x, y, col, cov);
+            }
+        }
     }
 }
 
 /// Paints the top-center frosted-obsidian HUD (either Expanded pill or Collapsed pull-tab)
-/// using flicker-free double-buffered GDI drawing.
+/// using per-pixel anti-aliased alpha compositing via `UpdateLayeredWindow`.
 #[cfg(windows)]
 pub unsafe fn paint_hud_window(hwnd: HWND, state: &HudState, scale: f32) {
-    let mut ps = PAINTSTRUCT::default();
-    let hdc = BeginPaint(hwnd, &mut ps);
-    if hdc.is_invalid() {
+    if hwnd.0.is_null() {
         return;
     }
+    // Clear any pending WM_PAINT update region immediately
+    let _ = ValidateRect(hwnd, None);
 
-    let mut rc = RECT::default();
-    let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
-    let w = (rc.right - rc.left).max(1);
-    let h = (rc.bottom - rc.top).max(1);
+    // Ensure WS_EX_LAYERED is active before calling UpdateLayeredWindow
+    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if (ex & (WS_EX_LAYERED.0 as isize)) == 0 {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | (WS_EX_LAYERED.0 as isize));
+    }
 
-    // Double-buffered offscreen DC to eliminate any repaint flicker
-    let mem_dc = CreateCompatibleDC(hdc);
-    let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
-    let (target_dc, old_bmp) = if !mem_dc.is_invalid() && !mem_bmp.is_invalid() {
-        let prev = SelectObject(mem_dc, mem_bmp);
-        (mem_dc, Some(prev))
-    } else {
-        (hdc, None)
+    let mut wr = RECT::default();
+    if GetWindowRect(hwnd, &mut wr).is_err() {
+        return;
+    }
+    let w = (wr.right - wr.left).max(1);
+    let h = (wr.bottom - wr.top).max(1);
+
+    let mut canvas = AaCanvas::new(w, h);
+
+    let screen_dc = GetDC(HWND(std::ptr::null_mut()));
+    if screen_dc.is_invalid() {
+        return;
+    }
+    let mem_dc = CreateCompatibleDC(screen_dc);
+    let mask_dc = CreateCompatibleDC(screen_dc);
+
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h, // top-down DIB
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
     };
 
-    match state.visual_state() {
-        HudVisualState::CollapsedTab => {
-            paint_collapsed_tab(target_dc, w, h, state, scale);
+    let mut out_bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+    let out_bmp = CreateDIBSection(
+        screen_dc,
+        &bmi,
+        DIB_RGB_COLORS,
+        &mut out_bits_ptr,
+        None,
+        0,
+    );
+    let mut mask_bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+    let mask_bmp = CreateDIBSection(
+        screen_dc,
+        &bmi,
+        DIB_RGB_COLORS,
+        &mut mask_bits_ptr,
+        None,
+        0,
+    );
+
+    if let (Ok(out_bmp), Ok(mask_bmp)) = (out_bmp, mask_bmp) {
+        if !mem_dc.is_invalid()
+            && !mask_dc.is_invalid()
+            && !out_bits_ptr.is_null()
+            && !mask_bits_ptr.is_null()
+        {
+            let old_out = SelectObject(mem_dc, out_bmp);
+            let old_mask = SelectObject(mask_dc, mask_bmp);
+
+            match state.visual_state() {
+                HudVisualState::CollapsedTab => {
+                    paint_collapsed_tab_aa(&mut canvas, w, h, state, scale);
+                }
+                HudVisualState::Expanded => {
+                    paint_expanded_pill_aa(
+                        &mut canvas,
+                        mask_dc,
+                        mask_bits_ptr as *mut u32,
+                        w,
+                        h,
+                        state,
+                        scale,
+                    );
+                }
+            }
+
+            std::ptr::copy_nonoverlapping(
+                canvas.pixels.as_ptr(),
+                out_bits_ptr as *mut u32,
+                canvas.pixels.len(),
+            );
+
+            let pt_dst = POINT {
+                x: wr.left,
+                y: wr.top,
+            };
+            let pt_src = POINT { x: 0, y: 0 };
+            let sz = SIZE { cx: w, cy: h };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+
+            let _ = UpdateLayeredWindow(
+                hwnd,
+                screen_dc,
+                Some(&pt_dst),
+                Some(&sz),
+                mem_dc,
+                Some(&pt_src),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+
+            SelectObject(mem_dc, old_out);
+            SelectObject(mask_dc, old_mask);
         }
-        HudVisualState::Expanded => {
-            paint_expanded_pill(target_dc, w, h, state, scale);
-        }
+        let _ = DeleteObject(out_bmp);
+        let _ = DeleteObject(mask_bmp);
     }
 
-    if let Some(prev_bmp) = old_bmp {
-        let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
-        SelectObject(mem_dc, prev_bmp);
-    }
-    if !mem_bmp.is_invalid() {
-        let _ = DeleteObject(mem_bmp);
+    if !mask_dc.is_invalid() {
+        let _ = DeleteDC(mask_dc);
     }
     if !mem_dc.is_invalid() {
         let _ = DeleteDC(mem_dc);
     }
-
-    let _ = EndPaint(hwnd, &ps);
+    let _ = ReleaseDC(HWND(std::ptr::null_mut()), screen_dc);
 }
 
 #[cfg(windows)]
-unsafe fn paint_collapsed_tab(
-    hdc: windows::Win32::Graphics::Gdi::HDC,
+fn paint_collapsed_tab_aa(
+    canvas: &mut AaCanvas,
     w: i32,
     h: i32,
     state: &HudState,
     scale: f32,
 ) {
     let s = scale.clamp(1.0, 2.5);
-    let bg_color = COLORREF(0x001B140F); // #0F141B frosted obsidian
-    let border_color = COLORREF(0x004A3B2E); // subtle hairline slate
-    let grip_color = latency_dot_color(state.latency_level());
+    let r = (scale_px(7, s) as f32).min(h as f32);
 
-    let rc = RECT {
-        left: 0,
-        top: 0,
-        right: w,
-        bottom: h,
-    };
-    let bg_brush = CreateSolidBrush(bg_color);
-    let _ = FillRect(hdc, &rc, bg_brush);
-
-    let radius = scale_px(7, s);
-    let border_pen = CreatePen(PS_SOLID, 1, border_color);
-    let old_brush = SelectObject(hdc, bg_brush);
-    let old_pen = SelectObject(hdc, border_pen);
-    let _ = RoundRect(hdc, 0, -radius, w, h, radius, radius);
+    // Flush top edge: start slightly negative so only the bottom corners smoothly curve
+    canvas.fill_and_stroke_round_rect(
+        0.5,
+        -r,
+        w as f32 - 0.5,
+        h as f32 - 0.5,
+        r,
+        Rgba::new(15, 19, 28, 0.86),
+        Rgba::new(11, 14, 21, 0.90),
+        Some(Rgba::new(255, 255, 255, 0.08)),
+        Some(Rgba::new(255, 255, 255, 0.16)),
+        1.0,
+    );
 
     // Centered sleek handle grip tinted with live latency color
-    let grip_w = scale_px(22, s).min((w - 12).max(12));
-    let grip_h = scale_px(2, s).max(2);
-    let gx0 = (w - grip_w) / 2;
-    let gy0 = (h - grip_h) / 2;
-    let grip_brush = CreateSolidBrush(grip_color);
-    let grip_pen = CreatePen(PS_SOLID, 1, grip_color);
-    SelectObject(hdc, grip_brush);
-    SelectObject(hdc, grip_pen);
-    let _ = RoundRect(hdc, gx0, gy0, gx0 + grip_w, gy0 + grip_h, 2, 2);
+    let grip_w = (scale_px(22, s).min((w - 14).max(12))) as f32;
+    let grip_h = (2.2 * s).clamp(2.0, 4.0);
+    let gx0 = (w as f32 - grip_w) * 0.5;
+    let gy0 = (h as f32 - grip_h) * 0.5;
+    let grip_col = latency_rgba(state.latency_level());
+    canvas.fill_and_stroke_round_rect(
+        gx0,
+        gy0,
+        gx0 + grip_w,
+        gy0 + grip_h,
+        grip_h * 0.5,
+        grip_col,
+        grip_col,
+        None,
+        None,
+        0.0,
+    );
 
     // Subtle side indicator dot on collapsed tab: Cyan = Virtual Display, Amber = Physical Display
     if let Some(active_disp) = state.active_display() {
         let disp_col = if active_disp.is_virtual {
-            COLORREF(0x00EED322) // #22D3EE cyan for virtual display
+            Rgba::new(34, 211, 238, 0.95)
         } else {
-            COLORREF(0x000B9EF5) // #F59E0B amber for physical display
+            Rgba::new(251, 191, 36, 0.95)
         };
-        let d_size = scale_px(3, s).max(3);
-        let dx = (gx0 - d_size - scale_px(4, s)).max(scale_px(4, s));
-        let dy = (h - d_size) / 2;
-        let d_brush = CreateSolidBrush(disp_col);
-        let d_pen = CreatePen(PS_SOLID, 1, disp_col);
-        SelectObject(hdc, d_brush);
-        SelectObject(hdc, d_pen);
-        let _ = Ellipse(hdc, dx, dy, dx + d_size, dy + d_size);
-        SelectObject(hdc, old_brush);
-        SelectObject(hdc, old_pen);
-        let _ = DeleteObject(d_brush);
-        let _ = DeleteObject(d_pen);
-    } else {
-        SelectObject(hdc, old_brush);
-        SelectObject(hdc, old_pen);
+        let d_rad = (1.6 * s).clamp(1.4, 3.0);
+        let cx = (gx0 - d_rad - 4.0 * s).max(5.0 * s);
+        let cy = h as f32 * 0.5;
+        canvas.fill_circle(cx, cy, d_rad, disp_col);
     }
-    let _ = DeleteObject(grip_brush);
-    let _ = DeleteObject(grip_pen);
-    let _ = DeleteObject(border_pen);
-    let _ = DeleteObject(bg_brush);
 }
 
 #[cfg(windows)]
-unsafe fn paint_expanded_pill(
-    hdc: windows::Win32::Graphics::Gdi::HDC,
+unsafe fn paint_expanded_pill_aa(
+    canvas: &mut AaCanvas,
+    mask_dc: HDC,
+    mask_bits: *mut u32,
     w: i32,
     h: i32,
     state: &HudState,
@@ -1078,63 +1389,23 @@ unsafe fn paint_expanded_pill(
 ) {
     let s = scale.clamp(1.0, 2.5);
 
-    // Frosted-obsidian refined palette (COLORREF = 0x00BBGGRR)
-    let bg_color = COLORREF(0x001B140F); // #0F141B deep obsidian
-    let border_color = COLORREF(0x00473729); // #293747 crisp hairline border
-    let divider_color = COLORREF(0x003D2F23); // subtle vertical divider
-
-    let btn_bg = COLORREF(0x002B2017); // #17202B idle button
-    let btn_hover_bg = COLORREF(0x003D2F22); // #222F3D hovered button
-    let btn_border = COLORREF(0x00413226); // subtle button outline
-    let btn_hover_border = COLORREF(0x0066513D);
-
-    let accent_cyan = COLORREF(0x00EED322); // #22D3EE cyan highlight
-    let pin_active_bg = COLORREF(0x00423117); // subtle cyan-tinted dark surface
-    let pin_active_border = COLORREF(0x008A7422);
-
-    // Virtual vs Physical display pill accents (instant visual distinction)
-    let virt_active_bg = COLORREF(0x003D3113); // deep cyan-obsidian (#13313D)
-    let virt_active_hover_bg = COLORREF(0x00524119);
-    let virt_active_border = COLORREF(0x00D4B51C); // crisp cyan border
-    let virt_active_fg = COLORREF(0x00FFFAE0); // bright ice-cyan text
-    let virt_dot_col = COLORREF(0x00EED322); // #22D3EE cyan
-
-    let phys_active_bg = COLORREF(0x00132A3D); // deep amber-obsidian (#3D2A13)
-    let phys_active_hover_bg = COLORREF(0x00193750);
-    let phys_active_border = COLORREF(0x001297E0); // crisp warm amber border
-    let phys_active_fg = COLORREF(0x00C7F3FE); // warm cream-amber text
-    let phys_dot_col = COLORREF(0x000B9EF5); // #F59E0B amber
-
-    let privacy_active_bg = COLORREF(0x00263A17); // deep emerald-obsidian surface
-    let privacy_active_hover_bg = COLORREF(0x00304B1D);
-    let privacy_active_border = COLORREF(0x004E9A2E);
-    let privacy_active_fg = COLORREF(0x0088EF6E); // crisp mint-emerald
-
-    let danger_bg = COLORREF(0x00261D42); // deep crimson surface
-    let danger_hover_bg = COLORREF(0x0032245C);
-    let danger_border = COLORREF(0x003E3175);
-    let danger_text = COLORREF(0x008A8AFF); // soft coral-red text
-
-    let text_primary = COLORREF(0x00F5F0EB); // crisp off-white
-    let text_secondary = COLORREF(0x00C9BCB0); // muted slate-white
-    let text_muted = COLORREF(0x0085786D); // dimmed unsupported slate
-
-    let rc = RECT {
-        left: 0,
-        top: 0,
-        right: w,
-        bottom: h,
-    };
-    let bg_brush = CreateSolidBrush(bg_color);
-    let _ = FillRect(hdc, &rc, bg_brush);
-
-    let radius = scale_px(14, s);
-    let border_pen = CreatePen(PS_SOLID, 1, border_color);
-    let old_brush = SelectObject(hdc, bg_brush);
-    let old_pen = SelectObject(hdc, border_pen);
-    let _ = RoundRect(hdc, 0, 0, w, h, radius, radius);
+    // Frosted dark glass capsule with subtle vertical luminance gradient & hairline glass rim
+    let pill_r = (h as f32 - 1.0) * 0.5;
+    canvas.fill_and_stroke_round_rect(
+        0.5,
+        0.5,
+        w as f32 - 0.5,
+        h as f32 - 0.5,
+        pill_r,
+        Rgba::new(22, 27, 38, 0.91),
+        Rgba::new(13, 16, 24, 0.93),
+        Some(Rgba::new(255, 255, 255, 0.17)),
+        Some(Rgba::new(255, 255, 255, 0.06)),
+        1.0,
+    );
 
     let font_name: Vec<u16> = "Microsoft YaHei UI\0".encode_utf16().collect();
+    // ANTIALIASED_QUALITY (4) gives clean grayscale coverage ideal for per-pixel alpha compositing
     let metric_font = CreateFontW(
         -scale_px(11, s),
         0,
@@ -1147,7 +1418,7 @@ unsafe fn paint_expanded_pill(
         0,
         0,
         0,
-        5, // CLEARTYPE_QUALITY
+        4,
         0,
         windows::core::PCWSTR(font_name.as_ptr()),
     );
@@ -1163,192 +1434,192 @@ unsafe fn paint_expanded_pill(
         0,
         0,
         0,
-        5,
+        4,
         0,
         windows::core::PCWSTR(font_name.as_ptr()),
     );
 
-    let old_font = SelectObject(hdc, metric_font);
-    SetBkMode(hdc, TRANSPARENT);
-
     let layout = HudLayout::compute_local_scaled_with_displays(w, h, s, state.displays.len());
 
-    // 1. Live latency indicator dot
-    let dot_d = scale_px(6, s);
-    let dot_l = scale_px(9, s);
-    let dot_t = (h - dot_d) / 2;
-    let dot_col = latency_dot_color(state.latency_level());
-    let dot_brush = CreateSolidBrush(dot_col);
-    let dot_pen = CreatePen(PS_SOLID, 1, dot_col);
-    let prev_b = SelectObject(hdc, dot_brush);
-    let prev_p = SelectObject(hdc, dot_pen);
-    let _ = Ellipse(hdc, dot_l, dot_t, dot_l + dot_d, dot_t + dot_d);
-    SelectObject(hdc, prev_b);
-    SelectObject(hdc, prev_p);
-    let _ = DeleteObject(dot_brush);
-    let _ = DeleteObject(dot_pen);
+    // 1. Live latency indicator dot with soft glow halo
+    let dot_r = (3.0 * s).clamp(2.6, 6.0);
+    let dot_cx = (scale_px(12, s) as f32).max(dot_r + 4.0);
+    let dot_cy = h as f32 * 0.5;
+    canvas.draw_glow_dot(dot_cx, dot_cy, dot_r, latency_rgba(state.latency_level()));
 
     // 2. Concise latency (`6ms`) or transient action feedback (`已锁屏` / `关机中`)
     let controls_left = layout.controls_left_edge();
-    let text_left = dot_l + dot_d + scale_px(5, s);
+    let text_left = (dot_cx + dot_r + 5.0 * s).round() as i32;
     let text_right = (controls_left - scale_px(8, s)).max(text_left + 16);
-    let mut text_rect = RECT {
+    let text_rect = RECT {
         left: text_left,
         top: 0,
         right: text_right,
         bottom: h,
     };
-    let metric_color = match &state.action_feedback {
-        Some((_, true, _)) => danger_text,
-        Some((_, false, _)) => accent_cyan,
-        None => text_primary,
+    let metric_col = match &state.action_feedback {
+        Some((_, true, _)) => Rgba::new(253, 164, 175, 1.0), // soft rose
+        Some((_, false, _)) => Rgba::new(103, 232, 249, 1.0), // crisp cyan
+        None => Rgba::new(241, 245, 249, 0.96),               // crisp slate-100
     };
-    SetTextColor(hdc, metric_color);
-    let mut metric_wide: Vec<u16> = state.metric_slot_label().encode_utf16().collect();
-    DrawTextW(
-        hdc,
-        &mut metric_wide,
-        &mut text_rect,
+    draw_aa_text(
+        canvas,
+        mask_dc,
+        mask_bits,
+        w,
+        h,
+        metric_font,
+        &state.metric_slot_label(),
+        text_rect,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        metric_col,
     );
 
-    // 3. Hairline vertical dividers separating [metric] | [displays] | [actions]
-    let div_pad_y = scale_px(6, s);
-    let draw_divider = |div_x: i32| {
-        let div_pen = CreatePen(PS_SOLID, 1, divider_color);
-        let prev_dp = SelectObject(hdc, div_pen);
-        let _ = MoveToEx(hdc, div_x, div_pad_y, None);
-        let _ = LineTo(hdc, div_x, h - div_pad_y);
-        SelectObject(hdc, prev_dp);
-        let _ = DeleteObject(div_pen);
-    };
-    draw_divider(controls_left - scale_px(5, s));
+    // 3. Subtle hairline vertical dividers separating [metric] | [displays] | [actions]
+    let div_pad_y = scale_px(7, s);
+    let div_col = Rgba::new(255, 255, 255, 0.11);
+    canvas.draw_vertical_divider(controls_left - scale_px(5, s), div_pad_y, h - div_pad_y, div_col);
     if layout.display_btn_count > 0 {
-        draw_divider(layout.btn_fullscreen.0 - scale_px(5, s));
+        canvas.draw_vertical_divider(
+            layout.btn_fullscreen.0 - scale_px(5, s),
+            div_pad_y,
+            h - div_pad_y,
+            div_col,
+        );
     }
 
-    // 4. Crisp compact action buttons with hover highlights
-    let btn_r = scale_px(6, s);
-    let draw_btn = |rect: (i32, i32, i32, i32),
-                    label: &str,
-                    fill: COLORREF,
-                    outline: COLORREF,
-                    fg: COLORREF| {
-        let b_brush = CreateSolidBrush(fill);
-        let b_pen = CreatePen(PS_SOLID, 1, outline);
-        let pb = SelectObject(hdc, b_brush);
-        let pp = SelectObject(hdc, b_pen);
-        let _ = RoundRect(hdc, rect.0, rect.1, rect.2, rect.3, btn_r, btn_r);
-        SelectObject(hdc, pb);
-        SelectObject(hdc, pp);
-        let _ = DeleteObject(b_brush);
-        let _ = DeleteObject(b_pen);
+    // 4. Modern borderless / frosted-tint pill controls
+    let btn_r = (scale_px(7, s) as f32).min((h as f32 - 8.0) * 0.5);
+    let text_primary = Rgba::new(248, 250, 252, 0.98);
+    let text_secondary = Rgba::new(210, 219, 232, 0.92);
+    let text_muted = Rgba::new(136, 148, 168, 0.78);
 
-        let mut brect = RECT {
+    let ghost_idle_bg = Rgba::new(255, 255, 255, 0.035);
+    let ghost_hover_bg = Rgba::new(255, 255, 255, 0.125);
+    let ghost_hover_border = Some(Rgba::new(255, 255, 255, 0.14));
+
+    let draw_btn = |canvas: &mut AaCanvas,
+                    rect: (i32, i32, i32, i32),
+                    label: &str,
+                    fill: Rgba,
+                    outline: Option<Rgba>,
+                    fg: Rgba| {
+        canvas.fill_and_stroke_round_rect(
+            rect.0 as f32,
+            rect.1 as f32,
+            rect.2 as f32,
+            rect.3 as f32,
+            btn_r,
+            fill,
+            fill,
+            outline,
+            outline,
+            1.0,
+        );
+        let brect = RECT {
             left: rect.0,
             top: rect.1,
             right: rect.2,
             bottom: rect.3,
         };
-        SelectObject(hdc, btn_font);
-        SetTextColor(hdc, fg);
-        let mut wlabel: Vec<u16> = label.encode_utf16().collect();
-        DrawTextW(
-            hdc,
-            &mut wlabel,
-            &mut brect,
+        draw_aa_text(
+            canvas,
+            mask_dc,
+            mask_bits,
+            w,
+            h,
+            btn_font,
+            label,
+            brect,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            fg,
         );
     };
 
-    let draw_display_btn = |rect: (i32, i32, i32, i32),
+    let draw_display_btn = |canvas: &mut AaCanvas,
+                            rect: (i32, i32, i32, i32),
                             label: &str,
                             is_virtual: bool,
                             is_active: bool,
                             is_hov: bool| {
-        let (fill, outline, fg) = if is_active {
+        let (fill, outline, fg, dot_col) = if is_active {
             if is_virtual {
                 (
-                    if is_hov { virt_active_hover_bg } else { virt_active_bg },
-                    virt_active_border,
-                    virt_active_fg,
+                    Rgba::new(34, 211, 238, if is_hov { 0.24 } else { 0.16 }),
+                    Some(Rgba::new(34, 211, 238, 0.44)),
+                    Rgba::new(207, 250, 254, 0.98),
+                    Rgba::new(34, 211, 238, 1.0),
                 )
             } else {
                 (
-                    if is_hov { phys_active_hover_bg } else { phys_active_bg },
-                    phys_active_border,
-                    phys_active_fg,
+                    Rgba::new(245, 158, 11, if is_hov { 0.24 } else { 0.16 }),
+                    Some(Rgba::new(251, 191, 36, 0.44)),
+                    Rgba::new(254, 243, 199, 0.98),
+                    Rgba::new(251, 191, 36, 1.0),
                 )
             }
         } else {
-            let hov_outline = if is_hov {
-                if is_virtual {
-                    virt_active_border
-                } else {
-                    phys_active_border
-                }
-            } else {
-                btn_border
-            };
             (
-                if is_hov { btn_hover_bg } else { btn_bg },
-                hov_outline,
+                if is_hov { ghost_hover_bg } else { ghost_idle_bg },
+                if is_hov {
+                    Some(if is_virtual {
+                        Rgba::new(34, 211, 238, 0.35)
+                    } else {
+                        Rgba::new(251, 191, 36, 0.35)
+                    })
+                } else {
+                    None
+                },
                 if is_hov { text_primary } else { text_secondary },
+                if is_virtual {
+                    Rgba::new(34, 211, 238, 0.55)
+                } else {
+                    Rgba::new(251, 191, 36, 0.55)
+                },
             )
         };
 
-        let b_brush = CreateSolidBrush(fill);
-        let b_pen = CreatePen(PS_SOLID, 1, outline);
-        let pb = SelectObject(hdc, b_brush);
-        let pp = SelectObject(hdc, b_pen);
-        let _ = RoundRect(hdc, rect.0, rect.1, rect.2, rect.3, btn_r, btn_r);
-        SelectObject(hdc, pb);
-        SelectObject(hdc, pp);
-        let _ = DeleteObject(b_brush);
-        let _ = DeleteObject(b_pen);
+        canvas.fill_and_stroke_round_rect(
+            rect.0 as f32,
+            rect.1 as f32,
+            rect.2 as f32,
+            rect.3 as f32,
+            btn_r,
+            fill,
+            fill,
+            outline,
+            outline,
+            1.0,
+        );
 
-        // Color-coded status dot on the left inside each display tab:
-        // Bright Cyan/Amber when active, muted dot when inactive for quick virtual vs physical cue.
-        let dot_sz = scale_px(if is_active { 5 } else { 4 }, s);
-        let dx = rect.0 + scale_px(5, s);
-        let dy = rect.1 + ((rect.3 - rect.1) - dot_sz) / 2;
-        let dcol = if is_virtual {
-            if is_active { virt_dot_col } else { COLORREF(0x008A7422) }
-        } else if is_active {
-            phys_dot_col
-        } else {
-            COLORREF(0x001E5A8A)
-        };
-        let db = CreateSolidBrush(dcol);
-        let dp = CreatePen(PS_SOLID, 1, dcol);
-        let pb2 = SelectObject(hdc, db);
-        let pp2 = SelectObject(hdc, dp);
-        let _ = Ellipse(hdc, dx, dy, dx + dot_sz, dy + dot_sz);
-        SelectObject(hdc, pb2);
-        SelectObject(hdc, pp2);
-        let _ = DeleteObject(db);
-        let _ = DeleteObject(dp);
+        let d_rad = (if is_active { 2.3 } else { 1.8 } * s).clamp(1.7, 4.5);
+        let d_cx = rect.0 as f32 + 6.5 * s;
+        let d_cy = (rect.1 + rect.3) as f32 * 0.5;
+        canvas.fill_circle(d_cx, d_cy, d_rad, dot_col);
 
-        let mut brect = RECT {
-            left: dx + dot_sz + scale_px(2, s),
+        let brect = RECT {
+            left: (d_cx + d_rad + 2.0 * s).round() as i32,
             top: rect.1,
             right: rect.2 - scale_px(3, s),
             bottom: rect.3,
         };
-        SelectObject(hdc, btn_font);
-        SetTextColor(hdc, fg);
-        let mut wlabel: Vec<u16> = label.encode_utf16().collect();
-        DrawTextW(
-            hdc,
-            &mut wlabel,
-            &mut brect,
+        draw_aa_text(
+            canvas,
+            mask_dc,
+            mask_bits,
+            w,
+            h,
+            btn_font,
+            label,
+            brect,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            fg,
         );
     };
 
     let hovered = state.hovered_button;
 
-    // Inline UU-style display switcher buttons (1-click switch + instant virtual vs physical color)
+    // Inline display switcher pills
     let total_displays = state.displays.len();
     if total_displays > 0 && layout.display_btn_count > 0 {
         if total_displays <= HUD_MAX_INLINE_DISPLAYS {
@@ -1356,6 +1627,7 @@ unsafe fn paint_expanded_pill(
                 let d = &state.displays[i];
                 let lbl = d.compact_tab_label(total_displays);
                 draw_display_btn(
+                    canvas,
                     layout.btn_displays[i],
                     &lbl,
                     d.is_virtual,
@@ -1370,6 +1642,7 @@ unsafe fn paint_expanded_pill(
                 total_displays
             );
             draw_display_btn(
+                canvas,
                 layout.btn_displays[0],
                 &lbl,
                 active.is_virtual,
@@ -1383,39 +1656,37 @@ unsafe fn paint_expanded_pill(
     let fs_label = if state.is_fullscreen { "窗口" } else { "全屏" };
     let fs_hov = hovered == Some(HudButton::Fullscreen);
     draw_btn(
+        canvas,
         layout.btn_fullscreen,
         fs_label,
-        if fs_hov { btn_hover_bg } else { btn_bg },
-        if fs_hov { btn_hover_border } else { btn_border },
-        text_primary,
+        if fs_hov { ghost_hover_bg } else { ghost_idle_bg },
+        if fs_hov { ghost_hover_border } else { None },
+        if fs_hov { text_primary } else { text_secondary },
     );
 
-    // Remote Privacy toggle (blackout / host mute / local input guard)
+    // Remote Privacy toggle
     let priv_hov = hovered == Some(HudButton::Privacy);
     let (priv_fill, priv_outline, priv_fg) = if state.privacy_active {
         (
-            if priv_hov {
-                privacy_active_hover_bg
-            } else {
-                privacy_active_bg
-            },
-            privacy_active_border,
-            privacy_active_fg,
+            Rgba::new(16, 185, 129, if priv_hov { 0.28 } else { 0.19 }),
+            Some(Rgba::new(52, 211, 153, 0.48)),
+            Rgba::new(167, 243, 208, 0.98),
         )
     } else if !state.privacy_supported {
         (
-            if priv_hov { btn_hover_bg } else { btn_bg },
-            btn_border,
+            if priv_hov { ghost_hover_bg } else { ghost_idle_bg },
+            None,
             text_muted,
         )
     } else {
         (
-            if priv_hov { btn_hover_bg } else { btn_bg },
-            if priv_hov { btn_hover_border } else { btn_border },
+            if priv_hov { ghost_hover_bg } else { ghost_idle_bg },
+            if priv_hov { ghost_hover_border } else { None },
             if priv_hov { text_primary } else { text_secondary },
         )
     };
     draw_btn(
+        canvas,
         layout.btn_privacy,
         state.privacy_button_label(),
         priv_fill,
@@ -1423,41 +1694,41 @@ unsafe fn paint_expanded_pill(
         priv_fg,
     );
 
-    // More / Context menu button (`···`); subtle cyan accent when HUD is pinned
+    // More / Context menu button (`···`); subtle blue glass tint when pinned
     let is_pinned = state.mode == HudVisibilityMode::Pinned;
     let more_hov = hovered == Some(HudButton::More) || state.menu_open;
     let (more_fill, more_outline, more_fg) = if is_pinned {
         (
-            if more_hov { btn_hover_bg } else { pin_active_bg },
-            pin_active_border,
-            accent_cyan,
+            Rgba::new(59, 130, 246, if more_hov { 0.30 } else { 0.21 }),
+            Some(Rgba::new(96, 165, 250, 0.48)),
+            Rgba::new(191, 219, 254, 0.98),
         )
     } else {
         (
-            if more_hov { btn_hover_bg } else { btn_bg },
-            if more_hov { btn_hover_border } else { btn_border },
+            if more_hov { ghost_hover_bg } else { ghost_idle_bg },
+            if more_hov { ghost_hover_border } else { None },
             if more_hov { text_primary } else { text_secondary },
         )
     };
-    draw_btn(layout.btn_more, "···", more_fill, more_outline, more_fg);
+    draw_btn(canvas, layout.btn_more, "···", more_fill, more_outline, more_fg);
 
     // Local Disconnect button (rightmost)
     let disc_hov = hovered == Some(HudButton::Disconnect);
     draw_btn(
+        canvas,
         layout.btn_disconnect,
         "断开",
-        if disc_hov { danger_hover_bg } else { danger_bg },
-        danger_border,
-        danger_text,
+        Rgba::new(244, 63, 94, if disc_hov { 0.32 } else { 0.18 }),
+        Some(Rgba::new(251, 113, 133, if disc_hov { 0.52 } else { 0.30 })),
+        if disc_hov {
+            Rgba::new(255, 228, 230, 1.0)
+        } else {
+            Rgba::new(253, 164, 175, 0.96)
+        },
     );
 
-    SelectObject(hdc, old_font);
-    SelectObject(hdc, old_brush);
-    SelectObject(hdc, old_pen);
     let _ = DeleteObject(metric_font);
     let _ = DeleteObject(btn_font);
-    let _ = DeleteObject(bg_brush);
-    let _ = DeleteObject(border_pen);
 }
 
 #[cfg(test)]

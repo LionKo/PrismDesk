@@ -264,14 +264,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const downloadPercent = downloadProgress?.percent ?? 0;
 
   return (
-    <div className="max-w-[840px] space-y-5">
+    <div className="pd-view-enter max-w-[840px] space-y-5">
       {/* Page Header + Clean 4-Tab Segmented Control */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-slate-900 dark:text-slate-100">
+        <h1 className="text-[22px] font-semibold tracking-[-0.025em] text-slate-900 dark:text-slate-50">
           设置
         </h1>
 
-        <div className="inline-flex h-8 items-center rounded-lg bg-slate-900/[0.04] p-0.5 dark:bg-white/[0.045]">
+        <div className="inline-flex h-8 items-center rounded-xl bg-slate-900/[0.045] p-0.5 dark:bg-white/[0.045]">
           {(
             [
               { id: "general", label: "常规" },
@@ -289,9 +289,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 key={tab.id}
                 type="button"
                 onClick={() => onSelectSubTab(tab.id)}
-                className={`inline-flex h-full items-center gap-1.5 rounded-md px-3 text-xs font-medium transition ${
+                className={`inline-flex h-full items-center gap-1.5 rounded-[10px] px-3 text-xs font-medium transition-all ${
                   active
-                    ? "bg-white text-slate-900 shadow-[0_1px_2px_rgba(15,23,42,0.06)] dark:bg-[#232836] dark:text-slate-100 dark:shadow-none"
+                    ? "bg-white text-slate-900 shadow-[0_1px_2px_rgba(15,23,42,0.07)] dark:bg-[#202635] dark:text-slate-100 dark:shadow-none"
                     : "text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
                 }`}
               >

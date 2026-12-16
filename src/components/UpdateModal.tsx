@@ -94,7 +94,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/40 p-4 backdrop-blur-[2px] dark:bg-black/65"
+      className="pd-modal-backdrop"
       onClick={() => {
         if (!downloading && !installing) onClose();
       }}
@@ -103,7 +103,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
       aria-label="软件更新"
     >
       <div
-        className="w-full max-w-lg overflow-hidden rounded-xl border border-slate-900/[0.07] bg-white shadow-modal dark:border-white/[0.07] dark:bg-[#161922]"
+        className="pd-modal-shell w-full max-w-lg"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}

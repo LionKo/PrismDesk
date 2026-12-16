@@ -120,7 +120,7 @@ function formatRouteStatus(peer: TailscalePeer): {
   if (peer.connection_type === "direct") {
     return {
       text: rtt ?? "直连",
-      hint: rtt ? `直连 ${rtt} · 点击测速` : "直连 · 点击测速",
+      hint: rtt ? `P2P 直连 ${rtt} · 点击测速` : "P2P 直连 · 点击测速",
       tone: "emerald",
     };
   }
@@ -214,7 +214,6 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
   }, [menuOpen, presetOpen]);
 
   const OsIcon = getOsIcon(peer.os);
-  // A peer list refresh can lag behind the stream, especially after a route change.
   const liveRoute = activeSession?.network_route;
   const route = formatRouteStatus(
     liveRoute
@@ -223,11 +222,12 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
           online: true,
           connection_type: liveRoute,
           tailscale_rtt_ms:
-            activeSession.transport_mode !== "lan" && peer.connection_type === liveRoute
+            activeSession.transport_mode !== "lan" &&
+            peer.connection_type === liveRoute
               ? peer.tailscale_rtt_ms
               : null,
         }
-      : peer,
+      : peer
   );
   const currentPreset =
     presets.find((p) => p.id === options.preset) ?? presets[0];
@@ -265,17 +265,17 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
         ? "bg-amber-500"
         : "bg-slate-300 dark:bg-slate-600";
 
-  const routeTextClass =
+  const routePillClass =
     route.tone === "amber"
-      ? "text-amber-600 dark:text-amber-400"
+      ? "bg-amber-500/[0.09] text-amber-700 hover:bg-amber-500/[0.15] dark:bg-amber-500/[0.12] dark:text-amber-300"
       : route.tone === "emerald"
-        ? "text-slate-600 dark:text-slate-300"
-        : "text-slate-400 dark:text-slate-500";
+        ? "bg-slate-900/[0.035] text-slate-600 hover:bg-slate-900/[0.07] dark:bg-white/[0.045] dark:text-slate-300 dark:hover:bg-white/[0.08]"
+        : "bg-transparent text-slate-400 dark:text-slate-500";
 
   const renderPrimaryButton = (compact = false) => {
     const baseSize = compact
       ? "h-8 px-3.5 text-xs"
-      : "h-10 flex-1 px-3.5 text-sm";
+      : "h-9 px-4 text-[12.5px]";
 
     if (isConnected) {
       return (
@@ -283,7 +283,7 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
           type="button"
           onClick={onDisconnect}
           disabled={disconnecting}
-          className={`inline-flex items-center justify-center gap-1.5 rounded-lg border border-rose-500/25 bg-rose-500/[0.08] font-medium text-rose-600 transition hover:bg-rose-500/[0.14] disabled:opacity-50 dark:border-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300 dark:hover:bg-rose-500/25 ${baseSize}`}
+          className={`inline-flex items-center justify-center gap-1.5 rounded-xl border border-rose-500/25 bg-rose-500/[0.08] font-medium text-rose-600 transition hover:bg-rose-500/[0.14] active:scale-[0.985] disabled:opacity-50 dark:border-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300 dark:hover:bg-rose-500/25 ${baseSize}`}
         >
           {disconnecting ? (
             <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -299,7 +299,7 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
       return (
         <span
           title="该设备正在远控本机，已禁止反向远控以防止双端显示器黑屏死锁"
-          className={`inline-flex cursor-not-allowed select-none items-center justify-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/[0.08] font-medium text-amber-700 dark:border-amber-500/35 dark:bg-amber-500/15 dark:text-amber-300 ${baseSize}`}
+          className={`inline-flex cursor-not-allowed select-none items-center justify-center gap-1.5 rounded-xl border border-amber-500/30 bg-amber-500/[0.08] font-medium text-amber-700 dark:border-amber-500/35 dark:bg-amber-500/15 dark:text-amber-300 ${baseSize}`}
         >
           <Lock className="h-3 w-3" />
           <span>正在远控本机</span>
@@ -312,7 +312,7 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
         <button
           type="button"
           disabled
-          className={`inline-flex items-center justify-center gap-1.5 rounded-lg bg-blue-600/85 font-medium text-white dark:bg-blue-500/85 ${baseSize}`}
+          className={`pd-btn-primary ${baseSize}`}
         >
           <Loader2 className="h-3.5 w-3.5 animate-spin" />
           <span>连接中…</span>
@@ -326,10 +326,12 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
           type="button"
           aria-expanded={detailsOpen}
           onClick={() => setDetailsOpen(!detailsOpen)}
-          className={`inline-flex items-center justify-center gap-1 rounded-lg bg-slate-500/[0.06] text-slate-600 hover:text-blue-600 dark:text-slate-300 ${baseSize}`}
+          className={`inline-flex items-center justify-center gap-1 rounded-xl bg-slate-900/[0.04] font-medium text-slate-500 transition hover:bg-slate-900/[0.07] hover:text-slate-800 dark:bg-white/[0.045] dark:text-slate-400 dark:hover:bg-white/[0.08] dark:hover:text-slate-200 ${baseSize}`}
         >
-          {remoteSupported ? "离线" : "暂不支持远控"}
-          <ChevronDown className={`h-3 w-3 ${detailsOpen ? "rotate-180" : ""}`} />
+          <span>{remoteSupported ? "离线" : "暂不支持"}</span>
+          <ChevronDown
+            className={`h-3 w-3 transition-transform ${detailsOpen ? "rotate-180" : ""}`}
+          />
         </button>
       );
     }
@@ -339,10 +341,10 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
         <button
           type="button"
           onClick={onConnect}
-          className={`inline-flex items-center justify-center gap-1.5 rounded-lg bg-blue-600 font-medium text-white shadow-[0_1px_2px_rgba(37,99,235,0.28)] transition hover:bg-blue-700 dark:bg-blue-500 dark:hover:bg-blue-400 ${baseSize}`}
+          className={`pd-btn-primary ${baseSize}`}
         >
           <Play className="h-3 w-3 fill-current" />
-          <span>远程控制</span>
+          <span>连接</span>
         </button>
       );
     }
@@ -351,7 +353,7 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
       <button
         type="button"
         onClick={onStartPairing}
-        className={`inline-flex items-center justify-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/[0.09] font-medium text-amber-700 transition hover:bg-amber-500/[0.16] dark:border-amber-500/35 dark:bg-amber-500/15 dark:text-amber-300 dark:hover:bg-amber-500/25 ${baseSize}`}
+        className={`inline-flex items-center justify-center gap-1.5 rounded-xl border border-amber-500/30 bg-amber-500/[0.09] font-medium text-amber-700 transition hover:bg-amber-500/[0.16] active:scale-[0.985] dark:border-amber-500/35 dark:bg-amber-500/15 dark:text-amber-300 dark:hover:bg-amber-500/25 ${baseSize}`}
       >
         <KeyRound className="h-3.5 w-3.5" />
         <span>配对</span>
@@ -367,13 +369,18 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
           type="button"
           onClick={(event) => {
             const rect = event.currentTarget.getBoundingClientRect();
-            setAlignPresetLeft(rect.right - (event.currentTarget.closest("main")?.getBoundingClientRect().left ?? 0) < 232);
+            setAlignPresetLeft(
+              rect.right -
+                (event.currentTarget.closest("main")?.getBoundingClientRect()
+                  .left ?? 0) <
+                232
+            );
             setOpenAbove(rect.top > window.innerHeight - rect.bottom);
             setMenuOpen(false);
             setPresetOpen((v) => !v);
           }}
           title="切换串流画质预设"
-          className="inline-flex h-8 items-center gap-1 rounded-lg bg-slate-900/[0.035] px-2.5 text-[11.5px] font-medium text-slate-600 transition hover:bg-slate-900/[0.07] hover:text-slate-900 dark:bg-white/[0.045] dark:text-slate-300 dark:hover:bg-white/[0.09] dark:hover:text-slate-100"
+          className="inline-flex h-8 items-center gap-1.5 rounded-xl bg-slate-900/[0.035] px-2.5 text-[11.5px] font-medium text-slate-600 transition hover:bg-slate-900/[0.07] hover:text-slate-900 dark:bg-white/[0.045] dark:text-slate-300 dark:hover:bg-white/[0.085] dark:hover:text-slate-100"
         >
           <span className="tabular-metric">
             {currentPreset
@@ -390,7 +397,9 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
         </button>
 
         {presetOpen && (
-          <div className={`absolute ${alignPresetLeft ? "left-0" : "right-0"} ${openAbove ? "bottom-full mb-1.5" : "top-full mt-1.5"} z-30 w-56 max-h-[42vh] overflow-y-auto rounded-xl border border-slate-900/[0.08] bg-white p-1.5 shadow-popover dark:border-white/[0.1] dark:bg-[#1C202B]`}>
+          <div
+            className={`pd-popover absolute ${alignPresetLeft ? "left-0" : "right-0"} ${openAbove ? "bottom-full mb-1.5" : "top-full mt-1.5"} z-30 max-h-[42vh] w-56 overflow-y-auto`}
+          >
             <div className="px-2.5 py-1 text-[10px] font-medium tracking-wide text-slate-400 dark:text-slate-500">
               画质预设
             </div>
@@ -407,7 +416,7 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
                   className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
                     active
                       ? "bg-blue-500/10 font-medium text-blue-600 dark:bg-blue-500/15 dark:text-blue-300"
-                      : "text-slate-700 hover:bg-slate-900/[0.04] dark:text-slate-300 dark:hover:bg-white/[0.06]"
+                      : "text-slate-700 hover:bg-slate-900/[0.045] dark:text-slate-300 dark:hover:bg-white/[0.06]"
                   }`}
                 >
                   <div>
@@ -428,7 +437,7 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
                 setPresetOpen(false);
                 onOpenAdvanced();
               }}
-              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-600 transition hover:bg-slate-900/[0.04] hover:text-slate-900 dark:text-slate-300 dark:hover:bg-white/[0.06]"
+              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-600 transition hover:bg-slate-900/[0.045] hover:text-slate-900 dark:text-slate-300 dark:hover:bg-white/[0.06]"
             >
               <SlidersHorizontal className="h-3.5 w-3.5 text-slate-400" />
               <span>高级画质设置…</span>
@@ -450,13 +459,15 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
           setMenuOpen((v) => !v);
         }}
         aria-label={`更多操作 · ${peer.hostname}`}
-        className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 transition hover:bg-slate-900/[0.05] hover:text-slate-700 dark:text-slate-500 dark:hover:bg-white/[0.06] dark:hover:text-slate-200"
+        className="inline-flex h-8 w-8 items-center justify-center rounded-xl text-slate-400 transition hover:bg-slate-900/[0.05] hover:text-slate-700 dark:text-slate-500 dark:hover:bg-white/[0.07] dark:hover:text-slate-200"
       >
         <MoreHorizontal className="h-4 w-4" />
       </button>
 
       {menuOpen && (
-        <div className={`absolute right-0 ${openAbove ? "bottom-full mb-1.5" : "top-full mt-1.5"} z-30 w-44 max-h-[42vh] overflow-y-auto rounded-xl border border-slate-900/[0.08] bg-white p-1.5 shadow-popover dark:border-white/[0.1] dark:bg-[#1C202B]`}>
+        <div
+          className={`pd-popover absolute right-0 ${openAbove ? "bottom-full mb-1.5" : "top-full mt-1.5"} z-30 max-h-[42vh] w-44 overflow-y-auto`}
+        >
           {remoteSupported && (
             <button
               type="button"
@@ -464,7 +475,7 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
                 setMenuOpen(false);
                 onOpenAdvanced();
               }}
-              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-900/[0.04] dark:text-slate-200 dark:hover:bg-white/[0.06]"
+              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-900/[0.045] dark:text-slate-200 dark:hover:bg-white/[0.06]"
             >
               <SlidersHorizontal className="h-3.5 w-3.5 text-slate-400" />
               <span>高级画质设置</span>
@@ -478,7 +489,7 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
               setMenuOpen(false);
               onPing();
             }}
-            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-900/[0.04] disabled:cursor-not-allowed disabled:opacity-40 dark:text-slate-200 dark:hover:bg-white/[0.06]"
+            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-900/[0.045] disabled:cursor-not-allowed disabled:opacity-40 dark:text-slate-200 dark:hover:bg-white/[0.06]"
           >
             <Activity className="h-3.5 w-3.5 text-slate-400" />
             <span>{pinging ? "测速中…" : "测试延迟"}</span>
@@ -491,7 +502,7 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
                 setMenuOpen(false);
                 onStartPairing();
               }}
-              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-900/[0.04] dark:text-slate-200 dark:hover:bg-white/[0.06]"
+              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-900/[0.045] dark:text-slate-200 dark:hover:bg-white/[0.06]"
             >
               <KeyRound className="h-3.5 w-3.5 text-slate-400" />
               <span>手动 PIN 配对</span>
@@ -522,7 +533,7 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
                   setMenuOpen(false);
                   onOpenRemotePower("reboot");
                 }}
-                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-900/[0.04] disabled:cursor-not-allowed disabled:opacity-40 dark:text-slate-200 dark:hover:bg-white/[0.06]"
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-900/[0.045] disabled:cursor-not-allowed disabled:opacity-40 dark:text-slate-200 dark:hover:bg-white/[0.06]"
               >
                 <RotateCcw className="h-3.5 w-3.5 text-slate-400" />
                 <span>远程重启</span>
@@ -535,7 +546,7 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
                   setMenuOpen(false);
                   onOpenRemotePower("lock");
                 }}
-                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-900/[0.04] disabled:cursor-not-allowed disabled:opacity-40 dark:text-slate-200 dark:hover:bg-white/[0.06]"
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-900/[0.045] disabled:cursor-not-allowed disabled:opacity-40 dark:text-slate-200 dark:hover:bg-white/[0.06]"
               >
                 <Lock className="h-3.5 w-3.5 text-slate-400" />
                 <span>远程锁屏</span>
@@ -566,70 +577,198 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
   const compact = viewMode === "list";
   const expandable = !remoteSupported || !peer.online;
   const clickable = !isConnected && !controllingThisHost && !connecting;
-  return (
-    <article
-      className={`pd-card-interactive relative min-w-0 ${compact ? "px-4 py-3" : "p-5 bg-gradient-to-br from-blue-500/[0.08] via-transparent to-indigo-500/[0.04]"}
-        ${isConnected ? "border-blue-500/45 ring-1 ring-blue-500/15" : ""}
-        ${clickable ? "hover:border-blue-400 dark:hover:border-blue-500" : ""}
-        ${menuOpen || presetOpen ? "z-20" : ""}`}
-    >
-      <div className={compact ? "flex flex-wrap items-center justify-between gap-3" : "space-y-5"}>
-        <div className="flex min-w-0 items-center gap-3">
-          <div className={`flex shrink-0 items-center justify-center rounded-xl ${compact
-            ? "h-10 w-10 bg-slate-500/10 text-slate-500 dark:text-slate-400"
-            : "h-14 w-14 bg-gradient-to-br from-sky-400 via-blue-500 to-indigo-600 text-white shadow-md shadow-blue-500/20"}`}>
-            <OsIcon size={compact ? 20 : 30} strokeWidth={1.7} />
-          </div>
-          <div className="min-w-0 flex-1">
-            <h3 title={peer.hostname} className={`truncate font-semibold text-slate-900 dark:text-slate-100 ${compact ? "text-sm" : "text-lg"}`}>
-              {peer.hostname}
-            </h3>
-            <div className="mt-1 flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
-              <button
-                type="button"
-                onClick={handleCopyIp}
-                title="点击复制 IP"
-                className="group relative z-10 inline-flex min-w-0 items-center gap-1 font-mono hover:text-blue-600 dark:hover:text-blue-400"
-              >
-                <span className="truncate">{peer.tailscale_ip}</span>
-                {copiedIp ? <Check className="h-3 w-3 shrink-0 text-emerald-500" /> :
-                  <Copy className="h-3 w-3 shrink-0 opacity-50 group-hover:opacity-100" />}
-              </button>
-              <span>·</span>
-              <span className="shrink-0">{getOsLabel(peer.os)}</span>
+
+  if (compact) {
+    return (
+      <article
+        className={`pd-card-interactive relative min-w-0 px-4 py-3 ${
+          isConnected
+            ? "border-blue-500/40 ring-1 ring-blue-500/15 dark:border-blue-400/35"
+            : ""
+        } ${menuOpen || presetOpen ? "z-20" : ""}`}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex min-w-0 flex-1 items-center gap-3">
+            <div className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-slate-900/[0.04] text-slate-500 dark:bg-white/[0.05] dark:text-slate-400">
+              <OsIcon className="h-[18px] w-[18px]" strokeWidth={1.7} />
+              <span
+                className={`absolute -right-0.5 -bottom-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-white dark:ring-[#141821] ${
+                  isConnected ? "bg-blue-500" : routeDotClass
+                }`}
+              />
+            </div>
+
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2">
+                <h3
+                  title={peer.hostname}
+                  className="truncate text-[13.5px] font-semibold tracking-[-0.01em] text-slate-900 dark:text-slate-100"
+                >
+                  {peer.hostname}
+                </h3>
+                {isConnected && (
+                  <span className="rounded-md bg-blue-500/10 px-1.5 py-0.5 text-[10px] font-medium text-blue-600 dark:bg-blue-500/15 dark:text-blue-300">
+                    串流中
+                  </span>
+                )}
+              </div>
+              <div className="mt-0.5 flex items-center gap-1.5 text-[11.5px] text-slate-500 dark:text-slate-400">
+                <button
+                  type="button"
+                  onClick={handleCopyIp}
+                  title="点击复制 IP"
+                  className="group relative z-10 inline-flex min-w-0 items-center gap-1 font-mono transition hover:text-blue-600 dark:hover:text-blue-400"
+                >
+                  <span className="truncate">{peer.tailscale_ip}</span>
+                  {copiedIp ? (
+                    <Check className="h-3 w-3 shrink-0 text-emerald-500" />
+                  ) : (
+                    <Copy className="h-3 w-3 shrink-0 opacity-0 transition group-hover:opacity-80" />
+                  )}
+                </button>
+                <span className="text-slate-300 dark:text-slate-600">·</span>
+                <span className="shrink-0">{getOsLabel(peer.os)}</span>
+              </div>
             </div>
           </div>
-          <button
-            type="button"
-            disabled={!peer.online || pinging}
-            onClick={onPing}
-            title={route.hint}
-            className={`relative z-10 inline-flex shrink-0 items-center gap-1.5 rounded-full px-2 py-1 text-xs enabled:hover:bg-slate-500/10 ${routeTextClass}`}
-          >
-            <span className={`h-1.5 w-1.5 rounded-full ${routeDotClass}`} />
-            {pinging ? "测速中…" : route.text}
-          </button>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          {!compact && (
-            <div className="mr-auto flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-              <span className="h-2 w-2 rounded-full bg-emerald-500" />
-              {isConnected ? "串流中" : peer.paired ? "在线 · 已配对" : "在线 · 未配对"}
-            </div>
-          )}
-          {compact && isConnected && <span className="text-xs text-blue-500">串流中</span>}
-          <div className={compact ? "contents" : "flex flex-1 items-center justify-end gap-2 min-w-[min(100%,262px)]"}>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={!peer.online || pinging}
+              onClick={onPing}
+              title={route.hint}
+              className={`tabular-metric relative z-10 inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-[11px] font-medium transition ${routePillClass}`}
+            >
+              <span className={`h-1.5 w-1.5 rounded-full ${routeDotClass}`} />
+              <span>{pinging ? "测速中…" : route.text}</span>
+            </button>
+
             {renderPresetSelector()}
-            {/* Stretch only the safe primary action. Secondary controls sit above it. */}
-            <div className={`${compact ? "" : "flex min-w-32 flex-1 sm:max-w-52"} ${clickable ? "[&>button]:after:absolute [&>button]:after:inset-0 [&>button]:after:rounded-xl" : ""}`}>
-              {renderPrimaryButton(compact)}
+            <div
+              className={
+                clickable
+                  ? "[&>button]:after:absolute [&>button]:after:inset-0 [&>button]:after:rounded-2xl"
+                  : ""
+              }
+            >
+              {renderPrimaryButton(true)}
             </div>
             {renderMoreMenu()}
           </div>
         </div>
+
+        {expandable && detailsOpen && !isConnected && (
+          <p className="mt-3 border-t border-slate-900/[0.06] pt-2.5 text-xs leading-5 text-slate-500 dark:border-white/[0.06] dark:text-slate-400">
+            {!remoteSupported
+              ? `当前版本暂不支持远控 ${getOsLabel(peer.os)} 设备。可点击 IP 复制地址，设备在线时可点击网络状态测速。`
+              : "请确认对方电脑已开机、已联网，并已启动 PrismDesk。"}
+          </p>
+        )}
+      </article>
+    );
+  }
+
+  return (
+    <article
+      className={`pd-card-interactive group/card relative flex min-w-0 flex-col justify-between p-4 ${
+        isConnected
+          ? "border-blue-500/45 ring-1 ring-blue-500/15 dark:border-blue-400/40 dark:ring-blue-400/15"
+          : ""
+      } ${menuOpen || presetOpen ? "z-20" : ""}`}
+    >
+      {/* Top Identity Row */}
+      <div className="flex items-start justify-between gap-3">
+        <div className="flex min-w-0 items-center gap-3">
+          <div
+            className={`relative flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border transition-colors ${
+              isConnected
+                ? "border-blue-500/25 bg-blue-500/[0.08] text-blue-600 dark:border-blue-400/25 dark:bg-blue-500/[0.12] dark:text-blue-400"
+                : "border-slate-900/[0.06] bg-slate-900/[0.03] text-slate-700 group-hover/card:border-slate-900/[0.1] group-hover/card:bg-slate-900/[0.045] dark:border-white/[0.07] dark:bg-white/[0.04] dark:text-slate-200 dark:group-hover/card:border-white/[0.11]"
+            }`}
+          >
+            <OsIcon className="h-5 w-5" strokeWidth={1.7} />
+            <span
+              className={`absolute -right-0.5 -bottom-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-white dark:ring-[#141821] ${
+                isConnected ? "bg-blue-500" : routeDotClass
+              }`}
+            />
+          </div>
+
+          <div className="min-w-0">
+            <h3
+              title={peer.hostname}
+              className="truncate text-[14.5px] leading-snug font-semibold tracking-[-0.015em] text-slate-900 dark:text-slate-100"
+            >
+              {peer.hostname}
+            </h3>
+            <div className="mt-0.5 flex items-center gap-1.5 text-[11.5px] text-slate-500 dark:text-slate-400">
+              <button
+                type="button"
+                onClick={handleCopyIp}
+                title="点击复制 IP"
+                className="group relative z-10 inline-flex min-w-0 items-center gap-1 font-mono transition hover:text-blue-600 dark:hover:text-blue-400"
+              >
+                <span className="truncate">{peer.tailscale_ip}</span>
+                {copiedIp ? (
+                  <Check className="h-3 w-3 shrink-0 text-emerald-500" />
+                ) : (
+                  <Copy className="h-3 w-3 shrink-0 opacity-0 transition group-hover:opacity-80" />
+                )}
+              </button>
+              <span className="text-slate-300 dark:text-slate-600">·</span>
+              <span className="shrink-0">{getOsLabel(peer.os)}</span>
+            </div>
+          </div>
+        </div>
+
+        {/* Route / Latency Pill */}
+        <button
+          type="button"
+          disabled={!peer.online || pinging}
+          onClick={onPing}
+          title={route.hint}
+          className={`tabular-metric relative z-10 inline-flex h-6 shrink-0 items-center gap-1.5 rounded-full px-2 text-[11px] font-medium transition ${routePillClass}`}
+        >
+          <span className={`h-1.5 w-1.5 rounded-full ${routeDotClass}`} />
+          <span>{pinging ? "测速…" : route.text}</span>
+        </button>
       </div>
+
+      {/* Footer Action Bar */}
+      <div className="mt-4 flex items-center justify-between gap-2 border-t border-slate-900/[0.055] pt-3 dark:border-white/[0.06]">
+        <div className="flex min-w-0 items-center gap-2">
+          {renderPresetSelector()}
+          {!isConnected && !peer.paired && remoteSupported && peer.online && (
+            <span className="truncate text-[11px] text-slate-400 dark:text-slate-500">
+              {canZeroPinConnect ? "同网免密" : "待配对"}
+            </span>
+          )}
+          {isConnected && (
+            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 dark:text-blue-400">
+              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-blue-500" />
+              <span>串流中</span>
+            </span>
+          )}
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1.5">
+          {renderMoreMenu()}
+          {/* Stretch only the safe primary action; secondary controls sit at z-10 above it */}
+          <div
+            className={
+              clickable
+                ? "[&>button]:after:absolute [&>button]:after:inset-0 [&>button]:after:rounded-2xl"
+                : ""
+            }
+          >
+            {renderPrimaryButton(false)}
+          </div>
+        </div>
+      </div>
+
       {expandable && detailsOpen && !isConnected && (
-        <p className="mt-3 border-t border-slate-500/10 pt-3 text-xs leading-5 text-slate-500 dark:text-slate-400">
+        <p className="mt-3 border-t border-slate-900/[0.06] pt-2.5 text-xs leading-5 text-slate-500 dark:border-white/[0.06] dark:text-slate-400">
           {!remoteSupported
             ? `当前版本暂不支持远控 ${getOsLabel(peer.os)} 设备。可点击 IP 复制地址，设备在线时可点击网络状态测速。`
             : "请确认对方电脑已开机、已联网，并已启动 PrismDesk。"}

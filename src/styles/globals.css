@@ -19,8 +19,10 @@
 
   body {
     font-family:
-      "Inter", "HarmonyOS Sans SC", "PingFang SC", "Microsoft YaHei UI",
-      "Segoe UI", system-ui, -apple-system, sans-serif;
+      "Segoe UI Variable Text", "Segoe UI Variable Display", "Inter",
+      "HarmonyOS Sans SC", "PingFang SC", "Microsoft YaHei UI", "Segoe UI",
+      system-ui, -apple-system, sans-serif;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     overflow: hidden;
@@ -37,42 +39,74 @@
   }
 
   ::-webkit-scrollbar-thumb {
-    background: rgba(148, 163, 184, 0.35);
+    background: rgba(148, 163, 184, 0.32);
     border-radius: 9999px;
   }
 
   ::-webkit-scrollbar-thumb:hover {
-    background: rgba(100, 116, 139, 0.55);
+    background: rgba(100, 116, 139, 0.52);
   }
 
   .dark ::-webkit-scrollbar-thumb {
-    background: rgba(148, 163, 184, 0.2);
+    background: rgba(148, 163, 184, 0.18);
   }
 
   .dark ::-webkit-scrollbar-thumb:hover {
-    background: rgba(148, 163, 184, 0.35);
+    background: rgba(148, 163, 184, 0.34);
   }
 }
 
 @layer components {
   .pd-card {
-    @apply rounded-xl border border-slate-900/[0.07] bg-white shadow-card transition-colors duration-150 dark:border-white/[0.07] dark:bg-[#161922] dark:shadow-none;
+    @apply rounded-2xl border border-slate-900/[0.065] bg-white shadow-card transition-[border-color,background-color,box-shadow] duration-150 dark:border-white/[0.07] dark:bg-[#141821] dark:shadow-card-dark;
   }
 
   .pd-card-interactive {
-    @apply pd-card hover:border-slate-900/[0.14] hover:shadow-card-hover dark:hover:border-white/[0.14] dark:hover:bg-[#1B1F2A];
+    @apply pd-card hover:border-slate-900/[0.13] hover:shadow-card-hover dark:hover:border-white/[0.13] dark:hover:bg-[#181D28] dark:hover:shadow-card-dark-hover;
   }
 
   .pd-inset {
-    @apply rounded-lg bg-slate-900/[0.03] dark:bg-white/[0.035];
+    @apply rounded-xl bg-slate-900/[0.028] dark:bg-white/[0.03];
   }
 
   .pd-section-label {
-    @apply text-[11px] font-medium tracking-wide text-slate-400 dark:text-slate-500;
+    @apply text-[11px] font-medium tracking-[0.04em] text-slate-400 dark:text-slate-500;
   }
 
   .pd-kbd {
-    @apply tabular-metric rounded-md border border-slate-900/[0.1] bg-white px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-slate-600 shadow-[0_1px_0_rgba(15,23,42,0.06)] dark:border-white/[0.1] dark:bg-[#1E222E] dark:text-slate-300 dark:shadow-none;
+    @apply tabular-metric rounded-md border border-slate-900/[0.1] bg-white px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-slate-600 shadow-[0_1px_0_rgba(15,23,42,0.06)] dark:border-white/[0.1] dark:bg-[#1D2230] dark:text-slate-300 dark:shadow-none;
+  }
+
+  .pd-modal-backdrop {
+    @apply fixed inset-0 z-50 flex items-center justify-center bg-slate-950/35 p-4 backdrop-blur-[6px] animate-pd-fade-in dark:bg-black/65;
+  }
+
+  .pd-modal-shell {
+    @apply overflow-hidden rounded-2xl border border-slate-900/[0.08] bg-white shadow-modal animate-pd-modal-in dark:border-white/[0.085] dark:bg-[#141821] dark:shadow-modal-dark;
+  }
+
+  .pd-drawer-backdrop {
+    @apply fixed inset-0 z-50 flex justify-end bg-slate-950/30 backdrop-blur-[5px] animate-pd-fade-in dark:bg-black/60;
+  }
+
+  .pd-drawer-shell {
+    @apply flex h-full w-full max-w-[460px] flex-col border-l border-slate-900/[0.08] bg-white shadow-modal animate-pd-drawer-in dark:border-white/[0.08] dark:bg-[#141821] dark:shadow-modal-dark;
+  }
+
+  .pd-popover {
+    @apply rounded-xl border border-slate-900/[0.08] bg-white/95 p-1.5 shadow-popover backdrop-blur-xl animate-pd-popover-in dark:border-white/[0.09] dark:bg-[#191E2A]/95 dark:shadow-popover-dark;
+  }
+
+  .pd-btn-primary {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-xl bg-blue-600 font-medium text-white shadow-[0_1px_2px_rgba(37,99,235,0.28),inset_0_1px_0_rgba(255,255,255,0.16)] transition-all duration-150 hover:bg-blue-700 active:scale-[0.985] disabled:pointer-events-none disabled:opacity-50 dark:bg-blue-500 dark:shadow-[0_1px_2px_rgba(0,0,0,0.35),inset_0_1px_0_rgba(255,255,255,0.18)] dark:hover:bg-blue-400;
+  }
+
+  .pd-btn-secondary {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-900/[0.09] bg-white font-medium text-slate-700 shadow-[0_1px_1px_rgba(15,23,42,0.03)] transition-all duration-150 hover:border-slate-900/[0.15] hover:bg-slate-50 active:scale-[0.985] disabled:pointer-events-none disabled:opacity-50 dark:border-white/[0.09] dark:bg-white/[0.04] dark:text-slate-200 dark:shadow-none dark:hover:border-white/[0.15] dark:hover:bg-white/[0.08];
+  }
+
+  .pd-view-enter {
+    @apply animate-pd-view-in;
   }
 
   .tabular-metric {

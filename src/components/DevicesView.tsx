@@ -147,12 +147,18 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   const others: TailscalePeer[] = [];
   for (const peer of filteredPeers) {
     const ip = peer.tailscale_ip;
-    const primary = activeSessionByIp.has(ip) || connectingIps[ip] ||
-      (peer.online && isRemoteControlSupported(peer) && !isPeerControllingThisHost(peer, hostStatus));
+    const primary =
+      activeSessionByIp.has(ip) ||
+      connectingIps[ip] ||
+      (peer.online &&
+        isRemoteControlSupported(peer) &&
+        !isPeerControllingThisHost(peer, hostStatus));
     (primary ? computers : others).push(peer);
   }
-  const forceShowOthers = !computers.length || !!searchQuery.trim() || filterMode !== "all";
+  const forceShowOthers =
+    !computers.length || !!searchQuery.trim() || filterMode !== "all";
   const showOthers = forceShowOthers || otherOpen;
+
   const renderDevice = (peer: TailscalePeer, mode: LayoutMode) => (
     <DeviceCard
       key={peer.id || peer.tailscale_ip}
@@ -224,30 +230,30 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   };
 
   return (
-    <div className="space-y-4">
-      {/* Top Page Header + Lightweight Toolbar */}
+    <div className="pd-view-enter space-y-5">
+      {/* Top Page Header + Clean Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-baseline gap-2.5">
-          <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-slate-900 dark:text-slate-100">
+          <h1 className="text-[22px] font-semibold tracking-[-0.025em] text-slate-900 dark:text-slate-50">
             远程设备
           </h1>
           {peers.length > 0 && (
-            <span className="tabular-metric text-xs font-normal text-slate-400 dark:text-slate-500">
-              {onlineCount}/{peers.length} 在线
+            <span className="tabular-metric text-xs font-medium text-slate-400 dark:text-slate-500">
+              {onlineCount} / {peers.length} 在线
             </span>
           )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           {/* Search Input */}
-          <div className="relative w-48">
+          <div className="relative w-52">
             <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="搜索设备或 IP…"
-              className="h-8 w-full rounded-lg border border-transparent bg-slate-900/[0.04] pr-7 pl-8 text-xs text-slate-800 placeholder-slate-400 outline-none transition focus:border-blue-500/60 focus:bg-white focus:ring-2 focus:ring-blue-500/10 dark:bg-white/[0.045] dark:text-slate-100 dark:placeholder-slate-500 dark:focus:border-blue-500/60 dark:focus:bg-[#161922]"
+              className="h-8 w-full rounded-xl border border-slate-900/[0.06] bg-white/80 pr-7 pl-8 text-xs text-slate-800 placeholder-slate-400 shadow-[0_1px_2px_rgba(15,23,42,0.025)] outline-none transition focus:border-blue-500/60 focus:bg-white focus:ring-2 focus:ring-blue-500/12 dark:border-white/[0.07] dark:bg-white/[0.04] dark:text-slate-100 dark:placeholder-slate-500 dark:shadow-none dark:focus:border-blue-400/60 dark:focus:bg-[#141821]"
             />
             {searchQuery && (
               <button
@@ -262,7 +268,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
           </div>
 
           {/* Segmented Filter */}
-          <div className="inline-flex h-8 items-center rounded-lg bg-slate-900/[0.04] p-0.5 dark:bg-white/[0.045]">
+          <div className="inline-flex h-8 items-center rounded-xl bg-slate-900/[0.045] p-0.5 dark:bg-white/[0.045]">
             {(
               [
                 { id: "all", label: "全部" },
@@ -276,9 +282,9 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                   key={tab.id}
                   type="button"
                   onClick={() => setFilterMode(tab.id)}
-                  className={`h-full rounded-md px-2.5 text-xs font-medium transition ${
+                  className={`h-full rounded-[10px] px-2.5 text-xs font-medium transition-all ${
                     active
-                      ? "bg-white text-slate-900 shadow-[0_1px_2px_rgba(15,23,42,0.06)] dark:bg-[#232836] dark:text-slate-100 dark:shadow-none"
+                      ? "bg-white text-slate-900 shadow-[0_1px_2px_rgba(15,23,42,0.07)] dark:bg-[#202635] dark:text-slate-100 dark:shadow-none"
                       : "text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
                   }`}
                 >
@@ -289,15 +295,15 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
           </div>
 
           {/* Grid / List Density Toggle */}
-          <div className="inline-flex h-8 items-center rounded-lg bg-slate-900/[0.04] p-0.5 dark:bg-white/[0.045]">
+          <div className="inline-flex h-8 items-center rounded-xl bg-slate-900/[0.045] p-0.5 dark:bg-white/[0.045]">
             <button
               type="button"
               onClick={() => setLayoutMode("grid")}
               aria-label="卡片视图"
               title="卡片视图"
-              className={`flex h-full w-7 items-center justify-center rounded-md transition ${
+              className={`flex h-full w-7 items-center justify-center rounded-[10px] transition-all ${
                 layoutMode === "grid"
-                  ? "bg-white text-slate-900 shadow-[0_1px_2px_rgba(15,23,42,0.06)] dark:bg-[#232836] dark:text-slate-100 dark:shadow-none"
+                  ? "bg-white text-slate-900 shadow-[0_1px_2px_rgba(15,23,42,0.07)] dark:bg-[#202635] dark:text-slate-100 dark:shadow-none"
                   : "text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
               }`}
             >
@@ -308,9 +314,9 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
               onClick={() => setLayoutMode("list")}
               aria-label="列表视图"
               title="列表视图"
-              className={`flex h-full w-7 items-center justify-center rounded-md transition ${
+              className={`flex h-full w-7 items-center justify-center rounded-[10px] transition-all ${
                 layoutMode === "list"
-                  ? "bg-white text-slate-900 shadow-[0_1px_2px_rgba(15,23,42,0.06)] dark:bg-[#232836] dark:text-slate-100 dark:shadow-none"
+                  ? "bg-white text-slate-900 shadow-[0_1px_2px_rgba(15,23,42,0.07)] dark:bg-[#202635] dark:text-slate-100 dark:shadow-none"
                   : "text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
               }`}
             >
@@ -322,7 +328,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
 
       {/* Active Sessions Bar (Only shown when >= 1 session is active) */}
       {activeSessions.length > 0 && (
-        <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-blue-500/20 bg-blue-500/[0.05] px-3.5 py-2 dark:border-blue-500/25 dark:bg-blue-500/[0.08]">
+        <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-blue-500/20 bg-blue-500/[0.05] px-4 py-2.5 dark:border-blue-400/20 dark:bg-blue-500/[0.08]">
           <div className="flex flex-wrap items-center gap-3">
             <div className="flex items-center gap-1.5 text-xs font-medium text-blue-600 dark:text-blue-400">
               <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-blue-500" />
@@ -330,15 +336,18 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
             </div>
 
             {activeSessions.map((session) => {
-              const routeLabel = session.transport_mode === "lan"
-                ? "局域网直连"
-                : session.network_route === "direct"
-                  ? "P2P 直连"
-                  : session.network_route === "derp"
-                    ? "DERP 中继"
-                    : session.network_route === "peer_relay"
-                      ? "节点中继"
-                      : session.network_route === "unknown" ? "线路探测中" : null;
+              const routeLabel =
+                session.transport_mode === "lan"
+                  ? "局域网直连"
+                  : session.network_route === "direct"
+                    ? "P2P 直连"
+                    : session.network_route === "derp"
+                      ? "DERP 中继"
+                      : session.network_route === "peer_relay"
+                        ? "节点中继"
+                        : session.network_route === "unknown"
+                          ? "线路探测中"
+                          : null;
               const live =
                 sessionTelemetry &&
                 sessionTelemetry.host_ip === session.host_ip
@@ -353,9 +362,13 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                     {session.host_name}
                   </span>
                   {routeLabel && (
-                    <span className={session.network_route === "derp"
-                      ? "text-amber-700 dark:text-amber-400"
-                      : "text-slate-600 dark:text-slate-300"}>
+                    <span
+                      className={
+                        session.network_route === "derp"
+                          ? "text-amber-700 dark:text-amber-400"
+                          : "text-slate-500 dark:text-slate-400"
+                      }
+                    >
                       {routeLabel}
                     </span>
                   )}
@@ -370,7 +383,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                       type="button"
                       disabled={Boolean(disconnectingIps[session.host_ip])}
                       onClick={() => onDisconnectPeer(session.host_ip)}
-                      className="rounded-md bg-white/80 px-2 py-0.5 text-[11px] font-medium text-slate-700 transition hover:bg-white disabled:opacity-50 dark:bg-white/[0.08] dark:text-slate-200 dark:hover:bg-white/[0.14]"
+                      className="rounded-lg bg-white/90 px-2.5 py-1 text-[11px] font-medium text-slate-700 shadow-sm transition hover:bg-white disabled:opacity-50 dark:bg-white/[0.09] dark:text-slate-200 dark:shadow-none dark:hover:bg-white/[0.15]"
                     >
                       断开
                     </button>
@@ -383,7 +396,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                           "shutdown"
                         )
                       }
-                      className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium text-rose-600 transition hover:bg-rose-500/10 dark:text-rose-400"
+                      className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-rose-600 transition hover:bg-rose-500/10 dark:text-rose-400"
                     >
                       <Power className="h-3 w-3" />
                       <span>电源</span>
@@ -397,7 +410,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
           <button
             type="button"
             onClick={onOpenShortcuts}
-            className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 transition hover:text-blue-600 dark:text-slate-400 dark:hover:text-blue-400"
+            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-slate-500 transition hover:bg-blue-500/10 hover:text-blue-600 dark:text-slate-400 dark:hover:text-blue-400"
           >
             <Keyboard className="h-3.5 w-3.5" />
             <span>快捷键</span>
@@ -407,7 +420,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
 
       {/* Incoming Remote Control Banner (Prevent reverse-loop blackout) */}
       {(hostStatus?.active_client_count ?? 0) > 0 && (
-        <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-amber-500/25 bg-amber-500/[0.06] px-3.5 py-2 text-xs text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
+        <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-amber-500/25 bg-amber-500/[0.06] px-4 py-2.5 text-xs text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
           <div className="flex items-center gap-2">
             <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
             <span>
@@ -421,14 +434,14 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
         </div>
       )}
 
-      {/* Subtle Single-Line This PC Status Strip (no heavy white card) */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-slate-900/[0.03] px-3.5 py-2 dark:bg-white/[0.035]">
+      {/* Quiet This-PC Status Strip */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-900/[0.05] bg-slate-900/[0.025] px-3.5 py-2 dark:border-white/[0.05] dark:bg-white/[0.025]">
         <div className="flex flex-wrap items-center gap-2 text-xs">
           <span
             className={`h-1.5 w-1.5 rounded-full ${
               hostRunning
                 ? "bg-emerald-500"
-                : "bg-slate-400/70 dark:bg-slate-500"
+                : "bg-slate-400/70 dark:bg-slate-600"
             }`}
           />
           <span className="font-medium text-slate-700 dark:text-slate-200">
@@ -436,21 +449,21 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
           </span>
           {selfNode && (
             <>
-              <span className="text-slate-300 dark:text-slate-600">·</span>
+              <span className="text-slate-300 dark:text-slate-700">·</span>
               <span className="text-slate-500 dark:text-slate-400">
                 {selfNode.hostname}
               </span>
               <button
                 type="button"
                 onClick={handleCopySelfIp}
-                className="group tabular-metric inline-flex items-center gap-1 rounded px-1 py-0.5 font-mono text-[11.5px] text-slate-500 transition hover:bg-slate-900/[0.05] hover:text-slate-900 dark:text-slate-400 dark:hover:bg-white/[0.06] dark:hover:text-slate-200"
+                className="group tabular-metric inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[11px] text-slate-500 transition hover:bg-slate-900/[0.05] hover:text-slate-900 dark:text-slate-400 dark:hover:bg-white/[0.06] dark:hover:text-slate-200"
                 title="点击复制本机 IP"
               >
                 <span>{selfNode.tailscale_ip}</span>
                 {copiedSelfIp ? (
                   <Check className="h-3 w-3 text-emerald-500" />
                 ) : (
-                  <Copy className="h-3 w-3 opacity-0 transition group-hover:opacity-70" />
+                  <Copy className="h-3 w-3 opacity-0 transition group-hover:opacity-75" />
                 )}
               </button>
             </>
@@ -515,7 +528,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
             <button
               type="button"
               onClick={onRefresh}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-900/10 bg-white px-3 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-white/[0.1] dark:bg-[#1E222E] dark:text-slate-200"
+              className="pd-btn-secondary h-8 px-3 text-xs"
             >
               <RefreshCw className="h-3.5 w-3.5" />
               <span>刷新</span>
@@ -523,7 +536,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
             <button
               type="button"
               onClick={onOpenTailscaleLogin}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-900/10 bg-white px-3 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-white/[0.1] dark:bg-[#1E222E] dark:text-slate-200"
+              className="pd-btn-secondary h-8 px-3 text-xs"
             >
               <LogIn className="h-3.5 w-3.5" />
               <span>网络设置</span>
@@ -532,7 +545,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
         </div>
       ) : !tsReady ? (
         <div className="pd-card flex flex-col items-center justify-center px-6 py-16 text-center">
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-slate-900/[0.04] text-slate-500 dark:bg-white/[0.06] dark:text-slate-400">
+          <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-slate-900/[0.04] text-slate-500 dark:bg-white/[0.06] dark:text-slate-400">
             <LogIn className="h-5 w-5" />
           </div>
           <h2 className="mt-3.5 text-sm font-semibold text-slate-900 dark:text-slate-100">
@@ -546,7 +559,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
             <button
               type="button"
               onClick={onOpenTailscaleLogin}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 text-xs font-medium text-white transition hover:bg-blue-700 dark:bg-blue-500 dark:hover:bg-blue-400"
+              className="pd-btn-primary h-8 px-3.5 text-xs"
             >
               <LogIn className="h-3.5 w-3.5" />
               <span>登录 / 组网</span>
@@ -554,7 +567,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
             <button
               type="button"
               onClick={onRefresh}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-900/10 bg-white px-3 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-white/[0.1] dark:bg-[#1E222E] dark:text-slate-200"
+              className="pd-btn-secondary h-8 px-3 text-xs"
             >
               <RefreshCw className="h-3.5 w-3.5" />
               <span>重新检测</span>
@@ -563,7 +576,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
         </div>
       ) : filteredPeers.length === 0 ? (
         <div className="pd-card flex flex-col items-center justify-center px-6 py-16 text-center">
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-slate-900/[0.04] text-slate-400 dark:bg-white/[0.05] dark:text-slate-500">
+          <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-slate-900/[0.04] text-slate-400 dark:bg-white/[0.05] dark:text-slate-500">
             <Monitor className="h-5 w-5" />
           </div>
           <h2 className="mt-3.5 text-sm font-semibold text-slate-900 dark:text-slate-100">
@@ -581,7 +594,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
               <button
                 type="button"
                 onClick={onOpenTailscaleLogin}
-                className="mt-4 inline-flex h-8 items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 text-xs font-medium text-white transition hover:bg-blue-700 dark:bg-blue-500 dark:hover:bg-blue-400"
+                className="pd-btn-primary mt-4 h-8 px-3.5 text-xs"
               >
                 <LogIn className="h-3.5 w-3.5" />
                 <span>添加局域网设备</span>
@@ -594,22 +607,28 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                 setSearchQuery("");
                 setFilterMode("all");
               }}
-              className="mt-4 h-8 rounded-lg border border-slate-900/10 bg-white px-3 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-white/[0.1] dark:bg-[#1E222E] dark:text-slate-200"
+              className="pd-btn-secondary mt-4 h-8 px-3 text-xs"
             >
               显示全部
             </button>
           )}
         </div>
       ) : (
-        <div className="space-y-5">
+        <div className="space-y-6">
           {computers.length > 0 && (
             <section>
-              <h2 className="mb-2.5 text-sm font-semibold text-slate-700 dark:text-slate-200">
-                远控电脑 · {computers.length}
-              </h2>
-              <div className={layoutMode === "grid"
-                ? "grid grid-cols-[repeat(auto-fit,minmax(min(100%,340px),1fr))] gap-4"
-                : "space-y-2"}>
+              <div className="mb-2.5 flex items-center justify-between">
+                <h2 className="pd-section-label uppercase">
+                  可连接电脑 · {computers.length}
+                </h2>
+              </div>
+              <div
+                className={
+                  layoutMode === "grid"
+                    ? "grid grid-cols-[repeat(auto-fill,minmax(min(100%,320px),1fr))] gap-3.5"
+                    : "space-y-2"
+                }
+              >
                 {computers.map((peer) => renderDevice(peer, layoutMode))}
               </div>
             </section>
@@ -621,16 +640,20 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                 aria-expanded={showOthers}
                 onClick={() => setOtherOpen(!showOthers)}
                 disabled={forceShowOthers}
-                className="flex w-full items-center gap-2 py-2 text-sm font-medium text-slate-600 enabled:hover:text-blue-600 dark:text-slate-300"
+                className="group flex w-full items-center gap-2 py-1.5 text-xs font-medium text-slate-500 transition enabled:hover:text-slate-900 dark:text-slate-400 dark:enabled:hover:text-slate-200"
               >
-                {!forceShowOthers && <ChevronDown className={`h-4 w-4 transition-transform ${showOthers ? "" : "-rotate-90"}`} />}
-                其他设备 · {others.length}
-                <span className="text-xs font-normal text-slate-500 dark:text-slate-400">
-                  {computers.length ? "当前无法连接" : "当前没有可连接的电脑"}
+                {!forceShowOthers && (
+                  <ChevronDown
+                    className={`h-3.5 w-3.5 transition-transform duration-150 ${showOthers ? "" : "-rotate-90"}`}
+                  />
+                )}
+                <span>其他设备 · {others.length}</span>
+                <span className="font-normal text-slate-400 dark:text-slate-500">
+                  {computers.length ? "离线或暂不支持" : "当前没有可连接的电脑"}
                 </span>
               </button>
               {showOthers && (
-                <div className="mt-1 space-y-2">
+                <div className="mt-2 space-y-2">
                   {others.map((peer) => renderDevice(peer, "list"))}
                 </div>
               )}

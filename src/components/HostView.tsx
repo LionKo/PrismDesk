@@ -179,9 +179,9 @@ export const HostView: React.FC<HostViewProps> = ({
   };
 
   return (
-    <div className="space-y-5">
+    <div className="pd-view-enter space-y-5">
       {/* Page Title */}
-      <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-slate-900 dark:text-slate-100">
+      <h1 className="text-[22px] font-semibold tracking-[-0.025em] text-slate-900 dark:text-slate-50">
         本机被控
       </h1>
 

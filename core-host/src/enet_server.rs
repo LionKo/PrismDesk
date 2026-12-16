@@ -60,6 +60,7 @@ extern "C" {
     ) -> i32;
     fn pd_enet_host_flush(host: *mut RawEnetHost);
     fn pd_enet_peer_disconnect(host: *mut RawEnetHost, peer_id: u32, data: u32);
+    fn pd_enet_peer_rtt_ms(host: *mut RawEnetHost, peer_id: u32) -> u32;
     fn pd_enet_host_destroy(host: *mut RawEnetHost);
 }
 
@@ -267,6 +268,16 @@ impl EnetServer {
 
     pub fn disconnect_peer(&mut self, peer_id: u32, data: u32) {
         unsafe { pd_enet_peer_disconnect(self.raw, peer_id, data) };
+    }
+
+    /// Returns the most recent measured ENet round-trip time in milliseconds for a connected peer.
+    pub fn peer_rtt_ms(&self, peer_id: u32) -> Option<u32> {
+        let rtt = unsafe { pd_enet_peer_rtt_ms(self.raw, peer_id) };
+        if rtt > 0 {
+            Some(rtt)
+        } else {
+            None
+        }
     }
 }
 

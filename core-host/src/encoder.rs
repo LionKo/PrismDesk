@@ -846,7 +846,8 @@ impl MftHardwareEncoder {
     pub fn open(config: EncoderConfig) -> Result<Self, EncoderError> {
         #[cfg(windows)]
         {
-            windows_impl::open_mft_encoder(config, None)
+            let empty = std::collections::HashSet::new();
+            windows_impl::open_mft_encoder(config, None, &empty)
         }
         #[cfg(not(windows))]
         {
@@ -862,7 +863,19 @@ impl MftHardwareEncoder {
         config: EncoderConfig,
         d3d11_device: Option<&windows::Win32::Graphics::Direct3D11::ID3D11Device>,
     ) -> Result<Self, EncoderError> {
-        windows_impl::open_mft_encoder(config, d3d11_device)
+        let empty = std::collections::HashSet::new();
+        windows_impl::open_mft_encoder(config, d3d11_device, &empty)
+    }
+
+    /// Opens an MFT encoder while skipping any MFT friendly names blacklisted earlier in this
+    /// session due to repeated runtime encoding failures.
+    #[cfg(windows)]
+    pub fn open_with_d3d11_excluding(
+        config: EncoderConfig,
+        d3d11_device: Option<&windows::Win32::Graphics::Direct3D11::ID3D11Device>,
+        excluded_mfts: &std::collections::HashSet<String>,
+    ) -> Result<Self, EncoderError> {
+        windows_impl::open_mft_encoder(config, d3d11_device, excluded_mfts)
     }
 
     pub fn friendly_name(&self) -> &str {
@@ -1547,6 +1560,7 @@ mod windows_impl {
     pub fn open_mft_encoder(
         config: EncoderConfig,
         d3d11_device: Option<&ID3D11Device>,
+        excluded_mfts: &HashSet<String>,
     ) -> Result<MftHardwareEncoder, EncoderError> {
         unsafe {
             let activates = enum_codec_activates(config.codec)?;
@@ -1556,6 +1570,9 @@ mod windows_impl {
 
             let mut last_err: Option<EncoderError> = None;
             for (friendly_name, activate, is_hw) in activates {
+                if excluded_mfts.contains(&friendly_name) {
+                    continue;
+                }
                 // On hardware MFTs with a capture D3D11 device, try zero-copy D3D11 first,
                 // then cleanly retry system-memory NV12 if the driver rejects D3D manager.
                 let dev_for_try = if is_hw { d3d11_device } else { None };

@@ -116,7 +116,7 @@ mod windows_impl {
     use std::mem::size_of;
     use std::time::Duration;
     use windows::core::{PCWSTR, PWSTR};
-    use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID, STILL_ACTIVE};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID, STILL_ACTIVE, WAIT_OBJECT_0};
     use windows::Win32::Security::{
         AdjustTokenPrivileges, DuplicateTokenEx, LookupPrivilegeValueW, SecurityImpersonation,
         SetTokenInformation, TokenPrimary, TokenSessionId, LUID_AND_ATTRIBUTES,
@@ -196,7 +196,15 @@ mod windows_impl {
                 // Job Object / TerminateProcess kills it.
                 crate::net_tun::shutdown_existing_net_ipc_daemon();
             }
+            // Give the worker a brief graceful exit window to finish flushing display
+            // restoration, privacy teardown, and Wintun state before resorting to TerminateProcess.
+            let graceful_wait_ms = timeout_ms.min(1500);
             unsafe {
+                if graceful_wait_ms > 0
+                    && WaitForSingleObject(self.process.raw(), graceful_wait_ms) == WAIT_OBJECT_0
+                {
+                    return;
+                }
                 let _ = TerminateProcess(self.process.raw(), 0);
                 let _ = WaitForSingleObject(self.process.raw(), timeout_ms);
             }

@@ -219,6 +219,8 @@ impl InputState {
 
     /// Releases every currently pressed key & modifier on the remote host (preventing stuck
     /// keys/modifiers when the user Alt-Tabs away or clicks another local window).
+    /// When releasing `Alt` without `Ctrl`, injects a brief virtual `LCtrl` neutralization pulse
+    /// so releasing `Alt` never leaves the remote app's menu bar focused.
     pub fn release_all_pressed_keys(&mut self, forward_to_stream: bool) -> Vec<u16> {
         let mut to_release = std::mem::take(&mut self.pressed_vks);
         let mod_vks: &[(bool, u16)] = &[
@@ -235,14 +237,29 @@ impl InputState {
                 to_release.push(vk);
             }
         }
+        let had_alt_without_ctrl = (to_release.contains(&0xA4) || to_release.contains(&0xA5))
+            && !(to_release.contains(&0xA2) || to_release.contains(&0xA3));
 
         self.reset_modifiers();
 
         if forward_to_stream {
+            if had_alt_without_ctrl {
+                // Neutralize remote Alt menu-bar activation before releasing Alt.
+                let ctrl_code = (0xA2u16 as i16) | (0x8000u16 as i16);
+                unsafe {
+                    ffi::LiSendKeyboardEvent(ctrl_code, ffi::KEY_ACTION_DOWN, ffi::MODIFIER_CTRL);
+                }
+            }
             for &vk in &to_release {
                 let key_code = (vk as i16) | (0x8000u16 as i16);
                 unsafe {
                     ffi::LiSendKeyboardEvent(key_code, ffi::KEY_ACTION_UP, 0);
+                }
+            }
+            if had_alt_without_ctrl {
+                let ctrl_code = (0xA2u16 as i16) | (0x8000u16 as i16);
+                unsafe {
+                    ffi::LiSendKeyboardEvent(ctrl_code, ffi::KEY_ACTION_UP, 0);
                 }
             }
         }
@@ -513,5 +530,51 @@ mod tests {
             assert!(!c.is_empty());
         }
         assert_eq!(chunks.concat(), text);
+    }
+
+    #[test]
+    fn utf16_surrogate_assembler_recombines_emoji_and_ignores_ascii() {
+        let mut asm = Utf16SurrogateAssembler::default();
+        assert_eq!(asm.push_unit(b'A' as u16), None);
+        // '😀' (U+1F600) = 0xD83D + 0xDE00
+        assert_eq!(asm.push_unit(0xD83D), None);
+        assert_eq!(asm.push_unit(0xDE00), Some('😀'));
+        // Isolated low surrogate ignored safely
+        assert_eq!(asm.push_unit(0xDE00), None);
+        // BMP CJK char passes through directly
+        assert_eq!(asm.push_unit('中' as u16), Some('中'));
+    }
+}
+
+/// Assembles Win32 UTF-16 surrogate pairs delivered via `WM_CHAR` / `VK_PACKET` (e.g. Windows
+/// Emoji panel `Win+.` or voice dictation) into complete Rust `char` values.
+#[derive(Debug, Default, Clone)]
+pub struct Utf16SurrogateAssembler {
+    pending_high: Option<u16>,
+}
+
+impl Utf16SurrogateAssembler {
+    pub fn push_unit(&mut self, unit: u16) -> Option<char> {
+        if (0xD800..=0xDBFF).contains(&unit) {
+            self.pending_high = Some(unit);
+            return None;
+        }
+        if (0xDC00..=0xDFFF).contains(&unit) {
+            if let Some(high) = self.pending_high.take() {
+                let cp = 0x10000 + (((high as u32 - 0xD800) << 10) | (unit as u32 - 0xDC00));
+                return char::from_u32(cp);
+            }
+            return None;
+        }
+        self.pending_high = None;
+        if unit >= 0x80 {
+            char::from_u32(unit as u32)
+        } else {
+            None
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.pending_high = None;
     }
 }

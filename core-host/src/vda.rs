@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use thiserror::Error;
 
 /// Official SudoMaker Virtual Display Adapter (SudoVDA 0.2.x) device interface GUID:
@@ -59,6 +60,172 @@ pub struct VirtualDisplayState {
     pub active_mode: Option<(u32, u32, u32)>,
     pub has_restore_snapshot: bool,
     pub device_path: Option<String>,
+}
+
+/// Crash/power-loss recovery sentinel persisted before exclusive virtual display blackout.
+/// If the host process terminates abruptly before restoring physical displays, the next host
+/// startup checks whether physical displays remain disabled and restores them safely.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayRecoverySentinel {
+    pub version: u32,
+    pub pid: u32,
+    pub created_at: String,
+    pub virtual_output_name: Option<String>,
+    pub physical_display_count_before: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SentinelRecoveryOutcome {
+    NoneFound,
+    ActiveOwnerAlive,
+    PhysicalAlreadyActiveCleaned,
+    RestoredPhysicalAndCleaned,
+    CorruptCleaned,
+}
+
+static SENTINEL_DATA_DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+
+pub fn register_recovery_sentinel_data_dir(data_dir: &Path) {
+    let lock = SENTINEL_DATA_DIR.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some(data_dir.to_path_buf());
+    }
+}
+
+pub fn display_recovery_sentinel_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("display_recovery.json")
+}
+
+fn current_sentinel_path() -> Option<PathBuf> {
+    let lock = SENTINEL_DATA_DIR.get_or_init(|| Mutex::new(None));
+    let guard = lock.lock().ok()?;
+    guard.as_ref().map(|d| display_recovery_sentinel_path(d))
+}
+
+fn write_recovery_sentinel(
+    path: &Path,
+    virtual_output_name: Option<String>,
+    physical_display_count_before: usize,
+) {
+    let sentinel = DisplayRecoverySentinel {
+        version: 1,
+        pid: std::process::id(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+        virtual_output_name,
+        physical_display_count_before,
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_vec_pretty(&sentinel) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &json).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+}
+
+fn clear_recovery_sentinel(path: &Path) {
+    let _ = std::fs::remove_file(path);
+}
+
+#[cfg(windows)]
+fn is_process_alive(pid: u32) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut code = 0u32;
+        let alive = GetExitCodeProcess(handle, &mut code).is_ok() && code == STILL_ACTIVE.0 as u32;
+        let _ = CloseHandle(handle);
+        alive
+    }
+}
+
+#[cfg(not(windows))]
+fn is_process_alive(_pid: u32) -> bool {
+    false
+}
+
+/// Core testable recovery routine for orphaned exclusive-display sentinels.
+pub fn recover_orphaned_display_sentinel_with<FAlive, FPhys, FRestore>(
+    data_dir: &Path,
+    current_pid: u32,
+    is_pid_alive: FAlive,
+    has_physical_display_active: FPhys,
+    restore_fn: FRestore,
+) -> Result<SentinelRecoveryOutcome, VdaError>
+where
+    FAlive: Fn(u32) -> bool,
+    FPhys: Fn() -> bool,
+    FRestore: FnOnce() -> Result<(), VdaError>,
+{
+    let path = display_recovery_sentinel_path(data_dir);
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(SentinelRecoveryOutcome::NoneFound);
+        }
+        Err(_) => {
+            clear_recovery_sentinel(&path);
+            return Ok(SentinelRecoveryOutcome::CorruptCleaned);
+        }
+    };
+    let sentinel: DisplayRecoverySentinel = match serde_json::from_str(&raw) {
+        Ok(s) => s,
+        Err(_) => {
+            clear_recovery_sentinel(&path);
+            return Ok(SentinelRecoveryOutcome::CorruptCleaned);
+        }
+    };
+    if sentinel.pid == current_pid || is_pid_alive(sentinel.pid) {
+        return Ok(SentinelRecoveryOutcome::ActiveOwnerAlive);
+    }
+    // Never clobber a display topology the user already manually restored to physical displays.
+    if has_physical_display_active() {
+        clear_recovery_sentinel(&path);
+        return Ok(SentinelRecoveryOutcome::PhysicalAlreadyActiveCleaned);
+    }
+    restore_fn()?;
+    clear_recovery_sentinel(&path);
+    Ok(SentinelRecoveryOutcome::RestoredPhysicalAndCleaned)
+}
+
+/// Checks for an orphaned exclusive-display crash sentinel on startup and restores physical
+/// displays if needed (no-op if physical displays are already active).
+pub fn recover_orphaned_display_sentinel(
+    data_dir: &Path,
+) -> Result<SentinelRecoveryOutcome, VdaError> {
+    register_recovery_sentinel_data_dir(data_dir);
+    #[cfg(windows)]
+    {
+        recover_orphaned_display_sentinel_with(
+            data_dir,
+            std::process::id(),
+            is_process_alive,
+            || {
+                windows_impl::query_active_displays()
+                    .map(|(displays, _)| displays.iter().any(|d| d.active && !d.is_virtual))
+                    .unwrap_or(false)
+            },
+            || {
+                windows_impl::teardown_active_sudovda_session();
+                windows_impl::fallback_extend_all_live()
+            },
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = data_dir;
+        Ok(SentinelRecoveryOutcome::NoneFound)
+    }
 }
 
 /// Pure readiness gate: privacy blackout is ONLY ready when all three conditions hold.
@@ -1083,7 +1250,7 @@ mod windows_impl {
         false
     }
 
-    fn query_active_displays() -> Result<(Vec<DisplayPathSummary>, usize), VdaError> {
+    pub(super) fn query_active_displays() -> Result<(Vec<DisplayPathSummary>, usize), VdaError> {
         unsafe {
             let mut path_count = 0u32;
             let mut mode_count = 0u32;
@@ -1371,7 +1538,7 @@ mod windows_impl {
         );
     }
 
-    fn teardown_active_sudovda_session() {
+    pub(super) fn teardown_active_sudovda_session() {
         let taken = ACTIVE_SUDOVDA.lock().ok().and_then(|mut slot| slot.take());
         let Some(mut sess) = taken else {
             return;
@@ -1725,6 +1892,9 @@ mod windows_impl {
 
             let (status, ctx) = outcome;
             if status == 0 {
+                if let Some(sentinel_path) = super::current_sentinel_path() {
+                    super::clear_recovery_sentinel(&sentinel_path);
+                }
                 return Ok(());
             }
             last_status = status;
@@ -1859,6 +2029,9 @@ mod windows_impl {
 
             let (status, ctx) = outcome;
             if status == 0 {
+                if let Some(sentinel_path) = super::current_sentinel_path() {
+                    super::clear_recovery_sentinel(&sentinel_path);
+                }
                 return Ok(());
             }
             last_status = status;
@@ -1919,7 +2092,23 @@ mod windows_impl {
             // ALL desktop icons, taskbar, and open windows onto the streamed display.
             // (Windows SetDisplayConfig requires the primary/sole source mode to sit at (0, 0).)
             if exclusive {
-                apply_exclusive_virtual_blackout_with_retry(add_out, width, height)?;
+                let phys_count = query_active_displays()
+                    .map(|(d, _)| d.iter().filter(|x| x.active && !x.is_virtual).count())
+                    .unwrap_or(0);
+                if let Some(sentinel_path) = super::current_sentinel_path() {
+                    super::write_recovery_sentinel(
+                        &sentinel_path,
+                        Some(output_name.clone()),
+                        phys_count,
+                    );
+                }
+                if let Err(e) = apply_exclusive_virtual_blackout_with_retry(add_out, width, height)
+                {
+                    if let Some(sentinel_path) = super::current_sentinel_path() {
+                        super::clear_recovery_sentinel(&sentinel_path);
+                    }
+                    return Err(e);
+                }
                 std::thread::sleep(Duration::from_millis(250));
                 ensure_gdi_display_mode(&output_name, width, height, refresh_hz);
             } else {
@@ -1952,6 +2141,9 @@ mod windows_impl {
                         )
                     });
                     if status == 0 {
+                        if let Some(sentinel_path) = super::current_sentinel_path() {
+                            super::clear_recovery_sentinel(&sentinel_path);
+                        }
                         return Ok(());
                     }
                     if should_retry_set_display_config_status(status) {
@@ -1978,6 +2170,9 @@ mod windows_impl {
                 SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_EXTEND)
             });
             if status == 0 {
+                if let Some(sentinel_path) = super::current_sentinel_path() {
+                    super::clear_recovery_sentinel(&sentinel_path);
+                }
                 return Ok(());
             }
             last_status = status;
@@ -2445,5 +2640,83 @@ mod tests {
         assert!(!report.notes.is_empty());
         // On a live Windows desktop there is at least 0..N active paths
         assert_eq!(snap.raw_path_count, snap.displays.len());
+    }
+
+    #[test]
+    fn orphaned_display_sentinel_recovers_only_when_owner_dead_and_physical_inactive() {
+        let dir = std::env::temp_dir().join(format!(
+            "prismdesk_vda_sentinel_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = display_recovery_sentinel_path(&dir);
+
+        // 1. No sentinel -> NoneFound
+        assert_eq!(
+            recover_orphaned_display_sentinel_with(&dir, 100, |_| false, || false, || Ok(()))
+                .unwrap(),
+            SentinelRecoveryOutcome::NoneFound
+        );
+
+        // 2. Live owner PID -> ActiveOwnerAlive (must NOT restore or remove)
+        write_recovery_sentinel(&path, Some(r"\\.\DISPLAY2".into()), 1);
+        let owner_pid = std::process::id();
+        assert_eq!(
+            recover_orphaned_display_sentinel_with(
+                &dir,
+                owner_pid + 1,
+                |p| p == owner_pid,
+                || false,
+                || panic!("must not restore while owner is alive")
+            )
+            .unwrap(),
+            SentinelRecoveryOutcome::ActiveOwnerAlive
+        );
+        assert!(path.exists());
+
+        // 3. Dead owner, but physical display already restored by user -> skip overwrite & clean
+        assert_eq!(
+            recover_orphaned_display_sentinel_with(
+                &dir,
+                owner_pid + 1,
+                |_| false,
+                || true,
+                || panic!("must not overwrite user-restored physical topology")
+            )
+            .unwrap(),
+            SentinelRecoveryOutcome::PhysicalAlreadyActiveCleaned
+        );
+        assert!(!path.exists());
+
+        // 4. Dead owner & no active physical displays -> execute restore & clean sentinel
+        write_recovery_sentinel(&path, Some(r"\\.\DISPLAY2".into()), 1);
+        let restored = std::sync::atomic::AtomicBool::new(false);
+        assert_eq!(
+            recover_orphaned_display_sentinel_with(
+                &dir,
+                owner_pid + 1,
+                |_| false,
+                || false,
+                || {
+                    restored.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                }
+            )
+            .unwrap(),
+            SentinelRecoveryOutcome::RestoredPhysicalAndCleaned
+        );
+        assert!(restored.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!path.exists());
+
+        // 5. Corrupt sentinel JSON -> cleaned gracefully
+        std::fs::write(&path, b"{not json").unwrap();
+        assert_eq!(
+            recover_orphaned_display_sentinel_with(&dir, 100, |_| false, || false, || Ok(()))
+                .unwrap(),
+            SentinelRecoveryOutcome::CorruptCleaned
+        );
+        assert!(!path.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -19,6 +19,7 @@ pub const MAX_CLIPBOARD_WIRE_BYTES: usize = 20 * 1024 * 1024;
 pub enum ClipboardKind {
     Text,
     DibZlib,
+    RichZlib,
 }
 
 impl ClipboardKind {
@@ -26,6 +27,7 @@ impl ClipboardKind {
         match self {
             Self::Text => "text",
             Self::DibZlib => "dib_zlib",
+            Self::RichZlib => "rich_zlib",
         }
     }
 
@@ -33,8 +35,46 @@ impl ClipboardKind {
         match raw.trim().to_ascii_lowercase().as_str() {
             "text" => Some(Self::Text),
             "dib_zlib" => Some(Self::DibZlib),
+            "rich_zlib" => Some(Self::RichZlib),
             _ => None,
         }
+    }
+}
+
+/// Multi-format rich clipboard bundle serialized as JSON + zlib when HTML / RTF / PNG
+/// formats are present alongside or instead of plain text.
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct RichClipboardBundle {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtf: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub png: Option<Vec<u8>>,
+}
+
+impl RichClipboardBundle {
+    pub fn has_rich_format(&self) -> bool {
+        self.html.is_some() || self.rtf.is_some() || self.png.is_some()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.is_none() && !self.has_rich_format()
+    }
+
+    pub fn encode_zlib(&self) -> Result<Vec<u8>, String> {
+        let json = serde_json::to_vec(self).map_err(|e| format!("serialize rich clipboard: {e}"))?;
+        if json.len() > MAX_CLIPBOARD_DIB_BYTES {
+            return Err("rich clipboard bundle exceeds 32MB limit".to_string());
+        }
+        compress_dib(&json)
+    }
+
+    pub fn decode_zlib(wire_data: &[u8]) -> Result<Self, String> {
+        let json = decompress_dib(wire_data)?;
+        serde_json::from_slice(&json).map_err(|e| format!("parse rich clipboard: {e}"))
     }
 }
 
@@ -186,6 +226,29 @@ impl HostClipboardManager {
                 });
                 Ok(hash)
             }
+            ClipboardKind::RichZlib => {
+                let bundle = RichClipboardBundle::decode_zlib(wire_data)?;
+                if bundle.is_empty() {
+                    return Err("rich clipboard bundle is empty".to_string());
+                }
+                let canonical = serde_json::to_vec(&bundle)
+                    .map_err(|e| format!("canonicalize rich clipboard: {e}"))?;
+                let hash = compute_clipboard_hash(ClipboardKind::RichZlib, &canonical);
+                {
+                    let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.last_applied_hash = Some(hash.clone());
+                }
+                write_os_clipboard_rich(&bundle)?;
+                let seq = os_clipboard_sequence_number();
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.last_read_seq = seq;
+                guard.cached_payload = Some(ClipboardPayload {
+                    kind: ClipboardKind::RichZlib,
+                    hash: hash.clone(),
+                    data: wire_data.to_vec(),
+                });
+                Ok(hash)
+            }
         }
     }
 
@@ -241,6 +304,18 @@ fn write_os_clipboard_dib(dib: &[u8]) -> Result<(), String> {
     }
 }
 
+fn write_os_clipboard_rich(bundle: &RichClipboardBundle) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        windows_impl::write_clipboard_rich(bundle)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = bundle;
+        Ok(())
+    }
+}
+
 fn read_os_clipboard_files() -> Vec<PathBuf> {
     #[cfg(windows)]
     {
@@ -258,10 +333,11 @@ mod windows_impl {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use std::time::Duration;
+    use windows::core::PCWSTR;
     use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
-        IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
+        IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
     };
     use windows::Win32::System::Memory::{
         GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
@@ -274,6 +350,70 @@ mod windows_impl {
     const CF_DIB: u32 = 8;
     const CF_UNICODETEXT: u32 = 13;
     const CF_HDROP: u32 = 15;
+
+    fn register_format(name: &str) -> u32 {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe { RegisterClipboardFormatW(PCWSTR(wide.as_ptr())) }
+    }
+
+    fn owner_marker_format() -> u32 {
+        static FMT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *FMT.get_or_init(|| register_format("PrismDeskClipboardOwner"))
+    }
+
+    fn html_format() -> u32 {
+        static FMT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *FMT.get_or_init(|| register_format("HTML Format"))
+    }
+
+    fn rtf_format() -> u32 {
+        static FMT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *FMT.get_or_init(|| register_format("Rich Text Format"))
+    }
+
+    fn png_format() -> u32 {
+        static FMT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *FMT.get_or_init(|| register_format("PNG"))
+    }
+
+    unsafe fn set_raw_clipboard_bytes(fmt: u32, bytes: &[u8]) -> Result<(), String> {
+        if fmt == 0 || bytes.is_empty() {
+            return Ok(());
+        }
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes.len())
+            .map_err(|e| format!("GlobalAlloc(fmt={fmt}): {e}"))?;
+        let ptr = GlobalLock(hmem) as *mut u8;
+        if ptr.is_null() {
+            let _ = GlobalFree(Some(hmem));
+            return Err("GlobalLock returned null".to_string());
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+        let _ = GlobalUnlock(hmem);
+        if let Err(e) = SetClipboardData(fmt, Some(HANDLE(hmem.0))) {
+            let _ = GlobalFree(Some(hmem));
+            return Err(format!("SetClipboardData(fmt={fmt}): {e}"));
+        }
+        Ok(())
+    }
+
+    unsafe fn read_raw_clipboard_bytes(fmt: u32, max_bytes: usize) -> Option<Vec<u8>> {
+        if fmt == 0 || IsClipboardFormatAvailable(fmt).is_err() {
+            return None;
+        }
+        let handle = GetClipboardData(fmt).ok()?;
+        let hmem = HGLOBAL(handle.0);
+        let size = GlobalSize(hmem);
+        if size == 0 || size > max_bytes {
+            return None;
+        }
+        let ptr = GlobalLock(hmem) as *const u8;
+        if ptr.is_null() {
+            return None;
+        }
+        let data = std::slice::from_raw_parts(ptr, size).to_vec();
+        let _ = GlobalUnlock(hmem);
+        Some(data)
+    }
 
     fn attach_input_desktop_best_effort() {
         unsafe {
@@ -316,31 +456,69 @@ mod windows_impl {
     pub fn read_clipboard() -> Option<ClipboardPayload> {
         let _guard = ClipboardGuard::open().ok()?;
         unsafe {
-            // Prefer Unicode text first when present
-            if IsClipboardFormatAvailable(CF_UNICODETEXT).is_ok() {
-                if let Ok(handle) = GetClipboardData(CF_UNICODETEXT) {
+            // Skip clipboard writes stamped with our own private owner marker to prevent echo loops.
+            let marker_fmt = owner_marker_format();
+            if marker_fmt != 0 && IsClipboardFormatAvailable(marker_fmt).is_ok() {
+                return None;
+            }
+
+            let text_opt = if IsClipboardFormatAvailable(CF_UNICODETEXT).is_ok() {
+                GetClipboardData(CF_UNICODETEXT).ok().and_then(|handle| {
                     let hmem = HGLOBAL(handle.0);
                     let size = GlobalSize(hmem);
-                    if size >= 2 && size <= MAX_CLIPBOARD_TEXT_BYTES * 2 {
-                        let ptr = GlobalLock(hmem) as *const u16;
-                        if !ptr.is_null() {
-                            let max_units = size / 2;
-                            let slice = std::slice::from_raw_parts(ptr, max_units);
-                            let nul = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-                            let text = String::from_utf16_lossy(&slice[..nul]);
-                            let _ = GlobalUnlock(hmem);
-                            if !text.is_empty() && text.len() <= MAX_CLIPBOARD_TEXT_BYTES {
-                                let bytes = text.into_bytes();
-                                let hash = compute_clipboard_hash(ClipboardKind::Text, &bytes);
-                                return Some(ClipboardPayload {
-                                    kind: ClipboardKind::Text,
-                                    hash,
-                                    data: bytes,
-                                });
-                            }
-                        }
+                    if !(2..=MAX_CLIPBOARD_TEXT_BYTES * 2).contains(&size) {
+                        return None;
                     }
+                    let ptr = GlobalLock(hmem) as *const u16;
+                    if ptr.is_null() {
+                        return None;
+                    }
+                    let slice = std::slice::from_raw_parts(ptr, size / 2);
+                    let nul = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+                    let text = String::from_utf16_lossy(&slice[..nul]);
+                    let _ = GlobalUnlock(hmem);
+                    if !text.is_empty() && text.len() <= MAX_CLIPBOARD_TEXT_BYTES {
+                        Some(text)
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+
+            let html_opt = read_raw_clipboard_bytes(html_format(), MAX_CLIPBOARD_TEXT_BYTES);
+            let rtf_opt = read_raw_clipboard_bytes(rtf_format(), MAX_CLIPBOARD_TEXT_BYTES);
+            let png_opt = read_raw_clipboard_bytes(png_format(), MAX_CLIPBOARD_WIRE_BYTES);
+
+            // When HTML / RTF / PNG rich formats exist, bundle them together for Office/browser fidelity.
+            if html_opt.is_some() || rtf_opt.is_some() || png_opt.is_some() {
+                let bundle = RichClipboardBundle {
+                    text: text_opt.clone(),
+                    html: html_opt,
+                    rtf: rtf_opt,
+                    png: png_opt,
+                };
+                if let (Ok(canonical), Ok(compressed)) =
+                    (serde_json::to_vec(&bundle), bundle.encode_zlib())
+                {
+                    let hash = compute_clipboard_hash(ClipboardKind::RichZlib, &canonical);
+                    return Some(ClipboardPayload {
+                        kind: ClipboardKind::RichZlib,
+                        hash,
+                        data: compressed,
+                    });
                 }
+            }
+
+            if let Some(text) = text_opt {
+                let bytes = text.into_bytes();
+                let hash = compute_clipboard_hash(ClipboardKind::Text, &bytes);
+                return Some(ClipboardPayload {
+                    kind: ClipboardKind::Text,
+                    hash,
+                    data: bytes,
+                });
             }
 
             // Fallback to CF_DIB bitmap image
@@ -375,6 +553,8 @@ mod windows_impl {
         let _guard = ClipboardGuard::open()?;
         unsafe {
             EmptyClipboard().map_err(|e| format!("EmptyClipboard failed: {e}"))?;
+            // Place private owner marker FIRST so partial write failures never trigger feedback loops.
+            let _ = set_raw_clipboard_bytes(owner_marker_format(), b"1");
             let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len)
                 .map_err(|e| format!("GlobalAlloc failed: {e}"))?;
             let ptr = GlobalLock(hmem) as *mut u16;
@@ -396,18 +576,33 @@ mod windows_impl {
         let _guard = ClipboardGuard::open()?;
         unsafe {
             EmptyClipboard().map_err(|e| format!("EmptyClipboard failed: {e}"))?;
-            let hmem = GlobalAlloc(GMEM_MOVEABLE, dib.len())
-                .map_err(|e| format!("GlobalAlloc failed: {e}"))?;
-            let ptr = GlobalLock(hmem) as *mut u8;
-            if ptr.is_null() {
-                let _ = GlobalFree(Some(hmem));
-                return Err("GlobalLock returned null".to_string());
+            let _ = set_raw_clipboard_bytes(owner_marker_format(), b"1");
+            set_raw_clipboard_bytes(CF_DIB, dib)?;
+        }
+        Ok(())
+    }
+
+    pub fn write_clipboard_rich(bundle: &RichClipboardBundle) -> Result<(), String> {
+        let _guard = ClipboardGuard::open()?;
+        unsafe {
+            EmptyClipboard().map_err(|e| format!("EmptyClipboard failed: {e}"))?;
+            let _ = set_raw_clipboard_bytes(owner_marker_format(), b"1");
+            if let Some(ref text) = bundle.text {
+                let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+                let bytes = std::slice::from_raw_parts(
+                    wide.as_ptr() as *const u8,
+                    wide.len() * std::mem::size_of::<u16>(),
+                );
+                set_raw_clipboard_bytes(CF_UNICODETEXT, bytes)?;
             }
-            std::ptr::copy_nonoverlapping(dib.as_ptr(), ptr, dib.len());
-            let _ = GlobalUnlock(hmem);
-            if let Err(e) = SetClipboardData(CF_DIB, Some(HANDLE(hmem.0))) {
-                let _ = GlobalFree(Some(hmem));
-                return Err(format!("SetClipboardData(CF_DIB) failed: {e}"));
+            if let Some(ref html) = bundle.html {
+                let _ = set_raw_clipboard_bytes(html_format(), html);
+            }
+            if let Some(ref rtf) = bundle.rtf {
+                let _ = set_raw_clipboard_bytes(rtf_format(), rtf);
+            }
+            if let Some(ref png) = bundle.png {
+                let _ = set_raw_clipboard_bytes(png_format(), png);
             }
         }
         Ok(())
@@ -437,7 +632,7 @@ mod windows_impl {
                 if copied > 0 {
                     let s = OsString::from_wide(&buf[..copied as usize]);
                     let p = PathBuf::from(s);
-                    if p.is_file() {
+                    if p.is_file() || p.is_dir() {
                         results.push(p);
                     }
                 }
@@ -467,5 +662,20 @@ mod tests {
         let h2 = compute_clipboard_hash(ClipboardKind::DibZlib, &restored);
         assert_eq!(h1, h2);
         assert_ne!(h1, compute_clipboard_hash(ClipboardKind::Text, &fake_dib));
+    }
+
+    #[test]
+    fn rich_clipboard_bundle_roundtrips_html_rtf_png_and_text() {
+        let bundle = RichClipboardBundle {
+            text: Some("Hello Office".into()),
+            html: Some(b"<b>Hello Office</b>".to_vec()),
+            rtf: Some(br"{\rtf1 Hello}".to_vec()),
+            png: Some(vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+        };
+        assert!(bundle.has_rich_format());
+        let wire = bundle.encode_zlib().expect("encode rich");
+        let decoded = RichClipboardBundle::decode_zlib(&wire).expect("decode rich");
+        assert_eq!(decoded, bundle);
+        assert_eq!(ClipboardKind::parse("rich_zlib"), Some(ClipboardKind::RichZlib));
     }
 }

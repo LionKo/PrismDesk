@@ -1090,6 +1090,162 @@ pub async fn download_update(
 }
 
 #[cfg(windows)]
+fn is_reparse_point(path: &Path) -> Result<bool, String> {
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileAttributesW(lp_file_name: *const u16) -> u32;
+    }
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    if attrs == INVALID_FILE_ATTRIBUTES {
+        return Err(format!("无法读取文件属性：{}", path.display()));
+    }
+    Ok((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+}
+
+#[cfg(windows)]
+fn apply_readonly_uac_stage_acl(path: &Path) -> Result<(), String> {
+    use std::ffi::c_void;
+    const SDDL_REVISION_1: u32 = 1;
+    const SE_FILE_OBJECT: u32 = 1;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_sd: *const u16,
+            string_sd_revision: u32,
+            sd_out: *mut *mut c_void,
+            sd_size_out: *mut u32,
+        ) -> i32;
+        fn GetSecurityDescriptorDacl(
+            sd: *mut c_void,
+            dacl_present: *mut i32,
+            dacl: *mut *mut c_void,
+            dacl_defaulted: *mut i32,
+        ) -> i32;
+        fn SetNamedSecurityInfoW(
+            object_name: *const u16,
+            object_type: u32,
+            security_info: u32,
+            owner: *mut c_void,
+            group: *mut c_void,
+            dacl: *mut c_void,
+            sacl: *mut c_void,
+        ) -> u32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+    }
+
+    // SYSTEM + Administrators: Full Access; Owner (current non-elevated user): Read & Execute only.
+    // Strips WRITE_DATA / DELETE / WRITE_DAC from the current user to seal the UAC TOCTOU window.
+    let sddl: Vec<u16> = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;OW)\0"
+        .encode_utf16()
+        .collect();
+    let target: Vec<u16> = path
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    unsafe {
+        let mut sd: *mut c_void = std::ptr::null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        ) == 0
+            || sd.is_null()
+        {
+            return Err("构建安全描述符失败".to_string());
+        }
+        let mut dacl_present = 0i32;
+        let mut dacl_defaulted = 0i32;
+        let mut dacl: *mut c_void = std::ptr::null_mut();
+        let rc = if GetSecurityDescriptorDacl(
+            sd,
+            &mut dacl_present,
+            &mut dacl,
+            &mut dacl_defaulted,
+        ) != 0
+            && dacl_present != 0
+        {
+            SetNamedSecurityInfoW(
+                target.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                dacl,
+                std::ptr::null_mut(),
+            )
+        } else {
+            1
+        };
+        let _ = LocalFree(sd);
+        if rc != 0 {
+            return Err(format!("应用 UAC 暂存安全 ACL 失败 (Win32 error {rc})"));
+        }
+    }
+    Ok(())
+}
+
+/// Anti-TOCTOU & anti-DLL-hijack staging for non-service UAC installer elevation:
+/// 1. Rejects symlink/junction reparse points on the source installer and updates directory.
+/// 2. Copies into a fresh empty per-run directory so adjacent untrusted DLLs cannot be hijacked.
+/// 3. Re-verifies SHA-256 on the staged copy, then strips write/modify rights from the current
+///    non-elevated user before invoking `ShellExecuteW("runas")`.
+#[cfg(windows)]
+fn stage_installer_for_uac_elevation(
+    src_path: &Path,
+    expected_sha256: Option<&str>,
+) -> Result<PathBuf, String> {
+    if is_reparse_point(src_path)? {
+        return Err("安全拦截：更新安装包为符号链接或重解析点".to_string());
+    }
+    if let Some(parent) = src_path.parent() {
+        if is_reparse_point(parent)? {
+            return Err("安全拦截：更新目录为重解析点".to_string());
+        }
+    }
+    let file_name = src_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| is_safe_installer_filename(n))
+        .ok_or_else(|| "非法的安装包文件名".to_string())?;
+
+    let stage_root = config::prismdesk_data_dir().join("uac-stage");
+    fs::create_dir_all(&stage_root).map_err(|e| format!("创建 UAC 安全暂存目录失败：{e}"))?;
+    let nonce = format!(
+        "{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    );
+    let stage_dir = stage_root.join(nonce);
+    fs::create_dir(&stage_dir).map_err(|e| format!("创建隔离暂存子目录失败：{e}"))?;
+    let staged_file = stage_dir.join(file_name);
+    fs::copy(src_path, &staged_file).map_err(|e| format!("复制更新安装包到暂存目录失败：{e}"))?;
+
+    // Re-verify SHA-256 on the isolated copy before locking down ACLs.
+    require_verified_installer_sha256(&staged_file, expected_sha256)?;
+    apply_readonly_uac_stage_acl(&staged_file)?;
+    apply_readonly_uac_stage_acl(&stage_dir)?;
+    Ok(staged_file)
+}
+
+#[cfg(windows)]
 fn shell_execute_wide(verb: &str, file: &str, params: Option<&str>) -> Result<(), String> {
     use std::ffi::c_void;
 
@@ -1263,7 +1419,8 @@ pub async fn install_downloaded_update(
 
     #[cfg(windows)]
     {
-        let path_str = safe_path.to_string_lossy().to_string();
+        let staged_path = stage_installer_for_uac_elevation(&safe_path, expected_sha256.as_deref())?;
+        let path_str = staged_path.to_string_lossy().to_string();
         shell_execute_wide("runas", &path_str, Some(args))?;
     }
 

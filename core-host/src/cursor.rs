@@ -16,6 +16,8 @@ pub const MAX_CURSOR_SHAPE_BYTES: usize = 512 * 1024;
 
 pub const CURSOR_FLAG_VISIBLE: u16 = 0x0001;
 pub const CURSOR_FLAG_HAS_SHAPE: u16 = 0x0002;
+/// Indicates the client already holds the full bitmap for `hash_prefix`; payload is 0 bytes.
+pub const CURSOR_FLAG_SHAPE_REF: u16 = 0x0004;
 
 /// DXGI_OUTDUPL_POINTER_SHAPE_TYPE values.
 pub const POINTER_SHAPE_MONOCHROME: u32 = 1;
@@ -88,6 +90,15 @@ impl Default for CursorSnapshot {
 impl CursorSnapshot {
     /// Encodes this snapshot into the compact 52-byte header + raw shape bytes `PDCU` wire format.
     pub fn encode_wire(&self) -> Vec<u8> {
+        self.encode_wire_with_known(None)
+    }
+
+    /// Encodes this snapshot, emitting a 52-byte zero-pixel `CURSOR_FLAG_SHAPE_REF` reference
+    /// when `known_hashes` already contains the current shape's `hash_prefix`.
+    pub fn encode_wire_with_known(
+        &self,
+        known_hashes: Option<&std::collections::HashSet<[u8; 8]>>,
+    ) -> Vec<u8> {
         let mut flags: u16 = 0;
         if self.visible {
             flags |= CURSOR_FLAG_VISIBLE;
@@ -103,17 +114,31 @@ impl CursorSnapshot {
             &[u8],
         ) = match &self.shape {
             Some(s) => {
-                flags |= CURSOR_FLAG_HAS_SHAPE;
-                (
-                    s.shape_type,
-                    s.width,
-                    s.height,
-                    s.pitch,
-                    s.hotspot_x,
-                    s.hotspot_y,
-                    s.hash_prefix,
-                    s.data.as_slice(),
-                )
+                if known_hashes.is_some_and(|set| set.contains(&s.hash_prefix)) {
+                    flags |= CURSOR_FLAG_SHAPE_REF;
+                    (
+                        s.shape_type,
+                        s.width,
+                        s.height,
+                        s.pitch,
+                        s.hotspot_x,
+                        s.hotspot_y,
+                        s.hash_prefix,
+                        &[],
+                    )
+                } else {
+                    flags |= CURSOR_FLAG_HAS_SHAPE;
+                    (
+                        s.shape_type,
+                        s.width,
+                        s.height,
+                        s.pitch,
+                        s.hotspot_x,
+                        s.hotspot_y,
+                        s.hash_prefix,
+                        s.data.as_slice(),
+                    )
+                }
             }
             None => (0, 0, 0, 0, 0, 0, [0u8; 8], &[]),
         };
@@ -347,5 +372,14 @@ mod tests {
         let encoded = snap2.encode_wire();
         let decoded = CursorSnapshot::decode_wire(&encoded).expect("decode cursor wire");
         assert_eq!(decoded, snap2);
+
+        // Zero-pixel SHAPE_REF encoding when client already cached this hash_prefix
+        let mut known = std::collections::HashSet::new();
+        known.insert(snap2.shape.as_ref().unwrap().hash_prefix);
+        let ref_wire = snap2.encode_wire_with_known(Some(&known));
+        assert_eq!(ref_wire.len(), CURSOR_WIRE_HEADER_LEN);
+        let flags = u16::from_le_bytes([ref_wire[6], ref_wire[7]]);
+        assert_ne!(flags & CURSOR_FLAG_SHAPE_REF, 0);
+        assert_eq!(flags & CURSOR_FLAG_HAS_SHAPE, 0);
     }
 }

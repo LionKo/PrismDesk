@@ -13,6 +13,7 @@ pub const MAX_CURSOR_SHAPE_BYTES: usize = 512 * 1024;
 
 pub const CURSOR_FLAG_VISIBLE: u16 = 0x0001;
 pub const CURSOR_FLAG_HAS_SHAPE: u16 = 0x0002;
+pub const CURSOR_FLAG_SHAPE_REF: u16 = 0x0004;
 
 pub const POINTER_SHAPE_MONOCHROME: u32 = 1;
 pub const POINTER_SHAPE_COLOR: u32 = 2;
@@ -35,6 +36,9 @@ pub struct RemoteCursorSnapshot {
     pub seq: u64,
     pub visible: bool,
     pub shape: Option<RemoteCursorShape>,
+    /// Populated when the host sent a zero-pixel `CURSOR_FLAG_SHAPE_REF` referencing an already
+    /// cached shape in `RemoteCursorCache`.
+    pub shape_ref_hash: Option<[u8; 8]>,
 }
 
 impl RemoteCursorSnapshot {
@@ -52,6 +56,7 @@ impl RemoteCursorSnapshot {
         let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
         let visible = (flags & CURSOR_FLAG_VISIBLE) != 0;
         let has_shape = (flags & CURSOR_FLAG_HAS_SHAPE) != 0;
+        let has_shape_ref = (flags & CURSOR_FLAG_SHAPE_REF) != 0;
         let seq = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
         let shape_type = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
         let width = u32::from_le_bytes(bytes[20..24].try_into().unwrap());
@@ -79,10 +84,16 @@ impl RemoteCursorSnapshot {
         } else {
             None
         };
+        let shape_ref_hash = if has_shape_ref && !has_shape {
+            Some(hash_prefix)
+        } else {
+            None
+        };
         Ok(Self {
             seq,
             visible,
             shape,
+            shape_ref_hash,
         })
     }
 }
@@ -159,6 +170,12 @@ pub mod win32_cursor {
         /// Applies a decoded `RemoteCursorSnapshot`, creating/fetching the cached Win32 `HCURSOR`.
         pub fn apply_snapshot(&mut self, snap: &RemoteCursorSnapshot) {
             self.visible = snap.visible;
+            if let Some(ref_hash) = snap.shape_ref_hash {
+                if let Some(&existing) = self.entries.get(&ref_hash) {
+                    self.current = Some(existing);
+                }
+                return;
+            }
             let Some(ref shape) = snap.shape else {
                 return;
             };

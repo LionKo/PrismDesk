@@ -164,10 +164,11 @@ mod win_service {
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::System::Services::{
         RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW,
-        SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_CONTROL_INTERROGATE,
-        SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_RUNNING, SERVICE_START_PENDING,
-        SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING,
-        SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
+        SERVICE_ACCEPT_PRESHUTDOWN, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP,
+        SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_PRESHUTDOWN, SERVICE_CONTROL_SHUTDOWN,
+        SERVICE_CONTROL_STOP, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
+        SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW,
+        SERVICE_WIN32_OWN_PROCESS,
     };
 
     const SERVICE_NAME: &str = "PrismDeskService";
@@ -176,7 +177,12 @@ mod win_service {
     static SERVICE_STOP_TX: OnceLock<watch::Sender<bool>> = OnceLock::new();
     static SERVICE_STATUS_HANDLE_CELL: OnceLock<usize> = OnceLock::new();
 
-    fn set_state(handle: SERVICE_STATUS_HANDLE, state: windows::Win32::System::Services::SERVICE_STATUS_CURRENT_STATE, controls: u32) {
+    fn set_state(
+        handle: SERVICE_STATUS_HANDLE,
+        state: windows::Win32::System::Services::SERVICE_STATUS_CURRENT_STATE,
+        controls: u32,
+        wait_hint_ms: u32,
+    ) {
         let status = SERVICE_STATUS {
             dwServiceType: SERVICE_WIN32_OWN_PROCESS,
             dwCurrentState: state,
@@ -184,7 +190,7 @@ mod win_service {
             dwWin32ExitCode: 0,
             dwServiceSpecificExitCode: 0,
             dwCheckPoint: 0,
-            dwWaitHint: 3000,
+            dwWaitHint: wait_hint_ms,
         };
         unsafe {
             let _ = SetServiceStatus(handle, &status);
@@ -198,9 +204,14 @@ mod win_service {
         _context: *mut std::ffi::c_void,
     ) -> u32 {
         match control {
-            SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+            SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN | SERVICE_CONTROL_PRESHUTDOWN => {
                 if let Some(&raw_h) = SERVICE_STATUS_HANDLE_CELL.get() {
-                    set_state(SERVICE_STATUS_HANDLE(raw_h as *mut _), SERVICE_STOP_PENDING, 0);
+                    set_state(
+                        SERVICE_STATUS_HANDLE(raw_h as *mut _),
+                        SERVICE_STOP_PENDING,
+                        0,
+                        8000,
+                    );
                 }
                 if let Some(tx) = SERVICE_STOP_TX.get() {
                     let _ = tx.send(true);
@@ -222,7 +233,7 @@ mod win_service {
             return;
         };
         let _ = SERVICE_STATUS_HANDLE_CELL.set(handle.0 as usize);
-        set_state(handle, SERVICE_START_PENDING, 0);
+        set_state(handle, SERVICE_START_PENDING, 0, 3000);
 
         let (stop_tx, stop_rx) = watch::channel(false);
         let _ = SERVICE_STOP_TX.set(stop_tx);
@@ -230,13 +241,14 @@ mod win_service {
         set_state(
             handle,
             SERVICE_RUNNING,
-            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,
+            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_PRESHUTDOWN,
+            3000,
         );
 
         let cfg = SERVICE_CFG.get().cloned().unwrap_or_default();
         let _ = prismdesk_host::session_broker::run_session_supervisor(&cfg, &stop_rx);
 
-        set_state(handle, SERVICE_STOPPED, 0);
+        set_state(handle, SERVICE_STOPPED, 0, 0);
     }
 
     pub fn run_as_windows_service(cfg: HostConfig) -> Result<(), String> {

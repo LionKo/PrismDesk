@@ -61,6 +61,177 @@ pub fn is_wasapi_device_invalidated_hr(hr_code: i32) -> bool {
 /// Minimum interval between WASAPI endpoint reopen attempts to avoid COM thrashing when
 /// no playback device is attached.
 const WASAPI_REOPEN_COOLDOWN: Duration = Duration::from_millis(500);
+/// Minimum interval between proactive default output endpoint ID checks (catches user
+/// switching default speakers/Bluetooth headset in Windows tray without endpoint invalidation).
+const WASAPI_DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// 5ms linear cross-fade smoother applied across discontinuity boundaries (endpoint hot-swap,
+/// Opus PLC recovery, or WASAPI buffer overflow truncation) to eliminate audible pops/clicks.
+#[derive(Debug, Clone)]
+pub struct AudioDeclickSmoother {
+    channels: usize,
+    fade_frames: usize,
+    last_tail: [i16; 2],
+    has_tail: bool,
+    pending_fade: bool,
+}
+
+impl AudioDeclickSmoother {
+    pub fn new(sample_rate: u32, channels: u16) -> Self {
+        let fade_frames = ((sample_rate as usize) / 200).clamp(16, 480); // 5ms
+        Self {
+            channels: channels.clamp(1, 2) as usize,
+            fade_frames,
+            last_tail: [0, 0],
+            has_tail: false,
+            pending_fade: false,
+        }
+    }
+
+    pub fn mark_discontinuity(&mut self) {
+        self.pending_fade = true;
+    }
+
+    /// Smooths the start of `pcm` in-place when a discontinuity was flagged, then records
+    /// the tail sample for the next frame boundary.
+    pub fn process_in_place(&mut self, pcm: &mut [i16]) {
+        let ch = self.channels;
+        let frames = pcm.len() / ch;
+        if frames == 0 {
+            return;
+        }
+        if self.pending_fade {
+            self.pending_fade = false;
+            let ramp = self.fade_frames.min(frames);
+            let start = if self.has_tail { self.last_tail } else { [0, 0] };
+            for f in 0..ramp {
+                let alpha = (f + 1) as f32 / (ramp as f32);
+                let inv = 1.0 - alpha;
+                for c in 0..ch {
+                    let idx = f * ch + c;
+                    let mixed = (start[c] as f32) * inv + (pcm[idx] as f32) * alpha;
+                    pcm[idx] = mixed.round().clamp(-32768.0, 32767.0) as i16;
+                }
+            }
+        }
+        let last_base = (frames - 1) * ch;
+        for c in 0..ch {
+            self.last_tail[c] = pcm[last_base + c];
+        }
+        self.has_tail = true;
+    }
+}
+
+#[cfg(windows)]
+unsafe fn get_default_render_endpoint_id() -> Option<String> {
+    let enumerator =
+        CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+    let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+    let id_pwstr = device.GetId().ok()?;
+    if id_pwstr.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    while *id_pwstr.0.add(len) != 0 {
+        len += 1;
+    }
+    let slice = std::slice::from_raw_parts(id_pwstr.0, len);
+    let id = String::from_utf16_lossy(slice);
+    CoTaskMemFree(Some(id_pwstr.0 as *const std::ffi::c_void));
+    Some(id)
+}
+
+#[cfg(windows)]
+struct WasapiEndpointState {
+    audio_client: IAudioClient,
+    render_client: IAudioRenderClient,
+    buffer_frame_count: u32,
+    wasapi_is_float: bool,
+    endpoint_id: Option<String>,
+}
+
+#[cfg(windows)]
+unsafe fn open_default_wasapi_endpoint(
+    sample_rate: u32,
+    channels: u16,
+) -> Option<WasapiEndpointState> {
+    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    let enumerator =
+        CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+    let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+    let endpoint_id = device.GetId().ok().and_then(|p| {
+        if p.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while *p.0.add(len) != 0 {
+            len += 1;
+        }
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(p.0, len));
+        CoTaskMemFree(Some(p.0 as *const std::ffi::c_void));
+        Some(s)
+    });
+    let client = device.Activate::<IAudioClient>(CLSCTX_ALL, None).ok()?;
+    // 40ms in 100ns units
+    let buffer_duration = 400_000i64;
+    let stream_flags = 0x8000_0000 | 0x0800_0000; // AUTOCONVERTPCM | SRC_DEFAULT_QUALITY
+
+    let float_block_align = channels * 4;
+    let wfx_float = WAVEFORMATEX {
+        wFormatTag: WAVE_FORMAT_IEEE_FLOAT,
+        nChannels: channels,
+        nSamplesPerSec: sample_rate,
+        nAvgBytesPerSec: sample_rate * (float_block_align as u32),
+        nBlockAlign: float_block_align,
+        wBitsPerSample: 32,
+        cbSize: 0,
+    };
+
+    let mut is_float = true;
+    let mut init_res = client.Initialize(
+        AUDCLNT_SHAREMODE_SHARED,
+        stream_flags,
+        buffer_duration,
+        0,
+        &wfx_float,
+        None,
+    );
+
+    if init_res.is_err() {
+        is_float = false;
+        let pcm_block_align = channels * 2;
+        let wfx_pcm = WAVEFORMATEX {
+            wFormatTag: WAVE_FORMAT_PCM,
+            nChannels: channels,
+            nSamplesPerSec: sample_rate,
+            nAvgBytesPerSec: sample_rate * (pcm_block_align as u32),
+            nBlockAlign: pcm_block_align,
+            wBitsPerSample: 16,
+            cbSize: 0,
+        };
+        init_res = client.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            stream_flags,
+            buffer_duration,
+            0,
+            &wfx_pcm,
+            None,
+        );
+    }
+
+    if init_res.is_err() {
+        return None;
+    }
+    let buf_frames = client.GetBufferSize().ok()?;
+    let render = client.GetService::<IAudioRenderClient>().ok()?;
+    Some(WasapiEndpointState {
+        audio_client: client,
+        render_client: render,
+        buffer_frame_count: buf_frames,
+        wasapi_is_float: is_float,
+        endpoint_id,
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioStackProbe {
@@ -206,8 +377,10 @@ pub struct WasapiOpusAudioRenderer {
     log_fn: Arc<dyn Fn(&str) + Send + Sync>,
     packets_received: u64,
     opus_decoder: Option<OpusDecoder>,
+    declick: AudioDeclickSmoother,
     started: AtomicBool,
     last_reopen_attempt: Option<Instant>,
+    last_default_poll: Instant,
 
     #[cfg(windows)]
     audio_client: Option<IAudioClient>,
@@ -217,6 +390,8 @@ pub struct WasapiOpusAudioRenderer {
     buffer_frame_count: u32,
     #[cfg(windows)]
     wasapi_is_float: bool,
+    #[cfg(windows)]
+    active_endpoint_id: Option<String>,
 }
 
 unsafe impl Send for WasapiOpusAudioRenderer {}
@@ -257,8 +432,10 @@ impl WasapiOpusAudioRenderer {
             log_fn,
             packets_received: 0,
             opus_decoder,
+            declick: AudioDeclickSmoother::new(sample_rate, channels),
             started: AtomicBool::new(false),
             last_reopen_attempt: None,
+            last_default_poll: Instant::now(),
             #[cfg(windows)]
             audio_client: None,
             #[cfg(windows)]
@@ -267,6 +444,8 @@ impl WasapiOpusAudioRenderer {
             buffer_frame_count: 0,
             #[cfg(windows)]
             wasapi_is_float: true,
+            #[cfg(windows)]
+            active_endpoint_id: None,
         };
 
         #[cfg(windows)]
@@ -278,86 +457,61 @@ impl WasapiOpusAudioRenderer {
     #[cfg(windows)]
     fn init_windows(&mut self) {
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-
-            // Open WASAPI default render device (40ms low-latency shared buffer).
-            // Prefer native 32-bit IEEE float; fall back to 16-bit PCM if needed.
-            if let Ok(enumerator) =
-                CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
-            {
-                if let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) {
-                    if let Ok(client) = device.Activate::<IAudioClient>(CLSCTX_ALL, None) {
-                        // 40ms in 100ns units
-                        let buffer_duration = 400_000i64;
-                        let stream_flags = 0x8000_0000 | 0x0800_0000; // AUTOCONVERTPCM | SRC_DEFAULT_QUALITY
-
-                        let float_block_align = self.channels * 4;
-                        let wfx_float = WAVEFORMATEX {
-                            wFormatTag: WAVE_FORMAT_IEEE_FLOAT,
-                            nChannels: self.channels,
-                            nSamplesPerSec: self.sample_rate,
-                            nAvgBytesPerSec: self.sample_rate * (float_block_align as u32),
-                            nBlockAlign: float_block_align,
-                            wBitsPerSample: 32,
-                            cbSize: 0,
-                        };
-
-                        let mut is_float = true;
-                        let mut init_res = client.Initialize(
-                            AUDCLNT_SHAREMODE_SHARED,
-                            stream_flags,
-                            buffer_duration,
-                            0,
-                            &wfx_float,
-                            None,
-                        );
-
-                        if init_res.is_err() {
-                            is_float = false;
-                            let pcm_block_align = self.channels * 2;
-                            let wfx_pcm = WAVEFORMATEX {
-                                wFormatTag: WAVE_FORMAT_PCM,
-                                nChannels: self.channels,
-                                nSamplesPerSec: self.sample_rate,
-                                nAvgBytesPerSec: self.sample_rate * (pcm_block_align as u32),
-                                nBlockAlign: pcm_block_align,
-                                wBitsPerSample: 16,
-                                cbSize: 0,
-                            };
-                            init_res = client.Initialize(
-                                AUDCLNT_SHAREMODE_SHARED,
-                                stream_flags,
-                                buffer_duration,
-                                0,
-                                &wfx_pcm,
-                                None,
-                            );
-                        }
-
-                        if init_res.is_ok() {
-                            if let (Ok(buf_frames), Ok(render)) = (
-                                client.GetBufferSize(),
-                                client.GetService::<IAudioRenderClient>(),
-                            ) {
-                                self.buffer_frame_count = buf_frames;
-                                self.wasapi_is_float = is_float;
-                                self.audio_client = Some(client);
-                                self.render_client = Some(render);
-                                (self.log_fn)(&format!(
-                                    "WASAPI 音频渲染已就绪 ({}Hz, {}ch, {}, 缓冲 {} 帧)",
-                                    self.sample_rate,
-                                    self.channels,
-                                    if is_float { "f32" } else { "i16" },
-                                    buf_frames
-                                ));
-                            }
-                        } else {
-                            (self.log_fn)("WASAPI PCM 自动转换初始化失败，音频将静音降级");
-                        }
-                    }
-                }
+            if let Some(ep) = open_default_wasapi_endpoint(self.sample_rate, self.channels) {
+                self.buffer_frame_count = ep.buffer_frame_count;
+                self.wasapi_is_float = ep.wasapi_is_float;
+                self.audio_client = Some(ep.audio_client);
+                self.render_client = Some(ep.render_client);
+                self.active_endpoint_id = ep.endpoint_id;
+                (self.log_fn)(&format!(
+                    "WASAPI 音频渲染已就绪 ({}Hz, {}ch, {}, 缓冲 {} 帧)",
+                    self.sample_rate,
+                    self.channels,
+                    if self.wasapi_is_float { "f32" } else { "i16" },
+                    self.buffer_frame_count
+                ));
+            } else {
+                (self.log_fn)("WASAPI PCM 自动转换初始化失败，音频将静音降级");
             }
         }
+    }
+
+    /// Make-before-break hot-swap onto a newly selected Windows default output device.
+    /// Keeps the existing playback stream alive if opening or starting the new endpoint fails.
+    #[cfg(windows)]
+    unsafe fn hot_swap_if_default_endpoint_changed(&mut self) {
+        if self.last_default_poll.elapsed() < WASAPI_DEFAULT_POLL_INTERVAL {
+            return;
+        }
+        self.last_default_poll = Instant::now();
+        let Some(current_default_id) = get_default_render_endpoint_id() else {
+            return;
+        };
+        if self.active_endpoint_id.as_deref() == Some(current_default_id.as_str()) {
+            return;
+        }
+        let Some(next_ep) = open_default_wasapi_endpoint(self.sample_rate, self.channels) else {
+            return;
+        };
+        if self.started.load(Ordering::Acquire) && next_ep.audio_client.Start().is_err() {
+            return;
+        }
+        // Atomic swap: stop and release old endpoint only after replacement stream is running.
+        if let Some(old_client) = self.audio_client.replace(next_ep.audio_client) {
+            let _ = old_client.Stop();
+        }
+        self.render_client = Some(next_ep.render_client);
+        self.buffer_frame_count = next_ep.buffer_frame_count;
+        self.wasapi_is_float = next_ep.wasapi_is_float;
+        self.active_endpoint_id = next_ep.endpoint_id.or(Some(current_default_id));
+        self.declick.mark_discontinuity();
+        (self.log_fn)(&format!(
+            "检测到系统默认音频输出设备热切换，已无缝迁移 WASAPI 渲染通道 ({}Hz, {}ch, {}, 缓冲 {} 帧)",
+            self.sample_rate,
+            self.channels,
+            if self.wasapi_is_float { "f32" } else { "i16" },
+            self.buffer_frame_count
+        ));
     }
 
     pub fn start(&self) {
@@ -400,6 +554,8 @@ impl WasapiOpusAudioRenderer {
             }
             self.render_client = None;
             self.buffer_frame_count = 0;
+            self.active_endpoint_id = None;
+            self.declick.mark_discontinuity();
 
             self.init_windows();
 
@@ -415,24 +571,25 @@ impl WasapiOpusAudioRenderer {
     }
 
     /// Writes decoded `pcm_i16` frames to the active WASAPI render buffer.
-    /// Returns `Err(hr_code)` if a WASAPI call fails so the caller can trigger device recovery.
+    /// Returns `Ok(truncated)` where `truncated == true` when buffer overflow dropped tail frames,
+    /// or `Err(hr_code)` if a WASAPI call fails so the caller can trigger device recovery.
     #[cfg(windows)]
-    unsafe fn write_pcm_to_wasapi(&self, pcm_i16: &[i16]) -> Result<(), i32> {
+    unsafe fn write_pcm_to_wasapi(&self, pcm_i16: &[i16]) -> Result<bool, i32> {
         let (Some(audio_client), Some(render_client)) = (&self.audio_client, &self.render_client)
         else {
-            return Ok(());
+            return Ok(false);
         };
 
         let ch = self.channels.max(1) as u32;
         let frames = (pcm_i16.len() as u32) / ch;
         if frames == 0 {
-            return Ok(());
+            return Ok(false);
         }
         let padding = audio_client.GetCurrentPadding().map_err(|e| e.code().0)?;
         let available = self.buffer_frame_count.saturating_sub(padding);
         let to_write = frames.min(available);
         if to_write == 0 {
-            return Ok(());
+            return Ok(true);
         }
 
         let dst = render_client.GetBuffer(to_write).map_err(|e| e.code().0)?;
@@ -454,7 +611,7 @@ impl WasapiOpusAudioRenderer {
         render_client
             .ReleaseBuffer(to_write, 0)
             .map_err(|e| e.code().0)?;
-        Ok(())
+        Ok(to_write < frames)
     }
 
     /// Decodes a single Opus audio packet (or runs PLC when `opus_bytes` is empty)
@@ -480,11 +637,15 @@ impl WasapiOpusAudioRenderer {
     pub fn decode_and_play(&mut self, opus_bytes: &[u8]) {
         self.packets_received += 1;
 
-        let Some(pcm_i16) = self.decode_packet_to_i16(opus_bytes) else {
+        let is_plc = opus_bytes.is_empty();
+        let Some(mut pcm_i16) = self.decode_packet_to_i16(opus_bytes) else {
             return;
         };
         if pcm_i16.is_empty() {
             return;
+        }
+        if is_plc {
+            self.declick.mark_discontinuity();
         }
 
         #[cfg(windows)]
@@ -493,19 +654,35 @@ impl WasapiOpusAudioRenderer {
                 if !self.reopen_wasapi_endpoint(false) {
                     return;
                 }
+            } else {
+                self.hot_swap_if_default_endpoint_changed();
             }
 
-            if let Err(hr_code) = self.write_pcm_to_wasapi(&pcm_i16) {
-                if is_wasapi_device_invalidated_hr(hr_code) {
-                    (self.log_fn)(&format!(
-                        "检测到系统默认音频输出设备变更 (HRESULT={:#010x})，正在自动重建 WASAPI 渲染通道...",
-                        hr_code as u32
-                    ));
-                    if self.reopen_wasapi_endpoint(true) {
-                        let _ = self.write_pcm_to_wasapi(&pcm_i16);
+            self.declick.process_in_place(&mut pcm_i16);
+
+            match self.write_pcm_to_wasapi(&pcm_i16) {
+                Ok(true) => {
+                    // Tail was truncated due to WASAPI buffer overflow; smooth next boundary.
+                    self.declick.mark_discontinuity();
+                }
+                Ok(false) => {}
+                Err(hr_code) => {
+                    if is_wasapi_device_invalidated_hr(hr_code) {
+                        (self.log_fn)(&format!(
+                            "检测到系统默认音频输出设备变更 (HRESULT={:#010x})，正在自动重建 WASAPI 渲染通道...",
+                            hr_code as u32
+                        ));
+                        if self.reopen_wasapi_endpoint(true) {
+                            self.declick.process_in_place(&mut pcm_i16);
+                            let _ = self.write_pcm_to_wasapi(&pcm_i16);
+                        }
                     }
                 }
             }
+        }
+        #[cfg(not(windows))]
+        {
+            self.declick.process_in_place(&mut pcm_i16);
         }
     }
 }
@@ -594,5 +771,35 @@ mod tests {
         assert!(!is_wasapi_device_invalidated_hr(0));
         assert!(!is_wasapi_device_invalidated_hr(0x8007_000Eu32 as i32));
         assert!(!is_wasapi_device_invalidated_hr(0x8889_0006u32 as i32));
+    }
+
+    #[test]
+    fn declick_smoother_ramps_across_discontinuity_and_passes_continuous_frames_unchanged() {
+        let mut smoother = AudioDeclickSmoother::new(48_000, 2);
+        // First continuous frame: no discontinuity marked -> untouched
+        let mut frame1 = vec![0i16; 480];
+        frame1[478] = 0;
+        frame1[479] = 0;
+        smoother.process_in_place(&mut frame1);
+        assert_eq!(frame1[0], 0);
+
+        // Mark discontinuity before sudden step jump to 10_000 -> must smoothly ramp across 5ms
+        smoother.mark_discontinuity();
+        let mut frame2 = vec![10_000i16; 480];
+        smoother.process_in_place(&mut frame2);
+        assert!(frame2[0] < 500, "first sample after step should start near prior tail, got {}", frame2[0]);
+        assert!(
+            frame2[240] > frame2[0] && frame2[240] < frame2[478],
+            "midpoint should interpolate smoothly: start={}, mid={}, end={}",
+            frame2[0],
+            frame2[240],
+            frame2[478]
+        );
+        assert_eq!(frame2[478], 10_000);
+
+        // Next continuous frame without discontinuity -> completely untouched
+        let mut frame3 = vec![10_000i16; 480];
+        smoother.process_in_place(&mut frame3);
+        assert_eq!(frame3[0], 10_000);
     }
 }

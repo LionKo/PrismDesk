@@ -11,6 +11,7 @@ pub mod files;
 pub mod input;
 pub mod input_guard;
 pub mod ipc;
+pub mod lan_discovery;
 #[cfg(windows)]
 mod lock_screen;
 pub mod log_ring;
@@ -120,6 +121,27 @@ impl HostEngine {
         let log_path = config.data_dir.join("logs").join("prismdesk.log");
         let logs = HostLogRing::new(500, Some(log_path));
         let settings = load_host_settings(&config.data_dir);
+        match crate::vda::recover_orphaned_display_sentinel(&config.data_dir) {
+            Ok(crate::vda::SentinelRecoveryOutcome::RestoredPhysicalAndCleaned) => {
+                logs.warn(
+                    "vda",
+                    "Detected orphaned exclusive virtual display sentinel from crashed session; restored physical displays",
+                );
+            }
+            Ok(crate::vda::SentinelRecoveryOutcome::PhysicalAlreadyActiveCleaned) => {
+                logs.info(
+                    "vda",
+                    "Cleaned stale display recovery sentinel (physical displays already active)",
+                );
+            }
+            Err(e) => {
+                logs.warn(
+                    "vda",
+                    format!("Orphaned display recovery sentinel check failed: {e}"),
+                );
+            }
+            Ok(_) => {}
+        }
         let vda = Arc::new(VirtualDisplayManager::new_windows());
         let privacy = HostPrivacyCoordinator::new_windows(
             config.data_dir.clone(),
@@ -394,6 +416,36 @@ impl HostEngine {
         let vport = self.config.video_port;
         let cport = self.config.control_port;
         let aport = self.config.audio_port;
+        // Spawn zero-config LAN UDP discovery responder alongside production listeners
+        // (skipped when tests bind ephemeral port 0 so parallel test engines never collide on 47988).
+        if self.config.https_port != 0 {
+            let lan_id = crate::lan_discovery::LanResponderIdentity {
+                hostname: self.hostname.clone(),
+                unique_id: self.identity.unique_id.clone(),
+                cert_fingerprint: self.identity.fingerprint_sha256.clone(),
+                https_port: bound_https,
+                mac: crate::lan_discovery::detect_primary_mac(),
+            };
+            let lan_stop_rx = stop_rx.clone();
+            let lan_logs = self.logs.clone();
+            tokio::spawn(async move {
+                match crate::lan_discovery::spawn_lan_discovery_responder(
+                    crate::lan_discovery::LAN_DISCOVERY_PORT,
+                    lan_id,
+                    lan_stop_rx,
+                )
+                .await
+                {
+                    Ok((port, _handle)) => {
+                        lan_logs.info("engine", format!("LAN UDP discovery responder active on UDP {port}"));
+                    }
+                    Err(e) => {
+                        lan_logs.warn("engine", format!("LAN UDP discovery responder skipped: {e}"));
+                    }
+                }
+            });
+        }
+
         tokio::spawn(async move {
             serve_rtsp_with_caps(
                 rtsp_listener,

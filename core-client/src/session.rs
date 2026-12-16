@@ -1970,7 +1970,7 @@ fn spawn_session_sync_workers(
                 let mut since_seq: u64 = 0;
                 let recover = recovery_launch.map(|id| format!("&recover={id}")).unwrap_or_default();
                 while !win.is_closed() && !stop.load(Ordering::Acquire) {
-                    let path = format!("/prismdesk/cursor?since={since_seq}&timeout_ms=2000{recover}");
+                    let path = format!("/prismdesk/cursor?since={since_seq}&timeout_ms=2000&ref=1{recover}");
                     let result = sess.request_binary("GET", &path, &[], &[], Duration::from_secs(6));
                     if let Ok(resp) = &result {
                         if accepts_video_restart(recovery_launch,
@@ -2145,13 +2145,28 @@ fn spawn_session_sync_workers(
                 ) else {
                     return;
                 };
-                // Snapshot initial sequence so we only push new local copies made during the session
+                // Event-driven clipboard push watcher woken immediately by WM_CLIPBOARDUPDATE
+                // (with a 1s fallback timeout so shutdown & non-Windows targets stay responsive).
+                let wakeup = win.clipboard_wakeup();
                 let mut last_seq = crate::clipboard::local_clipboard_sequence_number();
+                let mut seen_wakeup_gen = wakeup.0.lock().map(|g| *g).unwrap_or(0);
                 while !win.is_closed()
                     && !stop.load(Ordering::Acquire)
                     && supported.load(Ordering::Acquire)
                 {
-                    thread::sleep(Duration::from_millis(220));
+                    if let Ok(guard) = wakeup.0.lock() {
+                        if *guard == seen_wakeup_gen {
+                            let (after, _) = wakeup
+                                .1
+                                .wait_timeout(guard, Duration::from_millis(1000))
+                                .unwrap_or_else(|e| e.into_inner());
+                            seen_wakeup_gen = *after;
+                        } else {
+                            seen_wakeup_gen = *guard;
+                        }
+                    } else {
+                        thread::sleep(Duration::from_millis(250));
+                    }
                     if win.is_closed() || stop.load(Ordering::Acquire) {
                         break;
                     }

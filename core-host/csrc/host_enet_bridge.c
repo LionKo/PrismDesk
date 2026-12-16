@@ -186,6 +186,20 @@ void pd_enet_peer_disconnect(ENetHost* host, uint32_t peer_id, uint32_t data) {
     enet_host_flush(host);
 }
 
+uint32_t pd_enet_peer_rtt_ms(ENetHost* host, uint32_t peer_id) {
+    if (host == NULL || peer_id == 0 || (size_t)(peer_id - 1u) >= host->peerCount) {
+        return 0;
+    }
+    ENetPeer* peer = &host->peers[peer_id - 1u];
+    if (peer->state != ENET_PEER_STATE_CONNECTED) {
+        return 0;
+    }
+    if (peer->lastRoundTripTime > 0) {
+        return (uint32_t)peer->lastRoundTripTime;
+    }
+    return (uint32_t)peer->roundTripTime;
+}
+
 void pd_enet_host_destroy(ENetHost* host) {
     if (host != NULL) {
         enet_host_destroy(host);

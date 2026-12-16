@@ -514,6 +514,12 @@ async fn handle_http_connection<S>(
 
     let mut carry: Vec<u8> = Vec::new();
     let mut requests_served: u32 = 0;
+    // Per-connection LRU-aligned set of cursor shape hashes already transmitted on this keep-alive
+    // mTLS connection (matches client's 64-slot HCURSOR cache for zero-pixel shape-ref switches).
+    let mut sent_cursor_hashes: std::collections::HashSet<[u8; 8]> =
+        std::collections::HashSet::new();
+    let mut sent_cursor_order: std::collections::VecDeque<[u8; 8]> =
+        std::collections::VecDeque::new();
 
     loop {
         let read_timeout = if requests_served == 0 {
@@ -590,9 +596,29 @@ async fn handle_http_connection<S>(
                             headers.push(("X-PrismDesk-Video-Restart", launch.to_string()));
                         }
                     }
+                    let client_supports_ref = head
+                        .query
+                        .get("ref")
+                        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
                     match cursor {
                         Some(snap) => {
-                            let wire = snap.encode_wire();
+                            let wire = if client_supports_ref {
+                                snap.encode_wire_with_known(Some(&sent_cursor_hashes))
+                            } else {
+                                snap.encode_wire()
+                            };
+                            if client_supports_ref {
+                                if let Some(ref shape) = snap.shape {
+                                    if sent_cursor_hashes.insert(shape.hash_prefix) {
+                                        sent_cursor_order.push_back(shape.hash_prefix);
+                                        if sent_cursor_order.len() > 64 {
+                                            if let Some(evicted) = sent_cursor_order.pop_front() {
+                                                sent_cursor_hashes.remove(&evicted);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             headers.push(("X-Cursor-Seq", snap.seq.to_string()));
                             write_http_response(
                                 &mut stream,
@@ -1065,6 +1091,21 @@ async fn handle_http_connection<S>(
                     handle_file_download_stream(&mut stream, &token, peer, &state).await;
                     false
                 }
+                "/prismdesk/files/range" => {
+                    let token = head.query.get("id").cloned().unwrap_or_default();
+                    let offset = head
+                        .query
+                        .get("offset")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    let len = head
+                        .query
+                        .get("len")
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(1024 * 1024)
+                        .min(crate::files::MAX_FILE_RANGE_CHUNK_BYTES);
+                    handle_file_range_stream(&mut stream, &token, offset, len, &state, allow_keep_alive).await
+                }
                 _ => {
                     let _ = write_http_response(
                         &mut stream,
@@ -1351,6 +1392,97 @@ async fn handle_file_download_stream<S>(
         "files",
         format!("Sent copied file '{name}' ({sent} bytes) to {}", peer.ip()),
     );
+}
+
+async fn handle_file_range_stream<S>(
+    stream: &mut S,
+    token: &str,
+    offset: u64,
+    len: usize,
+    state: &NvHttpState,
+    allow_keep_alive: bool,
+) -> bool
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncSeekExt;
+
+    let Some((path, _name, size)) = state.downloads.lookup(token) else {
+        let _ = write_http_response(
+            stream,
+            404,
+            "application/json; charset=utf-8",
+            &[],
+            &json_error_bytes("Download token not found or expired"),
+            false,
+        )
+        .await;
+        return false;
+    };
+    if offset > size {
+        let _ = write_http_response(
+            stream,
+            416,
+            "application/json; charset=utf-8",
+            &[],
+            &json_error_bytes("Range offset exceeds file size"),
+            allow_keep_alive,
+        )
+        .await;
+        return allow_keep_alive;
+    }
+    let to_read = ((size - offset) as usize).min(len);
+    let mut file = match tokio::fs::File::open(&path).await {
+        Ok(f) => f,
+        Err(err) => {
+            let _ = write_http_response(
+                stream,
+                404,
+                "application/json; charset=utf-8",
+                &[],
+                &json_error_bytes(&format!("failed to open file: {err}")),
+                false,
+            )
+            .await;
+            return false;
+        }
+    };
+    if offset > 0 && file.seek(std::io::SeekFrom::Start(offset)).await.is_err() {
+        let _ = write_http_response(
+            stream,
+            500,
+            "application/json; charset=utf-8",
+            &[],
+            &json_error_bytes("file seek failed"),
+            false,
+        )
+        .await;
+        return false;
+    }
+    let mut buf = vec![0u8; to_read];
+    let mut filled = 0usize;
+    while filled < to_read {
+        match file.read(&mut buf[filled..]).await {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(_) => break,
+        }
+    }
+    buf.truncate(filled);
+    let headers = [
+        ("X-File-Size", size.to_string()),
+        ("X-Range-Offset", offset.to_string()),
+    ];
+    write_http_response(
+        stream,
+        200,
+        "application/octet-stream",
+        &headers,
+        &buf,
+        allow_keep_alive,
+    )
+    .await
+        && allow_keep_alive
 }
 
 fn percent_encode_ascii(s: &str) -> String {

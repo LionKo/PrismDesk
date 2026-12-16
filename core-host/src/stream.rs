@@ -16,9 +16,9 @@ use core_opus::{
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
@@ -207,6 +207,8 @@ pub struct SessionTelemetry {
     pub d3d11_zero_copy: AtomicBool,
     pub color_range_full: AtomicBool,
     pub loss_events_pending: AtomicU64,
+    pub latest_enet_rtt_ms: AtomicU32,
+    pub enet_rtt_sample_seq: AtomicU64,
     pub encoder_name: Mutex<String>,
 }
 
@@ -334,7 +336,207 @@ impl VideoRecovery {
     }
 }
 
-/// Dynamic bitrate & FEC controller driven by client `CTL_PTYPE_LOSS_STATS` / `CTL_PTYPE_FRAME_FEC_STATUS`.
+/// RAII host sleep/display-off prevention during active streaming sessions.
+struct StreamWakeLock;
+
+impl StreamWakeLock {
+    fn acquire() -> Self {
+        #[cfg(windows)]
+        unsafe {
+            use windows::Win32::System::Power::{
+                SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
+            };
+            let _ =
+                SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+        }
+        Self
+    }
+}
+
+impl Drop for StreamWakeLock {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            use windows::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS};
+            let _ = SetThreadExecutionState(ES_CONTINUOUS);
+        }
+    }
+}
+
+/// Sliding-window DXGI failure circuit breaker:
+/// If DXGI fails 3 times within 10s (outside a 2s post-reopen grace period), falls back to
+/// reusable single-output GDI capture and probes DXGI recovery every 15s.
+#[derive(Debug, Clone)]
+pub(crate) struct DxgiRecoveryTracker {
+    failure_times: std::collections::VecDeque<Instant>,
+    grace_until: Option<Instant>,
+    gdi_fallback: bool,
+    next_dxgi_probe: Option<Instant>,
+}
+
+impl Default for DxgiRecoveryTracker {
+    fn default() -> Self {
+        Self {
+            failure_times: std::collections::VecDeque::new(),
+            grace_until: None,
+            gdi_fallback: false,
+            next_dxgi_probe: None,
+        }
+    }
+}
+
+impl DxgiRecoveryTracker {
+    const FAILURE_WINDOW: Duration = Duration::from_secs(10);
+    const MAX_FAILURES_IN_WINDOW: usize = 3;
+    const REOPEN_GRACE: Duration = Duration::from_secs(2);
+    const DXGI_PROBE_INTERVAL: Duration = Duration::from_secs(15);
+
+    pub(crate) fn in_gdi_fallback(&self) -> bool {
+        self.gdi_fallback
+    }
+
+    pub(crate) fn on_dxgi_reopened(&mut self, now: Instant) {
+        self.grace_until = Some(now + Self::REOPEN_GRACE);
+        self.gdi_fallback = false;
+        self.next_dxgi_probe = None;
+    }
+
+    pub(crate) fn on_dxgi_frame(&mut self) {
+        self.grace_until = None;
+        self.failure_times.clear();
+        self.gdi_fallback = false;
+        self.next_dxgi_probe = None;
+    }
+
+    /// Records a DXGI open/capture failure. Returns `true` when the circuit breaker trips into
+    /// GDI fallback mode.
+    pub(crate) fn record_dxgi_failure(&mut self, now: Instant) -> bool {
+        if self.gdi_fallback {
+            return true;
+        }
+        while let Some(&front) = self.failure_times.front() {
+            if now.saturating_duration_since(front) > Self::FAILURE_WINDOW {
+                self.failure_times.pop_front();
+            } else {
+                break;
+            }
+        }
+        self.failure_times.push_back(now);
+        let in_grace = self.grace_until.is_some_and(|g| now < g);
+        if !in_grace && self.failure_times.len() >= Self::MAX_FAILURES_IN_WINDOW {
+            self.gdi_fallback = true;
+            self.next_dxgi_probe = Some(now + Self::DXGI_PROBE_INTERVAL);
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn should_probe_dxgi(&mut self, now: Instant) -> bool {
+        if !self.gdi_fallback {
+            return false;
+        }
+        if self.next_dxgi_probe.is_none_or(|t| now >= t) {
+            self.next_dxgi_probe = Some(now + Self::DXGI_PROBE_INTERVAL);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Tracks consecutive MFT encode failures so broken hardware MFTs are blacklisted immediately
+/// rather than spinning in a 4s stall loop.
+#[derive(Debug, Default)]
+pub(crate) struct EncoderFailureTracker {
+    has_produced_frame: bool,
+    consecutive_errors: u8,
+}
+
+impl EncoderFailureTracker {
+    pub(crate) fn on_new_encoder(&mut self) {
+        self.has_produced_frame = false;
+        self.consecutive_errors = 0;
+    }
+
+    pub(crate) fn on_success(&mut self, produced_frames: usize) {
+        self.consecutive_errors = 0;
+        if produced_frames > 0 {
+            self.has_produced_frame = true;
+        }
+    }
+
+    /// Returns `true` when the active MFT should be blacklisted and replaced immediately.
+    pub(crate) fn on_error(&mut self) -> bool {
+        self.consecutive_errors = self.consecutive_errors.saturating_add(1);
+        let threshold = if self.has_produced_frame { 3 } else { 2 };
+        self.consecutive_errors >= threshold
+    }
+}
+
+/// 20-sample congestion-resistant baseline RTT tracker.
+/// Immediately adopts lower RTTs, and only drifts baseline upward slowly when the recent
+/// half-window floor stops climbing (preventing bufferbloat queues from polluting baseline).
+#[derive(Debug, Clone)]
+pub struct RttBaselineTracker {
+    window: VecDeque<u32>,
+    baseline_ms: Option<u32>,
+}
+
+impl Default for RttBaselineTracker {
+    fn default() -> Self {
+        Self {
+            window: VecDeque::with_capacity(20),
+            baseline_ms: None,
+        }
+    }
+}
+
+impl RttBaselineTracker {
+    const WINDOW_SAMPLES: usize = 20;
+
+    /// Records a new RTT sample (ms) and returns the estimated queuing excess delay (`rtt - baseline`).
+    pub fn record(&mut self, rtt_ms: u32) -> u32 {
+        let clamped = rtt_ms.clamp(1, 10_000);
+        if self.window.len() >= Self::WINDOW_SAMPLES {
+            self.window.pop_front();
+        }
+        self.window.push_back(clamped);
+
+        match self.baseline_ms {
+            None => {
+                self.baseline_ms = Some(clamped);
+            }
+            Some(base) if clamped < base => {
+                self.baseline_ms = Some(clamped);
+            }
+            Some(base) if self.window.len() == Self::WINDOW_SAMPLES => {
+                let half = Self::WINDOW_SAMPLES / 2;
+                let older_min = self.window.iter().take(half).copied().min().unwrap_or(base);
+                let recent_min = self.window.iter().skip(half).copied().min().unwrap_or(base);
+                // Only drift baseline up if the floor is stable (not still climbing from congestion).
+                if recent_min <= older_min.saturating_add(10) && recent_min > base {
+                    let step = ((recent_min - base) / 2).clamp(1, 50);
+                    self.baseline_ms = Some(base.saturating_add(step));
+                }
+            }
+            _ => {}
+        }
+
+        let baseline = self.baseline_ms.unwrap_or(clamped);
+        clamped.saturating_sub(baseline)
+    }
+
+    pub fn baseline_ms(&self) -> Option<u32> {
+        self.baseline_ms
+    }
+}
+
+/// Dynamic bitrate, FEC & congestion-adaptive FPS controller driven by both client packet loss
+/// (`CTL_PTYPE_LOSS_STATS` / `CTL_PTYPE_FRAME_FEC_STATUS`) and ENet RTT excess queuing delay.
 #[derive(Debug, Clone)]
 pub struct AdaptiveBitrateController {
     configured_kbps: u32,
@@ -344,11 +546,29 @@ pub struct AdaptiveBitrateController {
     fec_percentage: u8,
     last_loss_at: Option<Instant>,
     last_step_at: Instant,
+    // Dual-loop RTT excess delay & motion-gated ramp state:
+    rtt_baseline: RttBaselineTracker,
+    configured_fps: u32,
+    effective_fps: u32,
+    fps_before_congestion: Option<u32>,
+    consecutive_high_excess: u8,
+    consecutive_severe_excess: u8,
+    consecutive_clean_rtt: u8,
+    restore_guard_samples: u8,
+    last_delay_step_at: Instant,
+    motion_window_start: Instant,
+    active_frames_in_window: u32,
+    recent_active_frames: u32,
 }
 
 impl AdaptiveBitrateController {
     pub fn new(configured_kbps: u32, now: Instant) -> Self {
+        Self::with_fps(configured_kbps, 60, now)
+    }
+
+    pub fn with_fps(configured_kbps: u32, configured_fps: u32, now: Instant) -> Self {
         let clamped = configured_kbps.clamp(500, 150_000);
+        let fps = configured_fps.clamp(15, 240);
         Self {
             configured_kbps: clamped,
             ceiling_kbps: clamped,
@@ -357,11 +577,44 @@ impl AdaptiveBitrateController {
             fec_percentage: DEFAULT_FEC_PERCENTAGE,
             last_loss_at: None,
             last_step_at: now,
+            rtt_baseline: RttBaselineTracker::default(),
+            configured_fps: fps,
+            effective_fps: fps,
+            fps_before_congestion: None,
+            consecutive_high_excess: 0,
+            consecutive_severe_excess: 0,
+            consecutive_clean_rtt: 0,
+            restore_guard_samples: 0,
+            last_delay_step_at: now - Duration::from_secs(5),
+            motion_window_start: now,
+            active_frames_in_window: 0,
+            recent_active_frames: 0,
         }
     }
 
     pub fn current_kbps(&self) -> u32 {
         self.current_kbps
+    }
+
+    pub fn effective_fps(&self) -> u32 {
+        self.effective_fps
+    }
+
+    /// Records a real captured desktop frame (excluding static refine/keepalive) for motion-gated ABR.
+    pub fn record_active_frame(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.motion_window_start) >= Duration::from_secs(3) {
+            self.recent_active_frames = self.active_frames_in_window;
+            self.active_frames_in_window = 0;
+            self.motion_window_start = now;
+        }
+        self.active_frames_in_window = self.active_frames_in_window.saturating_add(1);
+    }
+
+    pub fn has_recent_motion(&self, now: Instant) -> bool {
+        if now.saturating_duration_since(self.motion_window_start) >= Duration::from_secs(6) {
+            return false;
+        }
+        self.active_frames_in_window >= 6 || self.recent_active_frames >= 6
     }
 
     /// Preserve the negotiated target, including manual low-rate settings.
@@ -380,6 +633,110 @@ impl AdaptiveBitrateController {
         self.fec_percentage
     }
 
+    fn floor_kbps(&self) -> u32 {
+        (self.ceiling_kbps / 4).max(2_000).min(self.current_kbps)
+    }
+
+    /// Reacts to an ENet RTT sample (ms) to catch bufferbloat before packet loss occurs.
+    /// Applies bitrate-first reduction with single-spike immunity, falling back to temporary FPS
+    /// reduction with restore-guard anti-oscillation only under sustained severe queuing delay.
+    pub fn on_rtt_sample(&mut self, rtt_ms: u32, now: Instant) -> (Option<u32>, Option<u32>) {
+        let excess = self.rtt_baseline.record(rtt_ms);
+        let mut bitrate_changed = None;
+        let mut fps_changed = None;
+
+        // If inside restore guard window and congestion returns, roll back and cap recovery at 75%.
+        if self.restore_guard_samples > 0 {
+            if excess >= 200 {
+                self.restore_guard_samples = 0;
+                let reduced_fps = ((self.effective_fps as u32 * 3) / 4).max(15);
+                if reduced_fps < self.effective_fps {
+                    self.effective_fps = reduced_fps;
+                    self.fps_before_congestion = Some(reduced_fps);
+                    fps_changed = Some(self.effective_fps);
+                }
+            } else {
+                self.restore_guard_samples -= 1;
+            }
+        }
+
+        if excess >= 120 {
+            self.consecutive_high_excess = self.consecutive_high_excess.saturating_add(1);
+            self.consecutive_clean_rtt = 0;
+            if excess >= 250 {
+                self.consecutive_severe_excess = self.consecutive_severe_excess.saturating_add(1);
+            } else {
+                self.consecutive_severe_excess = 0;
+            }
+
+            // Require >=2 consecutive bad samples (ignore single-packet Wi-Fi/jitter spikes).
+            if self.consecutive_high_excess >= 2
+                && now.saturating_duration_since(self.last_delay_step_at)
+                    >= Duration::from_millis(1200)
+            {
+                self.recovering_route = false;
+                self.last_loss_at = Some(now);
+                self.last_delay_step_at = now;
+                let scale_pct: u64 = if excess >= 400 {
+                    65
+                } else if excess >= 220 {
+                    80
+                } else {
+                    90
+                };
+                let floor = self.floor_kbps();
+                let next = ((self.current_kbps as u64 * scale_pct) / 100) as u32;
+                let clamped = next.max(floor);
+                if clamped < self.current_kbps {
+                    self.current_kbps = clamped;
+                    self.last_step_at = now;
+                    bitrate_changed = Some(self.current_kbps);
+                }
+
+                // Bitrate-first rule: only drop FPS when bitrate is near floor or extreme excess (>=600ms).
+                let near_floor = self.current_kbps <= (floor.saturating_mul(110) / 100);
+                let should_drop_fps = (near_floor && self.consecutive_severe_excess >= 3)
+                    || (excess >= 600 && self.consecutive_high_excess >= 2);
+                if should_drop_fps && self.effective_fps > 15 {
+                    self.fps_before_congestion.get_or_insert(self.effective_fps);
+                    let next_fps = ((self.effective_fps * 4) / 5).max(15);
+                    if next_fps < self.effective_fps {
+                        self.effective_fps = next_fps;
+                        fps_changed = Some(self.effective_fps);
+                    }
+                }
+            }
+        } else {
+            self.consecutive_high_excess = 0;
+            self.consecutive_severe_excess = 0;
+            if excess < 40 {
+                self.consecutive_clean_rtt = self.consecutive_clean_rtt.saturating_add(1);
+                if self.consecutive_clean_rtt >= 2 && self.effective_fps < self.configured_fps {
+                    let target = self
+                        .fps_before_congestion
+                        .take()
+                        .unwrap_or(self.configured_fps)
+                        .min(self.configured_fps);
+                    if target > self.effective_fps {
+                        self.effective_fps = target;
+                        self.restore_guard_samples = 5;
+                        fps_changed = Some(self.effective_fps);
+                    } else if self.effective_fps < self.configured_fps {
+                        let next_fps = (self.effective_fps + 15).min(self.configured_fps);
+                        self.effective_fps = next_fps;
+                        self.restore_guard_samples = 5;
+                        fps_changed = Some(self.effective_fps);
+                    }
+                    self.consecutive_clean_rtt = 0;
+                }
+            } else {
+                self.consecutive_clean_rtt = 0;
+            }
+        }
+
+        (bitrate_changed, fps_changed)
+    }
+
     /// Reacts to a client packet-loss or FEC-recovery signal: bumps FEC immediately and steps
     /// bitrate down by 20% (at most once per 500ms) down to 25% of configured bitrate.
     pub fn on_loss(&mut self, now: Instant) -> Option<u32> {
@@ -389,7 +746,7 @@ impl AdaptiveBitrateController {
         if now.saturating_duration_since(self.last_step_at) < Duration::from_millis(500) {
             return None;
         }
-        let floor_kbps = (self.ceiling_kbps / 4).max(2_000).min(self.current_kbps);
+        let floor_kbps = self.floor_kbps();
         let next = ((self.current_kbps as u64 * 80) / 100) as u32;
         let next_clamped = next.max(floor_kbps);
         self.last_step_at = now;
@@ -399,6 +756,23 @@ impl AdaptiveBitrateController {
         } else {
             None
         }
+    }
+
+    /// Motion-gated bitrate recovery used in the live video loop: prevents silently inflating
+    /// bitrate on a completely static desktop (while still permitting immediate DERP->Direct ramp).
+    pub fn tick_clean_gated(&mut self, now: Instant) -> Option<u32> {
+        if !self.recovering_route && !self.has_recent_motion(now) {
+            // Still restore default FEC after 6s of clean transmission even on static screens.
+            let since_loss = self
+                .last_loss_at
+                .map(|t| now.saturating_duration_since(t))
+                .unwrap_or(Duration::from_secs(60));
+            if since_loss >= Duration::from_secs(6) {
+                self.fec_percentage = DEFAULT_FEC_PERCENTAGE;
+            }
+            return None;
+        }
+        self.tick_clean(now)
     }
 
     /// Smoothly ramps bitrate back up (+10% every 2s of clean transmission) and restores default FEC.
@@ -434,14 +808,18 @@ impl AdaptiveBitrateController {
 /// Prevents:
 /// - 120/144/240Hz DWM bursts from exceeding `target_fps` (coalescing excess frames cleanly).
 /// - Final post-minimize frame from getting stuck in an async MFT when desktop turns static
-///   (triggers 2 fast settle drains before idling to 200ms keepalives).
-/// - Unbounded PTS/timestamp drift or keepalive bursts.
+///   (triggers 2 fast settle drains).
+/// - Blurry post-scroll text on low-bitrate links (optional bounded <=30fps static refinement
+///   followed by ultra-low-frequency 1500ms keepalive to save idle power & DERP bandwidth).
 #[derive(Debug, Clone)]
 pub struct CapturePacer {
     frame_interval: Duration,
     keepalive_interval: Duration,
     last_encoded_at: Option<Instant>,
     settle_drains_remaining: u8,
+    static_refine_budget: u16,
+    static_refine_remaining: u16,
+    static_refine_started_at: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -459,7 +837,25 @@ impl CapturePacer {
             keepalive_interval: Duration::from_millis(200),
             last_encoded_at: None,
             settle_drains_remaining: 0,
+            static_refine_budget: 0,
+            static_refine_remaining: 0,
+            static_refine_started_at: None,
         }
+    }
+
+    /// Enables bounded static-screen progressive refinement (re-encoding the cached last frame at
+    /// <=30fps for `refine_budget` frames after 100ms of stillness so compressed text converges
+    /// crisp, then dropping to 1500ms ultra-low-frequency keepalive).
+    pub fn with_static_refine(target_fps: u32, refine_budget: u16) -> Self {
+        let mut p = Self::new(target_fps);
+        p.static_refine_budget = refine_budget;
+        p.keepalive_interval = Duration::from_millis(1500);
+        p
+    }
+
+    pub fn set_target_fps(&mut self, target_fps: u32) {
+        let fps = target_fps.clamp(15, 240);
+        self.frame_interval = Duration::from_micros(1_000_000 / (fps as u64));
     }
 
     pub fn acquire_timeout_ms(&self) -> u32 {
@@ -471,7 +867,7 @@ impl CapturePacer {
     pub fn pace_delay(&self, now: Instant) -> Option<Duration> {
         let last = self.last_encoded_at?;
         let elapsed = now.saturating_duration_since(last);
-        // Allow small 10% jitter tolerance so 60Hz VSync frames aligned to ~16.6ms never skip.
+        // Allow small 15% jitter tolerance so 60Hz VSync frames aligned to ~16.6ms never skip.
         let min_gap = self.frame_interval.mul_f32(0.85);
         if elapsed < min_gap {
             Some(min_gap - elapsed)
@@ -486,9 +882,11 @@ impl CapturePacer {
         // Schedule up to 2 immediate settle checks if the screen turns static right after this frame
         // (e.g. immediately after minimizing an app back to desktop).
         self.settle_drains_remaining = 2;
+        self.static_refine_remaining = self.static_refine_budget;
+        self.static_refine_started_at = Some(now);
     }
 
-    /// Marks that a static keepalive frame was emitted.
+    /// Marks that a static keepalive or refinement frame was emitted.
     pub fn mark_keepalive_encoded(&mut self, now: Instant) {
         self.last_encoded_at = Some(now);
         self.settle_drains_remaining = 0;
@@ -509,6 +907,26 @@ impl CapturePacer {
         if self.settle_drains_remaining > 0 && mft_in_flight > 0 {
             self.settle_drains_remaining -= 1;
             return StaticStepAction::DrainMftOnly;
+        }
+        // Bounded static refinement phase: wait 100ms after last active frame, then emit up to
+        // `static_refine_budget` frames at <=30fps (respecting QoS FPS) to crisp up static text.
+        if self.static_refine_remaining > 0 {
+            let static_age = self
+                .static_refine_started_at
+                .map(|t| now.saturating_duration_since(t))
+                .unwrap_or_default();
+            if static_age >= Duration::from_millis(100) {
+                let refine_interval = self.frame_interval.max(Duration::from_millis(33));
+                let refine_due = self
+                    .last_encoded_at
+                    .map(|t| now.saturating_duration_since(t) >= refine_interval)
+                    .unwrap_or(true);
+                if refine_due {
+                    self.static_refine_remaining -= 1;
+                    return StaticStepAction::EncodeKeepalive;
+                }
+            }
+            return StaticStepAction::Idle;
         }
         let keepalive_due = self
             .last_encoded_at
@@ -1337,11 +1755,108 @@ pub fn packetize_encrypted_audio(
     packetize_audio(seq, timestamp_48khz, rikey, rikey_id, true, audio_payload)
 }
 
+/// Downmixes interleaved multi-channel PCM (`1..=8` channels) to stereo without dropping
+/// center-channel dialogue on 5.1/7.1 surround endpoints.
+pub fn downmix_to_stereo_i16(pcm_i16: &[i16], channels: u16, out: &mut Vec<i16>) {
+    out.clear();
+    let ch = channels.max(1) as usize;
+    match ch {
+        1 => {
+            out.reserve(pcm_i16.len() * 2);
+            for &s in pcm_i16 {
+                out.push(s);
+                out.push(s);
+            }
+        }
+        2 => {
+            out.extend_from_slice(pcm_i16);
+        }
+        3 => {
+            // FL, FR, FC
+            const C_GAIN: f32 = 0.707_106_78;
+            const NORM: f32 = 1.0 / (1.0 + C_GAIN);
+            out.reserve((pcm_i16.len() / 3) * 2);
+            for f in pcm_i16.chunks_exact(3) {
+                let c = f[2] as f32 * C_GAIN;
+                let l = ((f[0] as f32 + c) * NORM).round().clamp(-32768.0, 32767.0) as i16;
+                let r = ((f[1] as f32 + c) * NORM).round().clamp(-32768.0, 32767.0) as i16;
+                out.push(l);
+                out.push(r);
+            }
+        }
+        4 => {
+            // FL, FR, RL, RR
+            const SURR: f32 = 0.707_106_78;
+            const NORM: f32 = 1.0 / (1.0 + SURR);
+            out.reserve((pcm_i16.len() / 4) * 2);
+            for f in pcm_i16.chunks_exact(4) {
+                let l = ((f[0] as f32 + f[2] as f32 * SURR) * NORM)
+                    .round()
+                    .clamp(-32768.0, 32767.0) as i16;
+                let r = ((f[1] as f32 + f[3] as f32 * SURR) * NORM)
+                    .round()
+                    .clamp(-32768.0, 32767.0) as i16;
+                out.push(l);
+                out.push(r);
+            }
+        }
+        5 | 6 => {
+            // 5.1 standard Windows layout: FL, FR, FC, LFE, BL/SL, BR/SR
+            const C_GAIN: f32 = 0.707_106_78;
+            const S_GAIN: f32 = 0.5;
+            const NORM: f32 = 1.0 / (1.0 + C_GAIN + S_GAIN);
+            out.reserve((pcm_i16.len() / ch) * 2);
+            for f in pcm_i16.chunks_exact(ch) {
+                let c = f[2] as f32 * C_GAIN;
+                let sl = if ch == 6 { f[4] as f32 } else { f[3] as f32 } * S_GAIN;
+                let sr = if ch == 6 { f[5] as f32 } else { f[4] as f32 } * S_GAIN;
+                let l = ((f[0] as f32 + c + sl) * NORM)
+                    .round()
+                    .clamp(-32768.0, 32767.0) as i16;
+                let r = ((f[1] as f32 + c + sr) * NORM)
+                    .round()
+                    .clamp(-32768.0, 32767.0) as i16;
+                out.push(l);
+                out.push(r);
+            }
+        }
+        _ => {
+            // 7.1+ Windows layout: FL, FR, FC, LFE, BL, BR, SL, SR
+            const C_GAIN: f32 = 0.707_106_78;
+            const S_GAIN: f32 = 0.5;
+            const NORM: f32 = 1.0 / (1.0 + C_GAIN + S_GAIN * 2.0);
+            out.reserve((pcm_i16.len() / ch) * 2);
+            for f in pcm_i16.chunks_exact(ch) {
+                let c = f[2] as f32 * C_GAIN;
+                let bl = f[4] as f32 * S_GAIN;
+                let br = f[5] as f32 * S_GAIN;
+                let sl = f[6] as f32 * S_GAIN;
+                let sr = if ch >= 8 { f[7] as f32 * S_GAIN } else { 0.0 };
+                let l = ((f[0] as f32 + c + bl + sl) * NORM)
+                    .round()
+                    .clamp(-32768.0, 32767.0) as i16;
+                let r = ((f[1] as f32 + c + br + sr) * NORM)
+                    .round()
+                    .clamp(-32768.0, 32767.0) as i16;
+                out.push(l);
+                out.push(r);
+            }
+        }
+    }
+}
+
 /// Accumulates arbitrary WASAPI PCM chunks into exact 5ms stereo frames (240 samples/ch = 480 i16)
 /// and encodes each frame using `core_opus::OpusEncoder` (`48000 Hz`, stereo, `128 kbps`, low-delay).
+/// Maintains continuous fractional resampling phase across chunk boundaries to prevent periodic
+/// boundary distortion on non-48kHz audio endpoints (e.g. 44.1kHz).
 pub struct OpusAudioFramer {
     encoder: OpusEncoder,
     pending_stereo: Vec<i16>,
+    stereo_scratch: Vec<i16>,
+    resample_phase: f64,
+    prev_stereo: [i16; 2],
+    has_prev_stereo: bool,
+    last_input_rate: u32,
 }
 
 impl OpusAudioFramer {
@@ -1350,6 +1865,11 @@ impl OpusAudioFramer {
         Ok(Self {
             encoder,
             pending_stereo: Vec::with_capacity(OPUS_STEREO_5MS_PCM_LEN * 4),
+            stereo_scratch: Vec::with_capacity(OPUS_STEREO_5MS_PCM_LEN * 4),
+            resample_phase: 0.0,
+            prev_stereo: [0, 0],
+            has_prev_stereo: false,
+            last_input_rate: OPUS_SAMPLE_RATE_48KHZ,
         })
     }
 
@@ -1358,58 +1878,91 @@ impl OpusAudioFramer {
         self.push_pcm_with_rate_and_encode(pcm_i16, channels, OPUS_SAMPLE_RATE_48KHZ)
     }
 
-    /// Pushes interleaved PCM samples (`channels` >= 1, arbitrary `sample_rate`), linearly resampling
-    /// to 48kHz when `sample_rate != 48_000`, and returns all complete 5ms Opus frames.
+    /// Pushes interleaved PCM samples (`channels` >= 1, arbitrary `sample_rate`), downmixing
+    /// multi-channel audio cleanly and applying continuous-phase linear resampling to 48kHz
+    /// when `sample_rate != 48_000`, then returns all complete 5ms Opus frames.
     pub fn push_pcm_with_rate_and_encode(
         &mut self,
         pcm_i16: &[i16],
         channels: u16,
         sample_rate: u32,
     ) -> Vec<Vec<u8>> {
-        let ch = channels.max(1) as usize;
-        let mut stereo_tmp: Vec<i16> = Vec::new();
+        let ch = channels.max(1);
         let stereo_slice: &[i16] = if ch == 2 {
             pcm_i16
-        } else if ch == 1 {
-            stereo_tmp.reserve(pcm_i16.len() * 2);
-            for &s in pcm_i16 {
-                stereo_tmp.push(s);
-                stereo_tmp.push(s);
-            }
-            &stereo_tmp
         } else {
-            // Downmix front-left / front-right channels for >2ch endpoints.
-            stereo_tmp.reserve((pcm_i16.len() / ch) * 2);
-            for frame in pcm_i16.chunks_exact(ch) {
-                stereo_tmp.push(frame[0]);
-                stereo_tmp.push(frame[1]);
-            }
-            &stereo_tmp
+            downmix_to_stereo_i16(pcm_i16, ch, &mut self.stereo_scratch);
+            &self.stereo_scratch
         };
 
-        if sample_rate == 0 || sample_rate == OPUS_SAMPLE_RATE_48KHZ || stereo_slice.len() < 4 {
-            self.pending_stereo.extend_from_slice(stereo_slice);
+        let in_frames = stereo_slice.len() / 2;
+        if in_frames == 0 {
+            return Vec::new();
+        }
+
+        let effective_rate = if sample_rate == 0 {
+            OPUS_SAMPLE_RATE_48KHZ
         } else {
-            let in_frames = stereo_slice.len() / 2;
-            let out_frames = ((in_frames as u64) * (OPUS_SAMPLE_RATE_48KHZ as u64)
-                / (sample_rate as u64))
-                .max(1) as usize;
-            self.pending_stereo.reserve(out_frames * 2);
-            let ratio = (in_frames as f64) / (out_frames as f64);
-            for i in 0..out_frames {
-                let pos = (i as f64) * ratio;
-                let idx0 = (pos.floor() as usize).min(in_frames - 1);
-                let idx1 = (idx0 + 1).min(in_frames - 1);
-                let frac = pos - (idx0 as f64);
-                let l0 = stereo_slice[idx0 * 2] as f64;
-                let r0 = stereo_slice[idx0 * 2 + 1] as f64;
-                let l1 = stereo_slice[idx1 * 2] as f64;
-                let r1 = stereo_slice[idx1 * 2 + 1] as f64;
+            sample_rate
+        };
+        if effective_rate != self.last_input_rate {
+            self.resample_phase = 0.0;
+            self.has_prev_stereo = false;
+            self.last_input_rate = effective_rate;
+        }
+
+        if effective_rate == OPUS_SAMPLE_RATE_48KHZ {
+            self.pending_stereo.extend_from_slice(&stereo_slice[..in_frames * 2]);
+            let last_idx = (in_frames - 1) * 2;
+            self.prev_stereo = [stereo_slice[last_idx], stereo_slice[last_idx + 1]];
+            self.has_prev_stereo = true;
+        } else {
+            // Continuous-phase linear resampler across chunk boundaries:
+            // Virtual sample index `-1` is `prev_stereo`, `0..in_frames` are current chunk frames.
+            let step = (effective_rate as f64) / (OPUS_SAMPLE_RATE_48KHZ as f64);
+            let mut pos = self.resample_phase;
+            let limit = in_frames as f64;
+            let est_out = (((limit - pos).max(0.0) / step).ceil() as usize).saturating_add(2);
+            self.pending_stereo.reserve(est_out * 2);
+
+            while pos < limit {
+                let (l0, r0, l1, r1, frac) = if pos < 0.0 {
+                    let prev = if self.has_prev_stereo {
+                        self.prev_stereo
+                    } else {
+                        [stereo_slice[0], stereo_slice[1]]
+                    };
+                    (
+                        prev[0] as f64,
+                        prev[1] as f64,
+                        stereo_slice[0] as f64,
+                        stereo_slice[1] as f64,
+                        pos + 1.0,
+                    )
+                } else {
+                    let idx0 = (pos.floor() as usize).min(in_frames - 1);
+                    let idx1 = (idx0 + 1).min(in_frames - 1);
+                    let frac = pos - (idx0 as f64);
+                    (
+                        stereo_slice[idx0 * 2] as f64,
+                        stereo_slice[idx0 * 2 + 1] as f64,
+                        stereo_slice[idx1 * 2] as f64,
+                        stereo_slice[idx1 * 2 + 1] as f64,
+                        frac,
+                    )
+                };
                 let l = (l0 + (l1 - l0) * frac).round().clamp(-32768.0, 32767.0) as i16;
                 let r = (r0 + (r1 - r0) * frac).round().clamp(-32768.0, 32767.0) as i16;
                 self.pending_stereo.push(l);
                 self.pending_stereo.push(r);
+                pos += step;
             }
+            // Carry exact fractional phase into next chunk (may sit slightly negative in [-1, 0)
+            // if the next sample interpolates between this chunk's final sample and next chunk's 0).
+            self.resample_phase = pos - limit;
+            let last_idx = (in_frames - 1) * 2;
+            self.prev_stereo = [stereo_slice[last_idx], stereo_slice[last_idx + 1]];
+            self.has_prev_stereo = true;
         }
 
         let mut encoded_frames = Vec::new();
@@ -2527,7 +3080,34 @@ impl StreamingSessionManager {
                         }
                     };
 
+                let mut active_peer_id: Option<u32> = None;
+                let mut last_rtt_poll = Instant::now();
+                let mut last_stale_key_check = Instant::now();
+
                 while ctrl_running.load(Ordering::Relaxed) {
+                    if last_stale_key_check.elapsed() >= Duration::from_secs(30) {
+                        last_stale_key_check = Instant::now();
+                        let stale = injector.take_stale_key_releases(Duration::from_secs(180));
+                        if last_inject_os {
+                            for ev in stale {
+                                let _ = injector.inject_with_bounds(ev, None, false);
+                            }
+                        }
+                    }
+                    if let Some(pid) = active_peer_id {
+                        if last_rtt_poll.elapsed() >= Duration::from_millis(500) {
+                            last_rtt_poll = Instant::now();
+                            if let Some(rtt_ms) = enet_control.peer_rtt_ms(pid) {
+                                ctrl_telemetry
+                                    .latest_enet_rtt_ms
+                                    .store(rtt_ms, Ordering::Relaxed);
+                                ctrl_telemetry
+                                    .enet_rtt_sample_seq
+                                    .fetch_add(1, Ordering::Release);
+                            }
+                        }
+                    }
+
                     if !ever_connected
                         && session_started_at.elapsed() >= Duration::from_secs(25)
                     {
@@ -2576,6 +3156,8 @@ impl StreamingSessionManager {
                             connect_data,
                         } => {
                             ever_connected = true;
+                            active_peer_id = Some(peer_id);
+                            last_rtt_poll = Instant::now();
                             let expected = ctrl_state_arc
                                 .lock()
                                 .ok()
@@ -3070,6 +3652,7 @@ impl StreamingSessionManager {
                 .name("prismdesk-video-cap-enc".to_string())
                 .spawn(move || {
                     let _high_res_timer = HighResTimerGuard::acquire();
+                    let _wake_lock = StreamWakeLock::acquire();
                     elevate_realtime_thread_priority();
                     let wait_timer = HighResWaitableTimer::new();
 
@@ -3147,7 +3730,11 @@ impl StreamingSessionManager {
                         (vid_thread_cfg.width & !1, vid_thread_cfg.height & !1)
                     };
 
-                    let mut abr = AdaptiveBitrateController::new(vid_thread_cfg.bitrate_kbps, Instant::now());
+                    let mut abr = AdaptiveBitrateController::with_fps(
+                        vid_thread_cfg.bitrate_kbps,
+                        vid_thread_cfg.fps,
+                        Instant::now(),
+                    );
                     abr.set_derp(vid_telemetry.via_derp.load(Ordering::Acquire), Instant::now());
                     let enc_cfg = EncoderConfig {
                         codec: vid_thread_cfg.codec,
@@ -3186,22 +3773,45 @@ impl StreamingSessionManager {
                     let mut last_gpu_nv12: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D> = None;
                     let mut gpu_path_failed = false;
 
-                    let open_encoder = |cap_opt: &Option<DxgiDesktopCapturer>, rate: u32| -> Result<MftHardwareEncoder, crate::encoder::EncoderError> {
+                    let mut blocked_mfts: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
+                    let mut enc_failures = EncoderFailureTracker::default();
+                    let mut dxgi_tracker = DxgiRecoveryTracker::default();
+                    #[cfg(windows)]
+                    let mut gdi_fallback_cap: Option<crate::capture::GdiDesktopCapturer> = None;
+
+                    let open_encoder = |cap_opt: &Option<DxgiDesktopCapturer>,
+                                        rate: u32,
+                                        excluded: &mut std::collections::HashSet<String>|
+                     -> Result<MftHardwareEncoder, crate::encoder::EncoderError> {
                         #[cfg(windows)]
                         {
                             let d3d_dev = cap_opt.as_ref().map(|c| c.d3d11_device());
                             let mut config = enc_cfg.clone();
                             config.bitrate_kbps = rate;
-                            MftHardwareEncoder::open_with_d3d11(config, d3d_dev.as_ref())
+                            match MftHardwareEncoder::open_with_d3d11_excluding(
+                                config.clone(),
+                                d3d_dev.as_ref(),
+                                excluded,
+                            ) {
+                                Ok(enc) => Ok(enc),
+                                Err(_) if !excluded.is_empty() => {
+                                    // All candidates were exhausted; clear blacklist once as last resort.
+                                    excluded.clear();
+                                    MftHardwareEncoder::open_with_d3d11(config, d3d_dev.as_ref())
+                                }
+                                Err(e) => Err(e),
+                            }
                         }
                         #[cfg(not(windows))]
                         {
-                            let _ = cap_opt;
+                            let _ = (cap_opt, rate, excluded);
                             MftHardwareEncoder::open(enc_cfg.clone())
                         }
                     };
 
-                    let mut encoder: Option<MftHardwareEncoder> = match open_encoder(&capturer, abr.current_kbps()) {
+                    let mut encoder: Option<MftHardwareEncoder> =
+                        match open_encoder(&capturer, abr.current_kbps(), &mut blocked_mfts) {
                         Ok(enc) => {
                             if let Ok(mut name_slot) = vid_telemetry.encoder_name.lock() {
                                 *name_slot = enc.friendly_name().to_string();
@@ -3259,7 +3869,9 @@ impl StreamingSessionManager {
                     };
 
                     let stream_start = Instant::now();
-                    let mut pacer = CapturePacer::new(vid_thread_cfg.fps);
+                    let refine_budget = if vid_thread_cfg.bitrate_kbps >= 25_000 { 16 } else { 36 };
+                    let mut pacer = CapturePacer::with_static_refine(vid_thread_cfg.fps, refine_budget);
+                    let mut last_rtt_seq: u64 = 0;
                     let mut idr_gate = IdrDebounceGate::new(Duration::from_millis(IDR_DEBOUNCE_MS));
                     let mut bitrate_retry_at = stream_start;
                     let mut cap_retry_backoff_ms: u64 = 20;
@@ -3293,6 +3905,13 @@ impl StreamingSessionManager {
                             if let Ok(mut name) = vid_telemetry.displayed_desktop.lock() { *name = None; }
                             encoder = None;
                             capturer = None;
+                            #[cfg(windows)]
+                            {
+                                gdi_fallback_cap = None;
+                            }
+                            if desktop_changed {
+                                dxgi_tracker.reset();
+                            }
                             gpu_path_failed = false;
                             nv12_scratch.clear();
                             last_enc_retry = now - Duration::from_secs(3);
@@ -3326,10 +3945,14 @@ impl StreamingSessionManager {
                             );
                         }
 
-                        // Fast exponential backoff DXGI capture reopen (20ms -> 50ms -> 100ms -> 250ms -> 500ms)
-                        if capturer.is_none()
-                            && last_cap_retry.elapsed() >= Duration::from_millis(cap_retry_backoff_ms)
-                        {
+                        // Fast exponential backoff DXGI capture reopen (20ms -> 50ms -> 100ms -> 250ms -> 500ms).
+                        // When DXGI circuit breaker trips into GDI fallback, probe DXGI recovery every 15s.
+                        let want_dxgi_open = capturer.is_none()
+                            && ((!dxgi_tracker.in_gdi_fallback()
+                                && last_cap_retry.elapsed()
+                                    >= Duration::from_millis(cap_retry_backoff_ms))
+                                || dxgi_tracker.should_probe_dxgi(now));
+                        if want_dxgi_open {
                             last_cap_retry = Instant::now();
                             let (use_virtual, target_output) = vid_capture_target
                                 .lock()
@@ -3344,6 +3967,11 @@ impl StreamingSessionManager {
                             ) {
                                 Ok(cap) => {
                                     cap_retry_backoff_ms = 20;
+                                    dxgi_tracker.on_dxgi_reopened(Instant::now());
+                                    #[cfg(windows)]
+                                    {
+                                        gdi_fallback_cap = None;
+                                    }
                                     let info = cap.active_output();
                                     if let Ok(mut b) = vid_monitor_bounds.lock() {
                                         *b = Some(info.monitor_bounds());
@@ -3388,23 +4016,36 @@ impl StreamingSessionManager {
                                         51..=100 => 250,
                                         _ => 500,
                                     };
-                                    vid_thread_logs.error(
-                                        "capture",
-                                        format!(
-                                            "DxgiDesktopCapturer::open retry failed (next in {cap_retry_backoff_ms}ms): {e}"
-                                        ),
-                                    );
+                                    let tripped = dxgi_tracker.record_dxgi_failure(Instant::now());
+                                    if tripped {
+                                        vid_thread_logs.warn(
+                                            "capture",
+                                            format!(
+                                                "DXGI open tripped circuit breaker ({e}); activating general GDI fallback capture"
+                                            ),
+                                        );
+                                    } else {
+                                        vid_thread_logs.error(
+                                            "capture",
+                                            format!(
+                                                "DxgiDesktopCapturer::open retry failed (next in {cap_retry_backoff_ms}ms): {e}"
+                                            ),
+                                        );
+                                    }
                                 }
                             }
                         }
 
-                        // Retry MFT encoder open every 2s if initial open failed
-                        if encoder.is_none() && capturer.is_some()
+                        // Retry MFT encoder open every 2s (or immediately after blacklisting a broken MFT)
+                        let has_capture_source = capturer.is_some() || dxgi_tracker.in_gdi_fallback();
+                        if encoder.is_none()
+                            && has_capture_source
                             && last_enc_retry.elapsed() >= Duration::from_secs(2)
                         {
                             last_enc_retry = Instant::now();
-                            match open_encoder(&capturer, abr.current_kbps()) {
+                            match open_encoder(&capturer, abr.current_kbps(), &mut blocked_mfts) {
                                 Ok(enc) => {
+                                    enc_failures.on_new_encoder();
                                     if let Ok(mut name_slot) = vid_telemetry.encoder_name.lock() {
                                         *name_slot = enc.friendly_name().to_string();
                                     }
@@ -3437,16 +4078,38 @@ impl StreamingSessionManager {
                             }
                         }
 
-                        // Apply adaptive bitrate / FEC adjustments based on client LOSS_STATS / FEC_STATUS
+                        // Apply dual-loop adaptive bitrate, FEC & congestion FPS control driven by
+                        // client LOSS_STATS / FEC_STATUS plus ENet RTT queuing excess delay.
                         let now_loop = Instant::now();
                         let loss_events =
                             vid_telemetry.loss_events_pending.swap(0, Ordering::AcqRel);
                         let old_rate = abr.current_kbps();
                         abr.set_derp(vid_telemetry.via_derp.load(Ordering::Acquire), now_loop);
+
+                        let cur_rtt_seq =
+                            vid_telemetry.enet_rtt_sample_seq.load(Ordering::Acquire);
+                        if cur_rtt_seq != last_rtt_seq {
+                            last_rtt_seq = cur_rtt_seq;
+                            let rtt_ms = vid_telemetry.latest_enet_rtt_ms.load(Ordering::Relaxed);
+                            if rtt_ms > 0 {
+                                let (_, fps_changed) = abr.on_rtt_sample(rtt_ms, now_loop);
+                                if let Some(new_fps) = fps_changed {
+                                    pacer.set_target_fps(new_fps);
+                                    vid_thread_logs.info(
+                                        "qos",
+                                        format!(
+                                            "RTT congestion control adjusted pacing FPS to {new_fps} (rtt={rtt_ms}ms, target={}kbps)",
+                                            abr.current_kbps()
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+
                         if loss_events > 0 {
                             abr.on_loss(now_loop);
                         } else {
-                            abr.tick_clean(now_loop);
+                            abr.tick_clean_gated(now_loop);
                         }
                         if let Some(ref mut enc) = encoder {
                             let target = abr.current_kbps();
@@ -3507,6 +4170,7 @@ impl StreamingSessionManager {
                                         nv12_texture,
                                         ..
                                     }) => {
+                                        dxgi_tracker.on_dxgi_frame();
                                         vid_telemetry
                                             .record_capture_us(cap_t0.elapsed().as_micros() as u64);
                                         nv12_scratch.clear();
@@ -3526,9 +4190,14 @@ impl StreamingSessionManager {
                                     }
                                     Ok(crate::capture::GpuCaptureOutcome::Timeout) => true,
                                     Err(crate::capture::CaptureError::AccessLost) => {
+                                        let tripped = dxgi_tracker.record_dxgi_failure(Instant::now());
                                         vid_thread_logs.warn(
                                             "capture",
-                                            "DXGI GPU capture access lost; reopening with fast backoff",
+                                            if tripped {
+                                                "DXGI GPU capture access lost repeatedly; switching to general GDI fallback"
+                                            } else {
+                                                "DXGI GPU capture access lost; reopening with fast backoff"
+                                            },
                                         );
                                         vid_desktop_switched.store(true, Ordering::Release);
                                         drop_capturer = true;
@@ -3570,6 +4239,7 @@ impl StreamingSessionManager {
                                         recovered_from_access_lost,
                                         ..
                                     }) => {
+                                        dxgi_tracker.on_dxgi_frame();
                                         scaler_scratch.convert_into_with_range(
                                             &bgra_scratch,
                                             fw as usize,
@@ -3606,10 +4276,16 @@ impl StreamingSessionManager {
                                     }
                                     Ok(CaptureStatus::Timeout) => {}
                                     Err(e) => {
+                                        let tripped = dxgi_tracker.record_dxgi_failure(Instant::now());
                                         vid_thread_logs.warn(
                                             "capture",
                                             format!(
-                                                "DXGI capture error (reopening with fast backoff): {e}"
+                                                "DXGI capture error ({}): {e}",
+                                                if tripped {
+                                                    "tripped circuit breaker -> GDI fallback"
+                                                } else {
+                                                    "reopening with fast backoff"
+                                                }
                                             ),
                                         );
                                         vid_desktop_switched.store(true, Ordering::Release);
@@ -3618,6 +4294,88 @@ impl StreamingSessionManager {
                                         force_idr_immediate = true;
                                     }
                                 }
+                            }
+                        } else if dxgi_tracker.in_gdi_fallback() {
+                            #[cfg(windows)]
+                            {
+                                let cap_t0 = Instant::now();
+                                if gdi_fallback_cap.is_none() {
+                                    let (use_virtual, target_output) = vid_capture_target
+                                        .lock()
+                                        .map(|g| g.clone())
+                                        .unwrap_or((
+                                            vid_thread_cfg.use_virtual_display,
+                                            vid_thread_cfg.target_output_name.clone(),
+                                        ));
+                                    if let Ok(outputs) = crate::capture::enumerate_dxgi_outputs() {
+                                        if let Some(chosen) = crate::capture::select_capture_output_with_target(
+                                            &outputs,
+                                            use_virtual,
+                                            target_output.as_deref(),
+                                        ) {
+                                            if let Ok(gdi) = crate::capture::GdiDesktopCapturer::open(
+                                                &chosen.output_name,
+                                                chosen.width,
+                                                chosen.height,
+                                            ) {
+                                                if let Ok(mut b) = vid_monitor_bounds.lock() {
+                                                    *b = Some(chosen.monitor_bounds());
+                                                }
+                                                if let Ok(mut o) = vid_active_output_name.lock() {
+                                                    *o = Some(chosen.output_name.clone());
+                                                }
+                                                vid_thread_logs.info(
+                                                    "capture",
+                                                    format!(
+                                                        "General GDI fallback opened on {} ({}x{})",
+                                                        chosen.output_name, chosen.width, chosen.height
+                                                    ),
+                                                );
+                                                gdi_fallback_cap = Some(gdi);
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(ref mut gdi) = gdi_fallback_cap {
+                                    match gdi.capture_if_changed(&mut bgra_scratch) {
+                                        Ok(true) => {
+                                            let (gw, gh) = gdi.dimensions();
+                                            scaler_scratch.convert_into_with_range(
+                                                &bgra_scratch,
+                                                gw as usize,
+                                                gh as usize,
+                                                dst_w,
+                                                dst_h,
+                                                enc_cfg.color_range_full,
+                                                &mut nv12_scratch,
+                                            );
+                                            vid_telemetry.record_capture_us(
+                                                cap_t0.elapsed().as_micros() as u64,
+                                            );
+                                            last_gpu_nv12 = None;
+                                            if !has_real_frame {
+                                                has_real_frame = true;
+                                                vid_idr_requested.store(true, Ordering::Release);
+                                                force_idr_immediate = true;
+                                            }
+                                            is_new_real_frame = true;
+                                            should_encode = true;
+                                        }
+                                        Ok(false) => {
+                                            wait_timer.sleep(Duration::from_millis(sleep_ms));
+                                        }
+                                        Err(_) => {
+                                            gdi_fallback_cap = None;
+                                            wait_timer.sleep(Duration::from_millis(sleep_ms));
+                                        }
+                                    }
+                                } else {
+                                    wait_timer.sleep(Duration::from_millis(sleep_ms));
+                                }
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                wait_timer.sleep(Duration::from_millis(sleep_ms));
                             }
                         } else {
                             // Capture unavailable temporarily (e.g. UAC / desktop transition): keep stream alive
@@ -3857,13 +4615,17 @@ impl StreamingSessionManager {
                                 }
                             };
 
+                            let mut blacklist_broken_mft: Option<String> = None;
                             match enc_result {
                                 Ok(frames) => {
+                                    enc_failures.on_success(frames.len());
                                     if !should_drain_only {
                                         vid_telemetry
                                             .record_encode_us(enc_t0.elapsed().as_micros() as u64);
                                         if is_new_real_frame {
-                                            pacer.mark_active_frame_encoded(Instant::now());
+                                            let enc_now = Instant::now();
+                                            pacer.mark_active_frame_encoded(enc_now);
+                                            abr.record_active_frame(enc_now);
                                         } else {
                                             pacer.mark_keepalive_encoded(Instant::now());
                                         }
@@ -3935,7 +4697,25 @@ impl StreamingSessionManager {
                                         );
                                         last_enc_err_log = Some(Instant::now());
                                     }
+                                    if enc_failures.on_error() {
+                                        blacklist_broken_mft = Some(enc.friendly_name().to_string());
+                                    }
                                 }
+                            }
+                            if let Some(bad_name) = blacklist_broken_mft {
+                                vid_thread_logs.warn(
+                                    "encoder",
+                                    format!(
+                                        "Blacklisting repeatedly failing MFT encoder '{}' and failing over immediately",
+                                        bad_name
+                                    ),
+                                );
+                                blocked_mfts.insert(bad_name);
+                                encoder = None;
+                                gpu_path_failed = false;
+                                last_enc_retry = Instant::now() - Duration::from_secs(5);
+                                force_idr_immediate = true;
+                                vid_idr_requested.store(true, Ordering::Release);
                             }
                         } else {
                             wait_timer.sleep(Duration::from_millis(sleep_ms));
@@ -5147,5 +5927,166 @@ mod tests {
             &["uid-laptop".to_string()],
         );
         assert!(unrelated.is_none(), "unrelated client must be allowed");
+    }
+
+    #[test]
+    fn dxgi_recovery_tracker_trips_after_3_failures_and_respects_grace_window() {
+        let mut t = DxgiRecoveryTracker::default();
+        let t0 = Instant::now();
+        assert!(!t.in_gdi_fallback());
+        // Within grace window right after reopen: even 3 failures should not trip prematurely
+        t.on_dxgi_reopened(t0);
+        assert!(!t.record_dxgi_failure(t0 + Duration::from_millis(500)));
+        assert!(!t.record_dxgi_failure(t0 + Duration::from_millis(1000)));
+        assert!(!t.record_dxgi_failure(t0 + Duration::from_millis(1500)));
+        assert!(!t.in_gdi_fallback());
+
+        // After 2s grace window expires, next failure inside 10s window trips circuit breaker
+        assert!(t.record_dxgi_failure(t0 + Duration::from_millis(2500)));
+        assert!(t.in_gdi_fallback());
+        assert!(!t.should_probe_dxgi(t0 + Duration::from_secs(5)));
+        assert!(t.should_probe_dxgi(t0 + Duration::from_secs(18)));
+
+        // Receiving a real DXGI frame resets fallback and failure history
+        t.on_dxgi_frame();
+        assert!(!t.in_gdi_fallback());
+    }
+
+    #[test]
+    fn encoder_failure_tracker_blacklists_fast_before_first_frame_and_after_3_errors() {
+        let mut f = EncoderFailureTracker::default();
+        f.on_new_encoder();
+        assert!(!f.on_error());
+        assert!(f.on_error(), "2 consecutive errors before first frame must trigger failover");
+
+        f.on_new_encoder();
+        f.on_success(1);
+        assert!(!f.on_error());
+        assert!(!f.on_error());
+        assert!(f.on_error(), "3 consecutive errors after first frame must trigger failover");
+
+        f.on_success(0);
+        assert!(!f.on_error(), "success resets consecutive error counter");
+    }
+
+    #[test]
+    fn rtt_baseline_tracker_ignores_bufferbloat_and_computes_excess_delay() {
+        let mut tracker = RttBaselineTracker::default();
+        assert_eq!(tracker.record(20), 0);
+        assert_eq!(tracker.record(12), 0);
+        assert_eq!(tracker.baseline_ms(), Some(12));
+        // Bufferbloat spike should NOT pollute baseline
+        for i in 0..18 {
+            let excess = tracker.record(100 + i * 20);
+            assert!(excess >= 88, "excess should remain high during rising queue: {excess}");
+        }
+        assert_eq!(tracker.baseline_ms(), Some(12));
+    }
+
+    #[test]
+    fn abr_dual_loop_reacts_to_excess_delay_gates_static_ramp_and_guards_fps_recovery() {
+        let t0 = Instant::now();
+        let mut abr = AdaptiveBitrateController::with_fps(40_000, 60, t0);
+        // Establish 10ms baseline
+        assert_eq!(abr.on_rtt_sample(10, t0), (None, None));
+        // Single Wi-Fi spike must be ignored
+        assert_eq!(
+            abr.on_rtt_sample(280, t0 + Duration::from_secs(2)),
+            (None, None)
+        );
+        // Second consecutive bad sample triggers bitrate reduction while preserving FPS (bitrate-first)
+        let (rate_drop, fps_drop) = abr.on_rtt_sample(280, t0 + Duration::from_secs(3));
+        assert!(rate_drop.is_some() && rate_drop.unwrap() < 40_000);
+        assert!(fps_drop.is_none(), "bitrate-first should keep FPS on moderate excess");
+
+        // Static desktop (no active frames recorded): tick_clean_gated must NOT blindly inflate bitrate
+        let reduced = abr.current_kbps();
+        assert_eq!(abr.tick_clean_gated(t0 + Duration::from_secs(10)), None);
+        assert_eq!(abr.current_kbps(), reduced);
+
+        // Once motion resumes (>=6 active frames), tick_clean_gated ramps up
+        let t_move = t0 + Duration::from_secs(11);
+        for i in 0..6 {
+            abr.record_active_frame(t_move + Duration::from_millis(i * 16));
+        }
+        assert!(abr.tick_clean_gated(t_move + Duration::from_secs(3)).is_some());
+
+        // Extreme queuing excess (>=600ms x2) drops FPS; 2 clean samples restore with guard
+        let t_sev = t_move + Duration::from_secs(10);
+        abr.on_rtt_sample(700, t_sev);
+        let (_, fps1) = abr.on_rtt_sample(700, t_sev + Duration::from_secs(2));
+        assert!(fps1.is_some() && abr.effective_fps() < 60);
+        let dropped_fps = abr.effective_fps();
+
+        abr.on_rtt_sample(12, t_sev + Duration::from_secs(3));
+        let (_, fps_restored) = abr.on_rtt_sample(12, t_sev + Duration::from_secs(4));
+        assert_eq!(fps_restored, Some(60));
+        // Congestion returning during 5-sample restore guard immediately rolls back FPS to 75%
+        let (_, fps_guarded) = abr.on_rtt_sample(260, t_sev + Duration::from_secs(5));
+        assert!(fps_guarded.is_some() && abr.effective_fps() <= 45 && dropped_fps < 60);
+    }
+
+    #[test]
+    fn capture_pacer_bounded_static_refine_converges_then_drops_to_slow_keepalive() {
+        let t0 = Instant::now();
+        let mut pacer = CapturePacer::with_static_refine(60, 2);
+        pacer.mark_active_frame_encoded(t0);
+        // Before 100ms stillness threshold: idle
+        assert_eq!(
+            pacer.on_static_tick(t0 + Duration::from_millis(50), t0, false, 0),
+            StaticStepAction::Idle
+        );
+        // At 120ms: emits refine frame #1
+        assert_eq!(
+            pacer.on_static_tick(t0 + Duration::from_millis(120), t0, false, 0),
+            StaticStepAction::EncodeKeepalive
+        );
+        pacer.mark_keepalive_encoded(t0 + Duration::from_millis(120));
+        // At 160ms (>=33ms later): emits refine frame #2 (exhausts budget)
+        assert_eq!(
+            pacer.on_static_tick(t0 + Duration::from_millis(160), t0, false, 0),
+            StaticStepAction::EncodeKeepalive
+        );
+        pacer.mark_keepalive_encoded(t0 + Duration::from_millis(160));
+        // At 500ms: budget exhausted and <1500ms keepalive interval -> Idle!
+        assert_eq!(
+            pacer.on_static_tick(t0 + Duration::from_millis(500), t0, false, 0),
+            StaticStepAction::Idle
+        );
+        // At 1700ms (>=1500ms after last frame): emits slow keepalive
+        assert_eq!(
+            pacer.on_static_tick(t0 + Duration::from_millis(1700), t0, false, 0),
+            StaticStepAction::EncodeKeepalive
+        );
+    }
+
+    #[test]
+    fn opus_audio_framer_preserves_center_channel_and_continuous_phase_at_44100hz() {
+        // 5.1 surround with audio ONLY in center channel (index 2) must downmix to audible stereo
+        let surround_5_1: Vec<i16> = (0..60).flat_map(|_| [0, 0, 20_000, 0, 0, 0]).collect();
+        let mut stereo = Vec::new();
+        downmix_to_stereo_i16(&surround_5_1, 6, &mut stereo);
+        assert_eq!(stereo.len(), 120);
+        assert!(stereo[0] > 5_000 && stereo[0] == stereo[1]);
+
+        // Continuous-phase 44.1kHz -> 48kHz across 100 chunks (1s) produces ~200 5ms Opus frames
+        let mut framer = OpusAudioFramer::new_48khz_stereo(128_000).unwrap();
+        let mut total_packets = 0usize;
+        for chunk_idx in 0..100 {
+            let mut pcm = Vec::with_capacity(441 * 2);
+            for i in 0..441 {
+                let n = (chunk_idx * 441 + i) as f64;
+                let s = ((n * 440.0 * std::f64::consts::TAU / 44_100.0).sin() * 12_000.0) as i16;
+                pcm.push(s);
+                pcm.push(s);
+            }
+            total_packets += framer
+                .push_pcm_with_rate_and_encode(&pcm, 2, 44_100)
+                .len();
+        }
+        assert!(
+            (198..=202).contains(&total_packets),
+            "1.0s of 44.1kHz audio must yield ~200 5ms 48kHz Opus frames, got {total_packets}"
+        );
     }
 }

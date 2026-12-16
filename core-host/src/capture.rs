@@ -410,15 +410,21 @@ mod windows_impl {
     use std::collections::HashMap;
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
+    use std::time::{Duration, Instant};
     use windows::core::{Interface, PCSTR, PCWSTR};
     use windows::Win32::Devices::Display::{
         DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
-        DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
-        DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+        DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+        DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+        DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
         DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
     };
     use windows::Win32::Foundation::{ERROR_SUCCESS, RECT};
-    use windows::Win32::Graphics::Gdi::{EnumDisplayDevicesW, DISPLAY_DEVICEW};
+    use windows::Win32::Graphics::Gdi::{
+        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDCW, DeleteDC, DeleteObject,
+        EnumDisplayDevicesW, GetDIBits, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        DIB_RGB_COLORS, DISPLAY_DEVICEW, HBITMAP, HDC, SRCCOPY,
+    };
     use windows::Win32::Graphics::Direct3D::{
         ID3DBlob, D3D_DRIVER_TYPE_UNKNOWN, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
     };
@@ -435,7 +441,7 @@ mod windows_impl {
         D3D11_RENDER_TARGET_VIEW_DESC, D3D11_RENDER_TARGET_VIEW_DESC_0, D3D11_RTV_DIMENSION_TEXTURE2D,
         D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_RTV,
         D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP,
-        D3D11_USAGE_DEFAULT, D3D11_USAGE_IMMUTABLE, D3D11_USAGE_STAGING,
+        D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
         D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
         D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
         D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
@@ -444,14 +450,16 @@ mod windows_impl {
         D3D11_VPOV_DIMENSION_TEXTURE2D,
     };
     use windows::Win32::Graphics::Dxgi::Common::{
-        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
-        DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12,
+        DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+        DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R16G16B16A16_FLOAT,
         DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
     };
     use windows::Win32::Graphics::Dxgi::{
-        CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput1, IDXGIOutput5,
-        IDXGIOutputDuplication, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_WAIT_TIMEOUT,
-        DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
+        CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput, IDXGIOutput1,
+        IDXGIOutput5, IDXGIOutput6, IDXGIOutputDuplication, DXGI_ERROR_ACCESS_LOST,
+        DXGI_ERROR_INVALID_CALL, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+        DXGI_OUTDUPL_POINTER_SHAPE_INFO,
     };
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     pub fn enumerate_dxgi_adapters_live() -> Result<Vec<(String, u32, u32)>, CaptureError> {
@@ -641,13 +649,17 @@ mod windows_impl {
 
     pub const GPU_NV12_RING_LEN: usize = 6;
 
-    /// Deterministic cross-vendor D3D11 HLSL BGRA8 -> NV12 converter.
+    /// Deterministic cross-vendor D3D11 HLSL BGRA8/FP16-scRGB -> NV12 converter.
     ///
     /// Replaces vendor-specific `ID3D11VideoProcessor` chroma decimation (notably AMD's 1x1
     /// top-left point sampling, which aliases ClearType subpixel strokes into solid orange/blue
     /// blocks) with exact BT.709 Full/Limited conversion and center-sited 4x2 anti-aliased chroma
     /// filtering (`[1/6, 2/6, 2/6, 1/6]` horizontal = `[1/2, 1/2] * [1/3, 1/3, 1/3]`, vertical
     /// `[1/2, 1/2]`) in 2 hardware bilinear taps per UV texel.
+    ///
+    /// When the captured surface is `DXGI_FORMAT_R16G16B16A16_FLOAT` (Windows HDR / Win11 ACM WCG),
+    /// bit 1 of `flags` enables zero-extra-pass SDR white-level normalization + piecewise
+    /// linear-to-sRGB encoding directly before BT.709 matrix conversion.
     const BGRA_TO_NV12_HLSL: &str = r#"
 Texture2D<float4> texBgra : register(t0);
 SamplerState sampPoint : register(s0);
@@ -656,9 +668,11 @@ SamplerState sampLinear : register(s1);
 cbuffer Params : register(b0) {
     float4 y_params;   // x=y_scale, y=y_offset, z=y_min, w=y_max
     float4 uv_params;  // x=uv_scale, y=uv_offset (128/255), z=uv_min, w=uv_max
-    float2 uv_tap;     // x=horizontal bilinear tap offset (5/6)/min(src_w, dst_w), y=0
-    uint flags;        // bit 0 = is_1to1_exact (point sample Y)
-    uint _pad;
+    float4 hdr_params; // x=uv_tap_x, y=inv_sdr_white (1000/level or 1.0), z=0, w=0
+    uint flags;        // bit 0 = is_1to1_exact (point sample Y), bit 1 = fp16_scrgb_to_srgb
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
 };
 
 struct VSOut {
@@ -674,6 +688,20 @@ VSOut vs_main(uint id : SV_VertexID) {
     return o;
 }
 
+float3 linear_to_srgb(float3 c) {
+    c = saturate(c);
+    float3 lo = c * 12.92;
+    float3 hi = 1.055 * pow(max(c, 1e-6), 1.0 / 2.4) - 0.055;
+    return lerp(hi, lo, step(c, 0.0031308));
+}
+
+float3 decode_input_rgb(float3 rgb) {
+    if ((flags & 2u) != 0u) {
+        return linear_to_srgb(rgb * hdr_params.y);
+    }
+    return rgb;
+}
+
 float4 ps_y(VSOut inp) : SV_TARGET {
     float3 rgb;
     if ((flags & 1u) != 0u) {
@@ -681,14 +709,19 @@ float4 ps_y(VSOut inp) : SV_TARGET {
     } else {
         rgb = texBgra.SampleLevel(sampLinear, inp.uv, 0).rgb;
     }
+    rgb = decode_input_rgb(rgb);
     float y_norm = dot(rgb, float3(0.2126, 0.7152, 0.0722));
     float y = clamp(y_norm * y_params.x + y_params.y, y_params.z, y_params.w);
     return float4(y, 0.0, 0.0, 1.0);
 }
 
 float4 ps_uv(VSOut inp) : SV_TARGET {
-    float3 rgb0 = texBgra.SampleLevel(sampLinear, float2(inp.uv.x - uv_tap.x, inp.uv.y), 0).rgb;
-    float3 rgb1 = texBgra.SampleLevel(sampLinear, float2(inp.uv.x + uv_tap.x, inp.uv.y), 0).rgb;
+    float3 rgb0 = decode_input_rgb(
+        texBgra.SampleLevel(sampLinear, float2(inp.uv.x - hdr_params.x, inp.uv.y), 0).rgb
+    );
+    float3 rgb1 = decode_input_rgb(
+        texBgra.SampleLevel(sampLinear, float2(inp.uv.x + hdr_params.x, inp.uv.y), 0).rgb
+    );
     float3 rgb = 0.5 * (rgb0 + rgb1);
     float cb_norm = dot(rgb, float3(-0.114572106, -0.385427894,  0.500000000));
     float cr_norm = dot(rgb, float3( 0.500000000, -0.454152908, -0.045847092));
@@ -703,9 +736,11 @@ float4 ps_uv(VSOut inp) : SV_TARGET {
     struct BgraToNv12Constants {
         y_params: [f32; 4],
         uv_params: [f32; 4],
-        uv_tap: [f32; 2],
+        hdr_params: [f32; 4],
         flags: u32,
-        _pad: u32,
+        _pad0: u32,
+        _pad1: u32,
+        _pad2: u32,
     }
 
     unsafe fn compile_hlsl(source: &str, entry: &str, target: &str) -> Result<ID3DBlob, String> {
@@ -768,11 +803,12 @@ float4 ps_uv(VSOut inp) : SV_TARGET {
         ps_y: ID3D11PixelShader,
         ps_uv: ID3D11PixelShader,
         cb: ID3D11Buffer,
+        cb_data: BgraToNv12Constants,
         samp_point: ID3D11SamplerState,
         samp_linear: ID3D11SamplerState,
         rtvs_y: [ID3D11RenderTargetView; GPU_NV12_RING_LEN],
         rtvs_uv: [ID3D11RenderTargetView; GPU_NV12_RING_LEN],
-        /// Optional private SRV copy surface if an acquired BGRA texture ever lacks BIND_SHADER_RESOURCE.
+        /// Optional private SRV copy surface if an acquired BGRA/FP16 texture ever lacks BIND_SHADER_RESOURCE.
         srv_copy_tex: Option<ID3D11Texture2D>,
         srv_copy_view: Option<ID3D11ShaderResourceView>,
     }
@@ -865,13 +901,15 @@ float4 ps_uv(VSOut inp) : SV_TARGET {
                 } else {
                     [224.0 / 255.0, 128.0 / 255.0, 16.0 / 255.0, 240.0 / 255.0]
                 },
-                uv_tap: [(5.0 / 6.0) / (src_w.min(dst_w).max(1) as f32), 0.0],
+                hdr_params: [(5.0 / 6.0) / (src_w.min(dst_w).max(1) as f32), 1.0, 0.0, 0.0],
                 flags: if src_w == dst_w && src_h == dst_h { 1 } else { 0 },
-                _pad: 0,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
             };
             let cb_desc = D3D11_BUFFER_DESC {
                 ByteWidth: std::mem::size_of::<BgraToNv12Constants>() as u32,
-                Usage: D3D11_USAGE_IMMUTABLE,
+                Usage: D3D11_USAGE_DEFAULT,
                 BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
                 CPUAccessFlags: 0,
                 MiscFlags: 0,
@@ -953,6 +991,7 @@ float4 ps_uv(VSOut inp) : SV_TARGET {
                 ps_y,
                 ps_uv,
                 cb,
+                cb_data: constants,
                 samp_point,
                 samp_linear,
                 rtvs_y,
@@ -1029,6 +1068,34 @@ float4 ps_uv(VSOut inp) : SV_TARGET {
             Ok(self.srv_copy_view.as_ref().unwrap().clone())
         }
 
+        unsafe fn sync_hdr_constants(
+            &mut self,
+            context: &ID3D11DeviceContext,
+            is_fp16_scrgb: bool,
+            inv_sdr_white: f32,
+        ) {
+            let desired_flags = (self.cb_data.flags & 1u32) | if is_fp16_scrgb { 2u32 } else { 0u32 };
+            let desired_scale = if is_fp16_scrgb {
+                inv_sdr_white.clamp(0.05, 4.0)
+            } else {
+                1.0
+            };
+            if self.cb_data.flags != desired_flags
+                || (self.cb_data.hdr_params[1] - desired_scale).abs() > 1e-4
+            {
+                self.cb_data.flags = desired_flags;
+                self.cb_data.hdr_params[1] = desired_scale;
+                context.UpdateSubresource(
+                    &self.cb,
+                    0,
+                    None,
+                    &self.cb_data as *const BgraToNv12Constants as *const std::ffi::c_void,
+                    0,
+                    0,
+                );
+            }
+        }
+
         unsafe fn convert_slot(
             &mut self,
             context: &ID3D11DeviceContext,
@@ -1036,7 +1103,10 @@ float4 ps_uv(VSOut inp) : SV_TARGET {
             slot: usize,
             dst_w: u32,
             dst_h: u32,
+            is_fp16_scrgb: bool,
+            inv_sdr_white: f32,
         ) -> Result<(), CaptureError> {
+            self.sync_hdr_constants(context, is_fp16_scrgb, inv_sdr_white);
             let srv = self.resolve_input_srv(context, bgra_tex)?;
             let srvs = [Some(srv)];
             let samps = [Some(self.samp_point.clone()), Some(self.samp_linear.clone())];
@@ -1343,18 +1413,41 @@ float4 ps_uv(VSOut inp) : SV_TARGET {
             matches!(self.backend, GpuNv12Backend::Shader(_))
         }
 
+        #[cfg(test)]
         pub(crate) unsafe fn convert(
             &mut self,
             bgra_tex: &ID3D11Texture2D,
+        ) -> Result<ID3D11Texture2D, CaptureError> {
+            self.convert_with_hdr(bgra_tex, false, 1.0)
+        }
+
+        pub(crate) unsafe fn convert_with_hdr(
+            &mut self,
+            bgra_tex: &ID3D11Texture2D,
+            is_fp16_scrgb: bool,
+            inv_sdr_white: f32,
         ) -> Result<ID3D11Texture2D, CaptureError> {
             let slot = self.next_slot;
             self.next_slot = (slot + 1) % GPU_NV12_RING_LEN;
 
             match &mut self.backend {
                 GpuNv12Backend::Shader(shader) => {
-                    shader.convert_slot(&self.context, bgra_tex, slot, self.dst_w, self.dst_h)?;
+                    shader.convert_slot(
+                        &self.context,
+                        bgra_tex,
+                        slot,
+                        self.dst_w,
+                        self.dst_h,
+                        is_fp16_scrgb,
+                        inv_sdr_white,
+                    )?;
                 }
                 GpuNv12Backend::VideoProcessor(vp) => {
+                    if is_fp16_scrgb {
+                        return Err(CaptureError::Dxgi(
+                            "FP16 HDR surface requires HLSL shader NV12 backend".into(),
+                        ));
+                    }
                     vp.convert_slot(bgra_tex, slot)?;
                 }
             }
@@ -1366,13 +1459,91 @@ float4 ps_uv(VSOut inp) : SV_TARGET {
         }
     }
 
+    fn query_sdr_white_level_for_output(output_name: &str) -> Option<u32> {
+        unsafe {
+            let mut path_count = 0u32;
+            let mut mode_count = 0u32;
+            if GetDisplayConfigBufferSizes(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut path_count,
+                &mut mode_count,
+            ) != ERROR_SUCCESS
+                || path_count == 0
+            {
+                return None;
+            }
+            let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+            if QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                None,
+            ) != ERROR_SUCCESS
+            {
+                return None;
+            }
+            for p in paths.iter().take(path_count as usize) {
+                let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+                    header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                        r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                        size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                        adapterId: p.sourceInfo.adapterId,
+                        id: p.sourceInfo.id,
+                    },
+                    ..Default::default()
+                };
+                if DisplayConfigGetDeviceInfo(&mut src_name.header) != 0 {
+                    continue;
+                }
+                let gdi_name = utf16_cstr(&src_name.viewGdiDeviceName);
+                if !gdi_name.eq_ignore_ascii_case(output_name) {
+                    continue;
+                }
+                let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL {
+                    header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                        r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+                        size: std::mem::size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32,
+                        adapterId: p.targetInfo.adapterId,
+                        id: p.targetInfo.id,
+                    },
+                    SDRWhiteLevel: 0,
+                };
+                if DisplayConfigGetDeviceInfo(&mut white.header) == 0 && white.SDRWhiteLevel > 0 {
+                    return Some(white.SDRWhiteLevel);
+                }
+            }
+            None
+        }
+    }
+
+    unsafe fn query_output_hdr_inv_white(output: &IDXGIOutput, output_name: &str) -> f32 {
+        let is_hdr_pq = output
+            .cast::<IDXGIOutput6>()
+            .and_then(|o6| o6.GetDesc1())
+            .map(|d| d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+            .unwrap_or(false);
+        let sdr_white_level = if is_hdr_pq {
+            query_sdr_white_level_for_output(output_name)
+        } else {
+            None
+        };
+        super::compute_hdr_inv_sdr_white(is_hdr_pq, sdr_white_level)
+    }
+
     pub struct DxgiCapturerInner {
         pub output_info: DxgiOutputInfo,
         pub device: ID3D11Device,
+        factory: IDXGIFactory1,
+        output: IDXGIOutput,
         context: ID3D11DeviceContext,
         duplication: IDXGIOutputDuplication,
         staging: Option<ID3D11Texture2D>,
         gpu_converter: Option<GpuNv12Converter>,
+        hdr_inv_sdr_white: f32,
+        last_hdr_probe: Instant,
         pointer_shape_buf: Vec<u8>,
         last_pointer_visible: Option<bool>,
     }
@@ -1457,15 +1628,23 @@ float4 ps_uv(VSOut inp) : SV_TARGET {
                     let _ = dxgi_dev.SetGPUThreadPriority(5);
                 }
 
-                // Prefer IDXGIOutput5::DuplicateOutput1 (explicit BGRA8 format avoids DWM MPO
-                // conversions on Windows 10/11); fall back cleanly to IDXGIOutput1::DuplicateOutput.
+                // Prefer IDXGIOutput5::DuplicateOutput1 requesting both FP16 (HDR/WCG) and BGRA8
+                // so Windows HDR/ACM desktops are captured cleanly and normalized to SDR in our
+                // single-pass HLSL shader; fall back cleanly to BGRA8-only or IDXGIOutput1.
                 let duplication = if let Ok(output5) = output.cast::<IDXGIOutput5>() {
-                    let formats = [DXGI_FORMAT_B8G8R8A8_UNORM];
-                    match output5.DuplicateOutput1(&device, 0, &formats) {
+                    let hdr_and_sdr = [
+                        DXGI_FORMAT_R16G16B16A16_FLOAT,
+                        DXGI_FORMAT_B8G8R8A8_UNORM,
+                    ];
+                    let sdr_only = [DXGI_FORMAT_B8G8R8A8_UNORM];
+                    match output5.DuplicateOutput1(&device, 0, &hdr_and_sdr) {
                         Ok(dup) => dup,
-                        Err(_) => output1
-                            .DuplicateOutput(&device)
-                            .map_err(|e| CaptureError::Dxgi(format!("DuplicateOutput: {e}")))?,
+                        Err(_) => match output5.DuplicateOutput1(&device, 0, &sdr_only) {
+                            Ok(dup) => dup,
+                            Err(_) => output1
+                                .DuplicateOutput(&device)
+                                .map_err(|e| CaptureError::Dxgi(format!("DuplicateOutput: {e}")))?,
+                        },
                     }
                 } else {
                     output1
@@ -1473,13 +1652,19 @@ float4 ps_uv(VSOut inp) : SV_TARGET {
                         .map_err(|e| CaptureError::Dxgi(format!("DuplicateOutput: {e}")))?
                 };
 
+                let hdr_inv_sdr_white = query_output_hdr_inv_white(&output, &chosen.output_name);
+
                 Ok(Self {
                     output_info: chosen,
                     device,
+                    factory,
+                    output,
                     context,
                     duplication,
                     staging: None,
                     gpu_converter: None,
+                    hdr_inv_sdr_white,
+                    last_hdr_probe: Instant::now(),
                     pointer_shape_buf: Vec::new(),
                     last_pointer_visible: None,
                 })
@@ -1593,6 +1778,27 @@ float4 ps_uv(VSOut inp) : SV_TARGET {
                     let mut desc = D3D11_TEXTURE2D_DESC::default();
                     tex.GetDesc(&mut desc);
 
+                    let is_fp16 = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+                    if is_fp16 && self.last_hdr_probe.elapsed() >= Duration::from_secs(1) {
+                        self.last_hdr_probe = Instant::now();
+                        if !self.factory.IsCurrent().as_bool() {
+                            if let Ok(new_factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
+                                self.factory = new_factory;
+                                if let Ok(adapter) =
+                                    self.factory.EnumAdapters1(self.output_info.adapter_index)
+                                {
+                                    if let Ok(out) =
+                                        adapter.EnumOutputs(self.output_info.output_index)
+                                    {
+                                        self.output = out;
+                                    }
+                                }
+                            }
+                        }
+                        self.hdr_inv_sdr_white =
+                            query_output_hdr_inv_white(&self.output, &self.output_info.output_name);
+                    }
+
                     let need_recreate = match &self.gpu_converter {
                         Some(conv) => {
                             conv.src_w != desc.Width
@@ -1615,7 +1821,8 @@ float4 ps_uv(VSOut inp) : SV_TARGET {
                         )?);
                     }
                     let conv = self.gpu_converter.as_mut().unwrap();
-                    let nv12_texture = conv.convert(&tex)?;
+                    let nv12_texture =
+                        conv.convert_with_hdr(&tex, is_fp16, self.hdr_inv_sdr_white)?;
                     Ok(GpuCaptureOutcome::Frame {
                         nv12_texture,
                         src_width: desc.Width,
@@ -1690,7 +1897,10 @@ float4 ps_uv(VSOut inp) : SV_TARGET {
                         Some(existing) => {
                             let mut sdesc = D3D11_TEXTURE2D_DESC::default();
                             existing.GetDesc(&mut sdesc);
-                            if sdesc.Width == desc.Width && sdesc.Height == desc.Height {
+                            if sdesc.Width == desc.Width
+                                && sdesc.Height == desc.Height
+                                && sdesc.Format == desc.Format
+                            {
                                 existing.clone()
                             } else {
                                 let created = self.create_staging_texture(&desc)?;
@@ -1720,7 +1930,25 @@ float4 ps_uv(VSOut inp) : SV_TARGET {
                     }
                     let src_ptr = mapped.pData as *const u8;
                     let pitch = mapped.RowPitch as usize;
-                    if pitch == row_bytes {
+                    if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+                        if self.last_hdr_probe.elapsed() >= Duration::from_secs(1) {
+                            self.last_hdr_probe = Instant::now();
+                            self.hdr_inv_sdr_white = query_output_hdr_inv_white(
+                                &self.output,
+                                &self.output_info.output_name,
+                            );
+                        }
+                        let inv_white = self.hdr_inv_sdr_white;
+                        let fp16_row_bytes = width * 8;
+                        for y in 0..height {
+                            let src_row = std::slice::from_raw_parts(
+                                src_ptr.add(y * pitch),
+                                fp16_row_bytes,
+                            );
+                            let dst_row = &mut bgra_out[y * row_bytes..(y + 1) * row_bytes];
+                            super::convert_rgba16f_row_to_bgra8(src_row, dst_row, inv_white);
+                        }
+                    } else if pitch == row_bytes {
                         let src = std::slice::from_raw_parts(src_ptr, total_bytes);
                         bgra_out.copy_from_slice(src);
                     } else {
@@ -1768,6 +1996,150 @@ float4 ps_uv(VSOut inp) : SV_TARGET {
         }
     }
 
+    /// Reusable single-output GDI fallback capturer for sustained DXGI `AccessLost` / driver faults.
+    /// Caches device/memory DCs and compatible bitmap across frames and deduplicates unchanged frames.
+    pub struct GdiDesktopCapturer {
+        output_name: String,
+        width: u32,
+        height: u32,
+        src_dc: HDC,
+        mem_dc: HDC,
+        bitmap: HBITMAP,
+        old_obj: windows::Win32::Graphics::Gdi::HGDIOBJ,
+        last_fingerprint: Option<u64>,
+    }
+
+    impl GdiDesktopCapturer {
+        pub fn open(output_name: &str, width: u32, height: u32) -> Result<Self, CaptureError> {
+            if width == 0 || height == 0 {
+                return Err(CaptureError::NoOutputFound);
+            }
+            let wide: Vec<u16> = output_name
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            unsafe {
+                let src_dc = CreateDCW(PCWSTR(wide.as_ptr()), PCWSTR::null(), PCWSTR::null(), None);
+                if src_dc.is_invalid() {
+                    return Err(CaptureError::Dxgi(format!(
+                        "GDI CreateDCW({output_name}) failed"
+                    )));
+                }
+                let mem_dc = CreateCompatibleDC(Some(src_dc));
+                if mem_dc.is_invalid() {
+                    let _ = DeleteDC(src_dc);
+                    return Err(CaptureError::Dxgi("GDI CreateCompatibleDC failed".into()));
+                }
+                let bitmap = CreateCompatibleBitmap(src_dc, width as i32, height as i32);
+                if bitmap.is_invalid() {
+                    let _ = DeleteDC(mem_dc);
+                    let _ = DeleteDC(src_dc);
+                    return Err(CaptureError::Dxgi(
+                        "GDI CreateCompatibleBitmap failed".into(),
+                    ));
+                }
+                let old_obj = SelectObject(mem_dc, bitmap.into());
+                Ok(Self {
+                    output_name: output_name.to_string(),
+                    width,
+                    height,
+                    src_dc,
+                    mem_dc,
+                    bitmap,
+                    old_obj,
+                    last_fingerprint: None,
+                })
+            }
+        }
+
+        pub fn output_name(&self) -> &str {
+            &self.output_name
+        }
+
+        pub fn dimensions(&self) -> (u32, u32) {
+            (self.width, self.height)
+        }
+
+        /// Captures the output into `bgra_out` (top-down BGRA8).
+        /// Returns `Ok(true)` when pixels changed since the previous capture, `Ok(false)` if identical.
+        pub fn capture_if_changed(
+            &mut self,
+            bgra_out: &mut Vec<u8>,
+        ) -> Result<bool, CaptureError> {
+            let byte_len = (self.width as usize)
+                .checked_mul(self.height as usize)
+                .and_then(|px| px.checked_mul(4))
+                .ok_or_else(|| CaptureError::Dxgi("GDI dimensions overflow".into()))?;
+            if bgra_out.len() != byte_len {
+                bgra_out.resize(byte_len, 0);
+            }
+            let mut bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: self.width as i32,
+                    biHeight: -(self.height as i32), // top-down
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            unsafe {
+                BitBlt(
+                    self.mem_dc,
+                    0,
+                    0,
+                    self.width as i32,
+                    self.height as i32,
+                    Some(self.src_dc),
+                    0,
+                    0,
+                    SRCCOPY,
+                )
+                .map_err(|e| CaptureError::Dxgi(format!("GDI BitBlt: {e}")))?;
+
+                let lines = GetDIBits(
+                    self.mem_dc,
+                    self.bitmap,
+                    0,
+                    self.height,
+                    Some(bgra_out.as_mut_ptr() as *mut std::ffi::c_void),
+                    &mut bmi,
+                    DIB_RGB_COLORS,
+                );
+                if lines == 0 {
+                    return Err(CaptureError::Dxgi("GDI GetDIBits returned 0".into()));
+                }
+            }
+            let fp = super::sample_bgra_frame_fingerprint(bgra_out);
+            if self.last_fingerprint == Some(fp) {
+                return Ok(false);
+            }
+            self.last_fingerprint = Some(fp);
+            Ok(true)
+        }
+    }
+
+    impl Drop for GdiDesktopCapturer {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.mem_dc.is_invalid() && !self.old_obj.is_invalid() {
+                    let _ = SelectObject(self.mem_dc, self.old_obj);
+                }
+                if !self.bitmap.is_invalid() {
+                    let _ = DeleteObject(self.bitmap.into());
+                }
+                if !self.mem_dc.is_invalid() {
+                    let _ = DeleteDC(self.mem_dc);
+                }
+                if !self.src_dc.is_invalid() {
+                    let _ = DeleteDC(self.src_dc);
+                }
+            }
+        }
+    }
+
     fn utf16_cstr(slice: &[u16]) -> String {
         let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
         OsString::from_wide(&slice[..len])
@@ -1776,8 +2148,108 @@ float4 ps_uv(VSOut inp) : SV_TARGET {
     }
 }
 
+#[cfg(windows)]
+pub use windows_impl::GdiDesktopCapturer;
+
 /// Number of NV12 textures in `GpuNv12Converter`'s ring buffer (always > async MFT in-flight depth).
 pub const GPU_NV12_RING_LEN: usize = 6;
+
+/// Computes the linear multiplier (`1000.0 / SDRWhiteLevel`) used to normalize a Windows HDR
+/// (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`) FP16 scRGB desktop back into SDR reference white.
+/// For Win11 ACM/WCG (non-PQ FP16), `1.0` is already SDR white so the factor is `1.0`.
+pub fn compute_hdr_inv_sdr_white(is_hdr_pq: bool, sdr_white_level: Option<u32>) -> f32 {
+    if !is_hdr_pq {
+        return 1.0;
+    }
+    let level = sdr_white_level.unwrap_or(1000).clamp(1000, 12_000);
+    1000.0 / (level as f32)
+}
+
+/// Decodes an IEEE-754 binary16 (half-float) bit pattern to `f32`.
+#[inline]
+pub fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = ((bits & 0x8000) as u32) << 16;
+    let exp = ((bits >> 10) & 0x1F) as u32;
+    let mant = (bits & 0x03FF) as u32;
+    let f32_bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            // Subnormal half-float
+            let mut m = mant;
+            let mut e: i32 = -14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03FF;
+            sign | (((e + 127) as u32) << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        // Inf / NaN
+        sign | 0x7F80_0000 | (mant << 13)
+    } else {
+        sign | ((exp + (127 - 15)) << 23) | (mant << 13)
+    };
+    f32::from_bits(f32_bits)
+}
+
+/// Converts a single linear-light channel to 8-bit sRGB using the exact IEC 61966-2-1 curve.
+#[inline]
+pub fn linear_to_srgb_u8(linear: f32) -> u8 {
+    let c = if linear.is_finite() {
+        linear.clamp(0.0, 1.0)
+    } else if linear > 0.0 {
+        1.0
+    } else {
+        0.0
+    };
+    let srgb = if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (srgb * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+}
+
+/// Converts one scanline of `DXGI_FORMAT_R16G16B16A16_FLOAT` (scRGB linear) into `BGRA8` sRGB.
+pub fn convert_rgba16f_row_to_bgra8(src_fp16: &[u8], dst_bgra: &mut [u8], inv_sdr_white: f32) {
+    let scale = inv_sdr_white.clamp(0.05, 4.0);
+    for (src_px, dst_px) in src_fp16.chunks_exact(8).zip(dst_bgra.chunks_exact_mut(4)) {
+        let r = f16_bits_to_f32(u16::from_le_bytes([src_px[0], src_px[1]])) * scale;
+        let g = f16_bits_to_f32(u16::from_le_bytes([src_px[2], src_px[3]])) * scale;
+        let b = f16_bits_to_f32(u16::from_le_bytes([src_px[4], src_px[5]])) * scale;
+        dst_px[0] = linear_to_srgb_u8(b);
+        dst_px[1] = linear_to_srgb_u8(g);
+        dst_px[2] = linear_to_srgb_u8(r);
+        dst_px[3] = 255;
+    }
+}
+
+/// Fast strided FNV-1a fingerprint over a BGRA buffer for GDI fallback frame deduplication.
+pub fn sample_bgra_frame_fingerprint(bgra: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    h ^= bgra.len() as u64;
+    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    if bgra.is_empty() {
+        return h;
+    }
+    // Sample ~2048 8-byte words evenly across the frame for <50us deduplication at 4K.
+    let stride = (bgra.len() / 2048).max(8) & !7;
+    let mut off = 0usize;
+    while off + 8 <= bgra.len() {
+        let word = u64::from_le_bytes(bgra[off..off + 8].try_into().unwrap());
+        h ^= word;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        off += stride.max(8);
+    }
+    if bgra.len() >= 8 {
+        let tail = u64::from_le_bytes(bgra[bgra.len() - 8..].try_into().unwrap());
+        h ^= tail;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
 
 /// Returns true when DXGI `AcquireNextFrame` delivered an unpresented frame (`LastPresentTime == 0`),
 /// which can occur even when `AccumulatedFrames > 0` (e.g. metadata/cursor updates or right after
@@ -2271,6 +2743,118 @@ mod tests {
                 got_y.abs_diff(182) <= 1 && got_uv[0].abs_diff(30) <= 1 && got_uv[1].abs_diff(12) <= 1,
                 "scaled green mismatch: got ({got_y}, {got_uv:?})"
             );
+
+            // 4. Verify single-pass FP16 HDR -> SDR BT.709 NV12 normalization on hardware GPU.
+            // Simulate Windows HDR with SDR content brightness at 240 nits (SDRWhiteLevel = 3000 -> inv = 1/3):
+            // An FP16 pixel of (3.0, 3.0, 3.0) represents SDR white (255, 255, 255) -> Y=255, UV=(128,128).
+            // An FP16 pixel of (0.642, 0.642, 0.642) scaled by 1/3 = 0.214 linear -> sRGB ~0.50 -> Y~128.
+            let mut conv_hdr = windows_impl::GpuNv12Converter::create(
+                &device, &context, w, h, w, h, true,
+            )
+            .expect("GpuNv12Converter::create hdr");
+            let mut fp16_pixels = vec![0u8; (w * h * 8) as usize];
+            // IEEE 754 binary16 for 3.0 = 0x4200, 1.0 = 0x3C00
+            let three_f16 = 0x4200u16.to_le_bytes();
+            let one_f16 = 0x3C00u16.to_le_bytes();
+            for px in fp16_pixels.chunks_exact_mut(8) {
+                px[0..2].copy_from_slice(&three_f16);
+                px[2..4].copy_from_slice(&three_f16);
+                px[4..6].copy_from_slice(&three_f16);
+                px[6..8].copy_from_slice(&one_f16);
+            }
+            let fp16_desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let fp16_init = D3D11_SUBRESOURCE_DATA {
+                pSysMem: fp16_pixels.as_ptr() as *const std::ffi::c_void,
+                SysMemPitch: w * 8,
+                SysMemSlicePitch: 0,
+            };
+            let mut fp16_tex = None;
+            device
+                .CreateTexture2D(&fp16_desc, Some(&fp16_init), Some(&mut fp16_tex))
+                .expect("CreateTexture2D FP16");
+            let inv_white = compute_hdr_inv_sdr_white(true, Some(3000));
+            let nv12_hdr = conv_hdr
+                .convert_with_hdr(&fp16_tex.unwrap(), true, inv_white)
+                .expect("convert_with_hdr");
+            let stg_desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut stg = None;
+            device
+                .CreateTexture2D(&stg_desc, None, Some(&mut stg))
+                .expect("CreateTexture2D staging HDR NV12");
+            let stg = stg.unwrap();
+            context.CopyResource(&stg, &nv12_hdr);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            context
+                .Map(&stg, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .expect("Map HDR NV12");
+            let y_hdr = *(mapped.pData as *const u8)
+                .add((h as usize / 2) * mapped.RowPitch as usize + (w as usize / 2));
+            context.Unmap(&stg, 0);
+            assert!(
+                y_hdr >= 253,
+                "HDR 3.0 linear with 240-nit SDRWhiteLevel (3000) must normalize to white Y>=253, got {y_hdr}"
+            );
         }
+    }
+
+    #[test]
+    fn hdr_white_level_and_fp16_cpu_conversion_match_srgb() {
+        assert!((compute_hdr_inv_sdr_white(false, Some(4000)) - 1.0).abs() < 1e-6);
+        assert!((compute_hdr_inv_sdr_white(true, Some(3000)) - (1.0 / 3.0)).abs() < 1e-6);
+        assert!((compute_hdr_inv_sdr_white(true, None) - 1.0).abs() < 1e-6);
+        assert!((f16_bits_to_f32(0x3C00) - 1.0).abs() < 1e-5);
+        assert!((f16_bits_to_f32(0x4200) - 3.0).abs() < 1e-5);
+        assert!((f16_bits_to_f32(0x0000) - 0.0).abs() < 1e-6);
+        assert_eq!(linear_to_srgb_u8(0.0), 0);
+        assert_eq!(linear_to_srgb_u8(1.0), 255);
+        // 0.214 linear is ~0.50 sRGB (~127-128)
+        let mid = linear_to_srgb_u8(0.214);
+        assert!(mid.abs_diff(128) <= 2, "mid gray got {mid}");
+
+        let mut fp16 = [0u8; 8];
+        fp16[0..2].copy_from_slice(&0x4200u16.to_le_bytes()); // R = 3.0
+        fp16[2..4].copy_from_slice(&0x0000u16.to_le_bytes()); // G = 0.0
+        fp16[4..6].copy_from_slice(&0x4200u16.to_le_bytes()); // B = 3.0
+        fp16[6..8].copy_from_slice(&0x3C00u16.to_le_bytes()); // A = 1.0
+        let mut bgra = [0u8; 4];
+        convert_rgba16f_row_to_bgra8(&fp16, &mut bgra, 1.0 / 3.0);
+        assert_eq!(bgra, [255, 0, 255, 255]);
+    }
+
+    #[test]
+    fn bgra_fingerprint_detects_changes_and_matches_identical_frames() {
+        let mut a = vec![0x33u8; 64 * 32 * 4];
+        let b = a.clone();
+        assert_eq!(
+            sample_bgra_frame_fingerprint(&a),
+            sample_bgra_frame_fingerprint(&b)
+        );
+        a[0] ^= 0xFF;
+        assert_ne!(
+            sample_bgra_frame_fingerprint(&a),
+            sample_bgra_frame_fingerprint(&b)
+        );
     }
 }

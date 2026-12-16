@@ -6,12 +6,15 @@
 //!   (`CF_HDROP`) via opaque random download tokens — never arbitrary filesystem paths.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 pub const MAX_TRANSFER_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
+pub const MAX_FILE_RANGE_CHUNK_BYTES: usize = 16 * 1024 * 1024; // 16 MiB per range request
+pub const MAX_DOWNLOAD_HISTORY_LISTS: usize = 4;
+pub const MAX_EXPANDED_CLIPBOARD_FILES: usize = 256;
 pub const TRANSFER_SUBFOLDER_NAME: &str = "PrismDesk传输";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -29,7 +32,8 @@ pub struct FileUploadResult {
 }
 
 /// Returns true when a filename's stem (before the first `.`, case-insensitive) matches
-/// a Win32 reserved device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`).
+/// a Win32 reserved device name (`CON`, `CONIN$`, `CONOUT$`, `CLOCK$`, `PRN`, `AUX`, `NUL`,
+/// `COM1`-`COM9`, `LPT1`-`LPT9`, and Unicode superscript variants `COM¹²³` / `LPT¹²³`).
 pub fn is_windows_reserved_device_name(filename: &str) -> bool {
     let base = filename
         .split('.')
@@ -39,10 +43,21 @@ pub fn is_windows_reserved_device_name(filename: &str) -> bool {
     if base.is_empty() {
         return false;
     }
-    let upper = base.to_ascii_uppercase();
+    let normalized: String = base
+        .chars()
+        .map(|c| match c {
+            '\u{00B9}' => '1', // ¹
+            '\u{00B2}' => '2', // ²
+            '\u{00B3}' => '3', // ³
+            other => other.to_ascii_uppercase(),
+        })
+        .collect();
     matches!(
-        upper.as_str(),
+        normalized.as_str(),
         "CON"
+            | "CONIN$"
+            | "CONOUT$"
+            | "CLOCK$"
             | "PRN"
             | "AUX"
             | "NUL"
@@ -151,10 +166,78 @@ pub fn resolve_active_user_transfer_dir() -> PathBuf {
         .join(TRANSFER_SUBFOLDER_NAME)
 }
 
-/// Registry mapping opaque single-session download tokens to host files copied to clipboard.
+#[derive(Default)]
+struct DownloadRegistryState {
+    history: VecDeque<Vec<String>>,
+    entries: HashMap<String, (PathBuf, String, u64)>,
+}
+
+/// Registry mapping opaque single-session download tokens to host files/folders copied to
+/// clipboard. Keeps up to `MAX_DOWNLOAD_HISTORY_LISTS` (4) recent clipboard batches alive so
+/// copying something new on the host never breaks an in-progress client download.
 #[derive(Clone, Default)]
 pub struct SharedDownloadRegistry {
-    entries: Arc<Mutex<HashMap<String, (PathBuf, String, u64)>>>,
+    state: Arc<Mutex<DownloadRegistryState>>,
+}
+
+fn expand_copied_paths(paths: Vec<PathBuf>) -> Vec<(PathBuf, String, u64)> {
+    let mut expanded = Vec::new();
+    let mut stack: Vec<(PathBuf, String, usize)> = Vec::new();
+
+    for path in paths.into_iter().take(64) {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let Some(root_name) = path.file_name().and_then(|n| n.to_str()).map(|s| s.to_string())
+        else {
+            continue;
+        };
+        if meta.is_file() {
+            if meta.len() <= MAX_TRANSFER_FILE_BYTES {
+                expanded.push((path, root_name, meta.len()));
+            }
+        } else if meta.is_dir() {
+            stack.push((path, root_name, 0));
+        }
+        if expanded.len() >= MAX_EXPANDED_CLIPBOARD_FILES {
+            break;
+        }
+    }
+
+    while let Some((dir_path, rel_prefix, depth)) = stack.pop() {
+        if depth > 8 || expanded.len() >= MAX_EXPANDED_CLIPBOARD_FILES {
+            continue;
+        }
+        let Ok(read_dir) = std::fs::read_dir(&dir_path) else {
+            continue;
+        };
+        for entry in read_dir.flatten() {
+            if expanded.len() >= MAX_EXPANDED_CLIPBOARD_FILES {
+                break;
+            }
+            let child = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&child) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let Some(child_name) = child.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let rel_name = format!("{rel_prefix}/{child_name}");
+            if meta.is_file() && meta.len() <= MAX_TRANSFER_FILE_BYTES {
+                expanded.push((child, rel_name, meta.len()));
+            } else if meta.is_dir() {
+                stack.push((child, rel_name, depth + 1));
+            }
+        }
+    }
+
+    expanded
 }
 
 impl SharedDownloadRegistry {
@@ -162,38 +245,36 @@ impl SharedDownloadRegistry {
         Self::default()
     }
 
-    /// Refreshes the downloadable file list from the given host paths (e.g. clipboard `CF_HDROP`)
-    /// and returns opaque token descriptors safe to expose to paired clients.
+    /// Refreshes the downloadable file list from the given host paths (e.g. clipboard `CF_HDROP`,
+    /// supporting both regular files and recursive folders) and returns opaque token descriptors
+    /// safe to expose to paired clients while preserving up to 4 recent batches.
     pub fn register_files(&self, paths: Vec<PathBuf>) -> Vec<TransferableFileEntry> {
-        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        map.clear();
-        let mut out = Vec::new();
-        for path in paths.into_iter().take(50) {
-            let Ok(meta) = std::fs::metadata(&path) else {
-                continue;
-            };
-            if !meta.is_file() || meta.len() > MAX_TRANSFER_FILE_BYTES {
-                continue;
-            }
-            let Some(name) = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|s| s.to_string())
-            else {
-                continue;
-            };
+        let items = expand_copied_paths(paths);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut batch_ids = Vec::with_capacity(items.len());
+        let mut out = Vec::with_capacity(items.len());
+        for (path, name, size) in items {
             let id = Uuid::new_v4().simple().to_string();
-            let size = meta.len();
-            map.insert(id.clone(), (path, name.clone(), size));
+            st.entries.insert(id.clone(), (path, name.clone(), size));
+            batch_ids.push(id.clone());
             out.push(TransferableFileEntry { id, name, size });
+        }
+        st.history.push_back(batch_ids);
+        while st.history.len() > MAX_DOWNLOAD_HISTORY_LISTS {
+            if let Some(evicted) = st.history.pop_front() {
+                for old_id in evicted {
+                    st.entries.remove(&old_id);
+                }
+            }
         }
         out
     }
 
     pub fn lookup(&self, id: &str) -> Option<(PathBuf, String, u64)> {
-        self.entries
+        self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .entries
             .get(id)
             .cloned()
     }
@@ -281,6 +362,11 @@ mod tests {
             r"C:\folder\CON.txt",
             "../../nul.pdf",
             "CON .txt",
+            "CONIN$.txt",
+            "CONOUT$",
+            "CLOCK$.dat",
+            "COM\u{00B9}.txt",
+            "LPT\u{00B2}.log",
         ] {
             assert!(
                 sanitize_upload_filename(reserved).is_err(),
@@ -314,6 +400,19 @@ mod tests {
         assert_eq!(entries[0].size, 5);
         assert!(reg.lookup(&entries[0].id).is_some());
         assert!(reg.lookup("nonexistent").is_none());
+
+        // History preserves previous batch across up to 4 subsequent copies + supports folders
+        let sub = dir.join("nested_folder");
+        std::fs::create_dir_all(&sub).unwrap();
+        let inner = sub.join("report.txt");
+        std::fs::write(&inner, b"nested-data").unwrap();
+        let folder_entries = reg.register_files(vec![sub.clone()]);
+        assert_eq!(folder_entries.len(), 1);
+        assert_eq!(folder_entries[0].name, "nested_folder/report.txt");
+        assert!(
+            reg.lookup(&entries[0].id).is_some(),
+            "earlier download token must remain valid while within 4-batch history window"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -4,6 +4,7 @@ use crate::models::{AppConfig, NetworkProviderMode, TailscalePeer};
 use crate::network;
 use prismdesk_client::gamestream::PersistentMtlsSession;
 use std::net::Ipv4Addr;
+use std::time::Instant;
 
 fn log(message: String) {
     logger::log_entry(
@@ -55,13 +56,40 @@ pub(crate) fn spawn_idle_keepalive() {
         });
 }
 
+fn cached_lan_discovery_hosts() -> Vec<prismdesk_host::lan_discovery::DiscoveredLanHost> {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<(Instant, Vec<prismdesk_host::lan_discovery::DiscoveredLanHost>)>> =
+        OnceLock::new();
+    let lock = CACHE.get_or_init(|| {
+        Mutex::new((
+            Instant::now() - Duration::from_secs(60),
+            Vec::new(),
+        ))
+    });
+    if let Ok(guard) = lock.lock() {
+        if guard.0.elapsed() < Duration::from_secs(15) {
+            return guard.1.clone();
+        }
+    }
+    let found = prismdesk_host::lan_discovery::discover_lan_hosts(
+        350,
+        prismdesk_host::lan_discovery::LAN_DISCOVERY_PORT,
+        None,
+        None,
+    );
+    if let Ok(mut guard) = lock.lock() {
+        *guard = (Instant::now(), found.clone());
+    }
+    found
+}
+
 fn lan_candidate(cfg: &AppConfig, ip: &str, local: &[String]) -> Option<String> {
     let target = cfg.paired_hosts.iter().find(|p| p.host_ip == ip)?;
     let fp = normalize_cert_fingerprint(&target.cert_fingerprint);
     if fp == "SHA256:" {
         return None;
     }
-    cfg.manual_lan_peers.iter().find_map(|peer| {
+    if let Some(manual) = cfg.manual_lan_peers.iter().find_map(|peer| {
         let addr = peer.ip.parse::<Ipv4Addr>().ok()?;
         let nearby = addr.is_private()
             && local.iter().any(|s| {
@@ -73,6 +101,21 @@ fn lan_candidate(cfg: &AppConfig, ip: &str, local: &[String]) -> Option<String> 
                 p.host_ip == peer.ip && normalize_cert_fingerprint(&p.cert_fingerprint) == fp
             }))
         .then(|| peer.ip.clone())
+    }) {
+        return Some(manual);
+    }
+
+    // Zero-config LAN shortcut: if UDP discovery found a same-/24 host advertising the exact
+    // same pinned cert fingerprint, propose it to `verified_lan` (which still enforces live mTLS
+    // certificate verification before accepting).
+    cached_lan_discovery_hosts().into_iter().find_map(|host| {
+        let addr = host.ip.parse::<Ipv4Addr>().ok()?;
+        let nearby = addr.is_private()
+            && local.iter().any(|s| {
+                s.parse::<Ipv4Addr>()
+                    .is_ok_and(|own| own != addr && own.octets()[..3] == addr.octets()[..3])
+            });
+        (nearby && normalize_cert_fingerprint(&host.cert_fingerprint) == fp).then_some(host.ip)
     })
 }
 

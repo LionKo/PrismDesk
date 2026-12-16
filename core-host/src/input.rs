@@ -165,6 +165,7 @@ pub struct Win32InputInjector {
     #[cfg(windows)]
     last_desktop_check: Option<std::time::Instant>,
     held_keys: HashSet<u16>,
+    held_key_since: std::collections::HashMap<u16, std::time::Instant>,
     held_buttons: HashSet<MouseButton>,
 }
 
@@ -181,12 +182,16 @@ impl Win32InputInjector {
                 pressed: true,
             } => {
                 self.held_keys.insert(vk_code);
+                self.held_key_since
+                    .entry(vk_code)
+                    .or_insert_with(std::time::Instant::now);
             }
             InputEvent::Key {
                 vk_code,
                 pressed: false,
             } => {
                 self.held_keys.remove(&vk_code);
+                self.held_key_since.remove(&vk_code);
             }
             InputEvent::MouseButton {
                 button,
@@ -202,6 +207,31 @@ impl Win32InputInjector {
             }
             _ => {}
         }
+    }
+
+    /// Releases any keys held continuously longer than `max_age` (guards against stuck modifiers
+    /// caused by transient network drops before session timeout).
+    pub fn take_stale_key_releases(&mut self, max_age: std::time::Duration) -> Vec<InputEvent> {
+        let now = std::time::Instant::now();
+        let mut stale: Vec<u16> = self
+            .held_key_since
+            .iter()
+            .filter_map(|(&vk, &since)| {
+                (now.saturating_duration_since(since) >= max_age).then_some(vk)
+            })
+            .collect();
+        stale.sort_unstable();
+        for &vk in &stale {
+            self.held_keys.remove(&vk);
+            self.held_key_since.remove(&vk);
+        }
+        stale
+            .into_iter()
+            .map(|vk_code| InputEvent::Key {
+                vk_code,
+                pressed: false,
+            })
+            .collect()
     }
 
     pub fn held_key_count(&self) -> usize {
@@ -231,6 +261,7 @@ impl Win32InputInjector {
             }
         }
         let mut keys: Vec<u16> = self.held_keys.drain().collect();
+        self.held_key_since.clear();
         keys.sort_unstable();
         for vk_code in keys {
             events.push(InputEvent::Key {
@@ -509,34 +540,42 @@ pub(crate) mod windows_impl {
                 let n = (len as usize).min(buf.len());
                 let text = String::from_utf8_lossy(&buf[..n]);
                 let mut inputs = Vec::new();
-                for unit in text.encode_utf16() {
-                    if unit == 0 {
+                // Keep UTF-16 surrogate pairs together (down-high, down-low, up-high, up-low)
+                // so Windows applications reliably receive supplementary Emoji / CJK Ext characters.
+                let mut u16_buf = [0u16; 2];
+                for ch in text.chars() {
+                    if ch == '\0' {
                         continue;
                     }
-                    inputs.push(INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: VIRTUAL_KEY(0),
-                                wScan: unit,
-                                dwFlags: KEYEVENTF_UNICODE,
-                                time: 0,
-                                dwExtraInfo: PRISMDESK_INPUT_EXTRA_INFO,
+                    let units = ch.encode_utf16(&mut u16_buf);
+                    for &unit in units.iter() {
+                        inputs.push(INPUT {
+                            r#type: INPUT_KEYBOARD,
+                            Anonymous: INPUT_0 {
+                                ki: KEYBDINPUT {
+                                    wVk: VIRTUAL_KEY(0),
+                                    wScan: unit,
+                                    dwFlags: KEYEVENTF_UNICODE,
+                                    time: 0,
+                                    dwExtraInfo: PRISMDESK_INPUT_EXTRA_INFO,
+                                },
                             },
-                        },
-                    });
-                    inputs.push(INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: VIRTUAL_KEY(0),
-                                wScan: unit,
-                                dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
-                                time: 0,
-                                dwExtraInfo: PRISMDESK_INPUT_EXTRA_INFO,
+                        });
+                    }
+                    for &unit in units.iter() {
+                        inputs.push(INPUT {
+                            r#type: INPUT_KEYBOARD,
+                            Anonymous: INPUT_0 {
+                                ki: KEYBDINPUT {
+                                    wVk: VIRTUAL_KEY(0),
+                                    wScan: unit,
+                                    dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                                    time: 0,
+                                    dwExtraInfo: PRISMDESK_INPUT_EXTRA_INFO,
+                                },
                             },
-                        },
-                    });
+                        });
+                    }
                 }
                 inputs
             }

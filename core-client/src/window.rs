@@ -118,6 +118,8 @@ const HUD_MENU_REMOVE_VIRTUAL_MAX: u32 = 4182;
 
 /// Win32 message IDs not exported in all windows crate versions.
 #[cfg(windows)]
+const WM_CHAR_MSG: u32 = 0x0102;
+#[cfg(windows)]
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 #[cfg(windows)]
 const WM_IME_COMPOSITION_MSG: u32 = 0x010F;
@@ -126,6 +128,8 @@ const WM_DROPFILES_MSG: u32 = 0x0233;
 #[cfg(windows)]
 const WM_DPICHANGED_MSG: u32 = 0x02E0;
 #[cfg(windows)]
+const WM_CLIPBOARDUPDATE_MSG: u32 = 0x031D;
+#[cfg(windows)]
 const WM_APP_CURSOR_UPDATE: u32 = 0x8001;
 #[cfg(windows)]
 const WM_APP_HUD_SYNC: u32 = 0x8002;
@@ -133,6 +137,13 @@ const WM_APP_HUD_SYNC: u32 = 0x8002;
 const HTCLIENT_CODE: u16 = 1;
 #[cfg(windows)]
 const GCS_RESULTSTR: u32 = 0x0800;
+
+#[cfg(windows)]
+#[link(name = "user32")]
+extern "system" {
+    fn AddClipboardFormatListener(hwnd: *mut std::ffi::c_void) -> i32;
+    fn RemoveClipboardFormatListener(hwnd: *mut std::ffi::c_void) -> i32;
+}
 
 #[cfg(windows)]
 #[link(name = "imm32")]
@@ -202,10 +213,16 @@ pub struct StreamWindowHandle {
     pending_cursor: Arc<Mutex<Option<RemoteCursorSnapshot>>>,
     remote_displays: Arc<Mutex<(Option<String>, Vec<RemoteDisplayInfo>)>>,
     clipboard_sync_enabled: Arc<AtomicBool>,
+    clipboard_wakeup: Arc<(Mutex<u64>, std::sync::Condvar)>,
     join_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl StreamWindowHandle {
+    /// Returns the event-driven clipboard change notifier woken immediately by Win32
+    /// `WM_CLIPBOARDUPDATE` (replacing 220ms busy polling).
+    pub fn clipboard_wakeup(&self) -> Arc<(Mutex<u64>, std::sync::Condvar)> {
+        self.clipboard_wakeup.clone()
+    }
     pub fn hwnd_raw(&self) -> isize {
         self.hwnd_raw.load(Ordering::Acquire)
     }
@@ -426,6 +443,11 @@ impl StreamWindowHandle {
             }
         }
         self.closed.store(true, Ordering::Release);
+        let (lock, cv) = &*self.clipboard_wakeup;
+        if let Ok(mut seq) = lock.lock() {
+            *seq = seq.wrapping_add(1);
+            cv.notify_all();
+        }
     }
 
     pub fn join(&self) {
@@ -503,6 +525,8 @@ struct WindowContext {
     cursor_cache: RemoteCursorCache,
     remote_displays: Arc<Mutex<(Option<String>, Vec<RemoteDisplayInfo>)>>,
     clipboard_sync_enabled: Arc<AtomicBool>,
+    clipboard_wakeup: Arc<(Mutex<u64>, std::sync::Condvar)>,
+    surrogate_assembler: crate::input::Utf16SurrogateAssembler,
     saved_himc: isize,
     local_ime_mode: bool,
     callbacks: StreamWindowCallbacks,
@@ -538,6 +562,7 @@ pub fn spawn_stream_window(
     let pending_cursor = Arc::new(Mutex::new(None));
     let remote_displays = Arc::new(Mutex::new((None, Vec::new())));
     let clipboard_sync_enabled = Arc::new(AtomicBool::new(true));
+    let clipboard_wakeup = Arc::new((Mutex::new(0u64), std::sync::Condvar::new()));
     let created_at = Instant::now();
     let is_fs = matches!(
         config.window_mode,
@@ -568,6 +593,7 @@ pub fn spawn_stream_window(
         let pending_cursor_bg = pending_cursor.clone();
         let remote_displays_bg = remote_displays.clone();
         let clipboard_sync_bg = clipboard_sync_enabled.clone();
+        let clipboard_wakeup_bg = clipboard_wakeup.clone();
 
         let join_handle = thread::Builder::new()
             .name("prismdesk-stream-window".to_string())
@@ -583,6 +609,7 @@ pub fn spawn_stream_window(
                     pending_cursor_bg,
                     remote_displays_bg,
                     clipboard_sync_bg,
+                    clipboard_wakeup_bg,
                     callbacks,
                     hwnd_raw_bg,
                     hud_hwnd_raw_bg,
@@ -609,6 +636,7 @@ pub fn spawn_stream_window(
             pending_cursor,
             remote_displays,
             clipboard_sync_enabled,
+            clipboard_wakeup,
             join_handle: Mutex::new(Some(join_handle)),
         })
     }
@@ -628,6 +656,7 @@ pub fn spawn_stream_window(
             pending_cursor,
             remote_displays,
             clipboard_sync_enabled,
+            clipboard_wakeup,
             join_handle: Mutex::new(None),
         })
     }
@@ -646,6 +675,7 @@ fn run_win32_window_loop(
     pending_cursor: Arc<Mutex<Option<RemoteCursorSnapshot>>>,
     remote_displays: Arc<Mutex<(Option<String>, Vec<RemoteDisplayInfo>)>>,
     clipboard_sync_enabled: Arc<AtomicBool>,
+    clipboard_wakeup: Arc<(Mutex<u64>, std::sync::Condvar)>,
     callbacks: StreamWindowCallbacks,
     hwnd_raw_slot: Arc<AtomicIsize>,
     hud_hwnd_raw_slot: Arc<AtomicIsize>,
@@ -867,6 +897,8 @@ fn run_win32_window_loop(
         let saved_himc = ImmAssociateContext(hwnd.0, 0);
         // Enable drag-and-drop file uploads directly onto the streaming window.
         DragAcceptFiles(hwnd, true);
+        // Register zero-polling event-driven Win32 clipboard format listener.
+        let _ = AddClipboardFormatListener(hwnd.0);
 
         let initial_paint_sig = hud
             .lock()
@@ -908,6 +940,8 @@ fn run_win32_window_loop(
             cursor_cache: RemoteCursorCache::new(),
             remote_displays,
             clipboard_sync_enabled,
+            clipboard_wakeup,
+            surrogate_assembler: crate::input::Utf16SurrogateAssembler::default(),
             saved_himc,
             local_ime_mode: false,
             callbacks,
@@ -2473,6 +2507,24 @@ unsafe extern "system" fn stream_wnd_proc(
             }
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
+        WM_CLIPBOARDUPDATE_MSG => {
+            let (lock, cv) = &*ctx.clipboard_wakeup;
+            if let Ok(mut seq) = lock.lock() {
+                *seq = seq.wrapping_add(1);
+                cv.notify_all();
+            }
+            return LRESULT(0);
+        }
+        WM_CHAR_MSG => {
+            let unit = (wparam.0 & 0xFFFF) as u16;
+            if let Some(ch) = ctx.surrogate_assembler.push_unit(unit) {
+                // Forward assembled supplementary/Unicode characters (e.g. Win+. Emoji panel)
+                let mut buf = [0u8; 4];
+                let s = ch.encode_utf8(&mut buf);
+                ctx.input.send_utf8_text(s, forward);
+            }
+            return LRESULT(0);
+        }
         WM_IME_COMPOSITION_MSG => {
             if ctx.local_ime_mode && ((lparam.0 as u32) & GCS_RESULTSTR) != 0 {
                 let himc = ImmGetContext(hwnd.0);
@@ -2685,6 +2737,7 @@ unsafe extern "system" fn stream_wnd_proc(
             return LRESULT(0);
         }
         WM_KILLFOCUS => {
+            ctx.surrogate_assembler.clear();
             if ctx.buttons_held_mask != 0 {
                 release_all_held_mouse_buttons(ctx, forward);
                 let _ = ReleaseCapture();
@@ -2709,7 +2762,13 @@ unsafe extern "system" fn stream_wnd_proc(
             return LRESULT(0);
         }
         WM_DESTROY => {
+            let _ = RemoveClipboardFormatListener(hwnd.0);
             let _ = KillTimer(hwnd, HUD_TIMER_ID);
+            let (lock, cv) = &*ctx.clipboard_wakeup;
+            if let Ok(mut seq) = lock.lock() {
+                *seq = seq.wrapping_add(1);
+                cv.notify_all();
+            }
             PostQuitMessage(0);
             return LRESULT(0);
         }

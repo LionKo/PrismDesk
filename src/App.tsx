@@ -72,6 +72,7 @@ import {
 import { Sidebar, type NavTab, type ThemeMode } from "./components/Sidebar";
 import { TitleBar } from "./components/TitleBar";
 import { DevicesView } from "./components/DevicesView";
+import { isRemoteControlSupported } from "./components/DeviceCard";
 import { HostView } from "./components/HostView";
 import { DiagnosticsView } from "./components/DiagnosticsView";
 import {
@@ -278,6 +279,7 @@ const FALLBACK_PRESET: QualityPreset = {
 export function App() {
   // Navigation & Theme
   const [activeTab, setActiveTab] = useState<NavTab>("devices");
+  const [selectedPeerIp, setSelectedPeerIp] = useState<string | null>(null);
   const [settingsSubTab, setSettingsSubTab] =
     useState<SettingsSubTab>("general");
   const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
@@ -1610,9 +1612,47 @@ export function App() {
 
   const pendingPairs = hostStatus?.pending_pair_requests ?? [];
   const isDemoMode = !isTauriRuntime();
+  const hostRunning = Boolean(hostStatus?.service_running);
+  const allowRemote = appConfig?.allow_remote_control ?? hostRunning;
+
+  const selectedPeer = useMemo(() => {
+    const peers = mergedTailscaleStatus?.peers ?? [];
+    if (peers.length === 0) return null;
+
+    if (selectedPeerIp) {
+      const explicit = peers.find((p) => p.tailscale_ip === selectedPeerIp);
+      if (explicit) return explicit;
+    }
+
+    const activeIpSet = new Set(activeSessions.map((s) => s.host_ip));
+    const streamingPeer = peers.find((p) => activeIpSet.has(p.tailscale_ip));
+    if (streamingPeer) return streamingPeer;
+
+    const sorted = [...peers].sort((a, b) => {
+      const aPrimary =
+        a.online &&
+        isRemoteControlSupported(a) &&
+        !isPeerControllingThisHost(a, hostStatus)
+          ? 1
+          : 0;
+      const bPrimary =
+        b.online &&
+        isRemoteControlSupported(b) &&
+        !isPeerControllingThisHost(b, hostStatus)
+          ? 1
+          : 0;
+      if (aPrimary !== bPrimary) return bPrimary - aPrimary;
+      if (a.online !== b.online) return a.online ? -1 : 1;
+      if (a.paired !== b.paired) return a.paired ? -1 : 1;
+      return a.hostname.localeCompare(b.hostname);
+    });
+    return sorted[0] ?? null;
+  }, [mergedTailscaleStatus, selectedPeerIp, activeSessions, hostStatus]);
+
+  const effectiveSelectedPeerIp = selectedPeer?.tailscale_ip ?? null;
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[#F6F7F9] text-slate-900 dark:bg-[#0B0D12] dark:text-slate-100">
+    <div className="flex h-screen w-screen overflow-hidden bg-[#F6F8FC] text-slate-900 dark:bg-[#0B0E15] dark:text-slate-100">
       {/* Left Sidebar Rail */}
       <Sidebar
         activeTab={activeTab}
@@ -1622,6 +1662,13 @@ export function App() {
             setSettingsSubTab("general");
           }
         }}
+        selectedPeerIp={effectiveSelectedPeerIp}
+        onSelectPeer={(peerIp) => {
+          setSelectedPeerIp(peerIp);
+          setActiveTab("devices");
+        }}
+        activeSessions={activeSessions}
+        connectingIps={connectingIps}
         tailscaleStatus={mergedTailscaleStatus}
         hostStatus={hostStatus}
         preflightReport={preflightReport}
@@ -1639,24 +1686,49 @@ export function App() {
       />
 
       {/* Main Content Workspace */}
-      <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+      <main
+        className="flex min-w-0 flex-1 flex-col overflow-hidden"
+        style={{
+          background:
+            theme === "dark"
+              ? "radial-gradient(ellipse 68% 45% at 80% -10%, rgba(59, 130, 246, 0.14), transparent 70%), #0B0E15"
+              : "radial-gradient(ellipse 68% 45% at 80% -10%, rgba(59, 130, 246, 0.085), transparent 70%), #F6F8FC",
+        }}
+      >
         <TitleBar
+          activeTab={activeTab}
           activeSessions={activeSessions}
           sessionTelemetry={sessionTelemetry}
-          onFocusDevices={() => setActiveTab("devices")}
+          hostRunning={hostRunning}
+          allowRemote={allowRemote}
+          togglingAllowRemote={togglingService}
+          onToggleAllowRemote={handleSetAllowRemoteControl}
+          onFocusSession={(hostIp) => {
+            setSelectedPeerIp(hostIp);
+            setActiveTab("devices");
+          }}
         />
-        <div className="flex-1 overflow-y-auto px-8 py-6">
-          <div className="mx-auto max-w-[1040px] space-y-5">
+        <div
+          className={
+            activeTab === "devices"
+              ? "flex min-h-0 flex-1 flex-col overflow-hidden px-7 pt-2 pb-7"
+              : "flex-1 overflow-y-auto px-8 py-6"
+          }
+        >
+          <div
+            className={
+              activeTab === "devices"
+                ? "mx-auto flex h-full w-full max-w-[960px] flex-col gap-4"
+                : "mx-auto max-w-[1040px] space-y-5"
+            }
+          >
             {/* Global Incoming Pair Request Banner (non-intrusive, visible from any tab) */}
             {pendingPairs.length > 0 && activeTab !== "host" && (
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/20 bg-amber-500/[0.07] px-4 py-2.5 dark:border-amber-400/20 dark:bg-amber-500/10">
+              <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/20 bg-amber-500/[0.07] px-4 py-2.5 dark:border-amber-400/20 dark:bg-amber-500/10">
                 <div className="flex flex-wrap items-center gap-2 text-xs">
                   <KeyRound className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
                   <span className="font-medium text-amber-900 dark:text-amber-200">
                     收到「{pendingPairs[0].client_name}」的配对请求
-                  </span>
-                  <span className="tabular-metric font-mono text-[11px] text-slate-600 dark:text-slate-300">
-                    {pendingPairs[0].client_ip}
                   </span>
                   {pendingPairs.length > 1 && (
                     <span className="text-[11px] text-amber-700/80 dark:text-amber-300/80">
@@ -1679,14 +1751,13 @@ export function App() {
             {connectionError && (
               <div
                 role="alert"
-                className="flex flex-wrap items-start justify-between gap-3 rounded-xl border border-rose-500/20 bg-rose-500/[0.06] px-4 py-3 dark:border-rose-500/25 dark:bg-rose-500/10"
+                className="flex shrink-0 flex-wrap items-start justify-between gap-3 rounded-xl border border-rose-500/20 bg-rose-500/[0.06] px-4 py-3 dark:border-rose-500/25 dark:bg-rose-500/10"
               >
                 <div className="flex min-w-0 flex-1 items-start gap-2.5">
                   <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
                   <div className="min-w-0 space-y-0.5">
                     <div className="text-xs font-semibold text-rose-900 dark:text-rose-200">
-                      连接「{connectionError.hostName}」({connectionError.hostIp})
-                      失败
+                      连接「{connectionError.hostName}」失败
                     </div>
                     <p className="break-words text-xs leading-relaxed text-rose-700/90 dark:text-rose-200/85">
                       {connectionError.message}
@@ -1712,7 +1783,7 @@ export function App() {
                         className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-white/[0.1] dark:bg-[#1E222E] dark:text-slate-200"
                       >
                         <KeyRound className="h-3 w-3 text-amber-500" />
-                        <span>手动 PIN 配对</span>
+                        <span>PIN 配对</span>
                       </button>
                     </>
                   )}
@@ -1722,7 +1793,7 @@ export function App() {
                     className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-white/[0.1] dark:bg-[#1E222E] dark:text-slate-200"
                   >
                     <FileText className="h-3 w-3 text-blue-500" />
-                    <span>查看日志</span>
+                    <span>日志</span>
                   </button>
                   <button
                     type="button"
@@ -1738,36 +1809,34 @@ export function App() {
 
             {/* Active Workspace View */}
             {activeTab === "devices" && (
-              <DevicesView
-                tailscaleStatus={mergedTailscaleStatus}
-                hostStatus={hostStatus}
-                appConfig={appConfig}
-                presets={presets}
-                activeSessions={activeSessions}
-                sessionTelemetry={sessionTelemetry}
-                getOptionsForPeer={getOptionsForPeer}
-                isPeerCustomized={isPeerCustomized}
-                pingingIps={pingingIps}
-                connectingIps={connectingIps}
-                disconnectingIps={disconnectingIps}
-                togglingAllowRemote={togglingService}
-                onSelectPreset={handleSelectPreset}
-                onPingPeer={handlePingPeer}
-                onConnectPeer={handleConnectPeer}
-                onDisconnectPeer={handleDisconnectPeer}
-                onStartPairing={(peer) => setPairingPeer(peer)}
-                onOpenAdvanced={(peer) => setAdvancedPeerIp(peer.tailscale_ip)}
-                onOpenRemotePower={(hostIp, hostName, action) =>
-                  setPowerTarget({ hostIp, hostName, initialAction: action })
-                }
-                onRevokePairing={handleRevokePairedClient}
-                onToggleAllowRemote={handleSetAllowRemoteControl}
-                onNavigateHost={() => setActiveTab("host")}
-                onOpenShortcuts={() => setShortcutsOpen(true)}
-                onOpenTailscaleLogin={handleOpenTailscaleLogin}
-                onRefresh={refreshAll}
-                onNotify={(msg) => notify(msg, "success")}
-              />
+              <div className="min-h-0 flex-1">
+                <DevicesView
+                  tailscaleStatus={mergedTailscaleStatus}
+                  hostStatus={hostStatus}
+                  selectedPeer={selectedPeer}
+                  presets={presets}
+                  activeSessions={activeSessions}
+                  sessionTelemetry={sessionTelemetry}
+                  getOptionsForPeer={getOptionsForPeer}
+                  isPeerCustomized={isPeerCustomized}
+                  pingingIps={pingingIps}
+                  connectingIps={connectingIps}
+                  disconnectingIps={disconnectingIps}
+                  onSelectPreset={handleSelectPreset}
+                  onPingPeer={handlePingPeer}
+                  onConnectPeer={handleConnectPeer}
+                  onDisconnectPeer={handleDisconnectPeer}
+                  onStartPairing={(peer) => setPairingPeer(peer)}
+                  onOpenAdvanced={(peer) => setAdvancedPeerIp(peer.tailscale_ip)}
+                  onOpenRemotePower={(hostIp, hostName, action) =>
+                    setPowerTarget({ hostIp, hostName, initialAction: action })
+                  }
+                  onRevokePairing={handleRevokePairedClient}
+                  onOpenShortcuts={() => setShortcutsOpen(true)}
+                  onOpenTailscaleLogin={handleOpenTailscaleLogin}
+                  onRefresh={refreshAll}
+                />
+              </div>
             )}
 
             {activeTab === "host" && (

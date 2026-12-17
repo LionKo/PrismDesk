@@ -66,6 +66,8 @@ pub struct NativeConnectRequest {
     pub absolute_mouse: bool,
     pub window_mode: StreamWindowMode,
     pub capture_sys_keys: bool,
+    /// Matches PrismDesk dashboard light/dark theme (`false` = Light Fluent, `true` = Dark).
+    pub dark_mode: bool,
     /// Local host `unique_id` (if PrismDeskService is running locally) used to prevent self-connection
     /// and advertise this host in `prismdesk_origin_hosts`.
     pub local_host_unique_id: Option<String>,
@@ -106,6 +108,7 @@ impl Default for NativeConnectRequest {
             absolute_mouse: true,
             window_mode: StreamWindowMode::Windowed,
             capture_sys_keys: false,
+            dark_mode: false,
             local_host_unique_id: None,
             origin_hosts: Vec::new(),
             target_monitor_hwnd: None,
@@ -248,6 +251,15 @@ fn video_decode_thread_slot() -> &'static Mutex<Option<JoinHandle<()>>> {
 
 fn latest_telemetry_slot() -> &'static Mutex<Option<ClientTelemetrySnapshot>> {
     GLOBAL_LATEST_TELEMETRY.get_or_init(|| Mutex::new(None))
+}
+
+/// Live-syncs light/dark theme into the currently open native streaming window, if any.
+pub fn set_active_session_dark_mode(dark: bool) {
+    if let Ok(guard) = active_session_slot().lock() {
+        if let Some(active) = guard.as_ref() {
+            active.window.set_dark_mode(dark);
+        }
+    }
 }
 
 /// Returns a live telemetry snapshot for the currently active native streaming session, if any.
@@ -947,7 +959,7 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
 
     let window = Arc::new(spawn_stream_window(
         StreamWindowConfig {
-            title: format!("PrismDesk — {} ({})", req.host_name, req.app_name),
+            title: req.host_name.clone(),
             host_name: req.host_name.clone(),
             codec_label,
             width: req.width,
@@ -957,6 +969,7 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
             capture_sys_keys: req.capture_sys_keys,
             show_perf_hud: req.show_perf_hud,
             absolute_mouse: req.absolute_mouse,
+            dark_mode: req.dark_mode,
             target_monitor_hwnd: req.target_monitor_hwnd,
         },
         forward_input.clone(),

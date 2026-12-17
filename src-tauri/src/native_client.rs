@@ -1249,6 +1249,7 @@ async fn connect_native_session_inner(
         frame_pacing: options.frame_pacing,
         window_mode: map_window_mode(options.window_mode),
         capture_sys_keys: options.capture_sys_keys,
+        dark_mode: crate::current_app_dark_mode(),
         color_range_full,
         sharpness: eff_sharpness,
         low_latency_mode: options.low_latency_mode,
@@ -1994,7 +1995,7 @@ pub fn build_quality_presets_for_display(local: &LocalDisplayProfile) -> Vec<Qua
             yuv444: false,
             vsync: false,
             frame_pacing: false,
-            window_mode: WindowMode::Borderless,
+            window_mode: WindowMode::Windowed,
             absolute_mouse: true,
             capture_sys_keys: false,
             color_range: ColorRangeMode::Full,
@@ -2014,7 +2015,7 @@ pub fn build_quality_presets_for_display(local: &LocalDisplayProfile) -> Vec<Qua
             id: QualityPresetId::Office1440p60,
             name: "办公极清 2K 60fps".to_string(),
             tagline: "固定 2560×1440 · 代码/文档锐利文字".to_string(),
-            description: "2560×1440 @ 60fps · 45 Mbps HEVC 8-bit (BT.709 Full) · CAS 锐度 25% 强化代码与小字边缘，默认无边框全屏。".to_string(),
+            description: "2560×1440 @ 60fps · 45 Mbps HEVC 8-bit (BT.709 Full) · CAS 锐度 25% 强化代码与小字边缘，默认窗口化全屏。".to_string(),
             width: 2560,
             height: 1440,
             fps: 60,
@@ -2024,7 +2025,7 @@ pub fn build_quality_presets_for_display(local: &LocalDisplayProfile) -> Vec<Qua
             yuv444: false,
             vsync: false,
             frame_pacing: false,
-            window_mode: WindowMode::Borderless,
+            window_mode: WindowMode::Windowed,
             absolute_mouse: true,
             capture_sys_keys: false,
             color_range: ColorRangeMode::Full,
@@ -2054,7 +2055,7 @@ pub fn build_quality_presets_for_display(local: &LocalDisplayProfile) -> Vec<Qua
             yuv444: false,
             vsync: false,
             frame_pacing: false,
-            window_mode: WindowMode::Borderless,
+            window_mode: WindowMode::Windowed,
             absolute_mouse: true,
             capture_sys_keys: false,
             color_range: ColorRangeMode::Full,
@@ -2089,7 +2090,7 @@ pub fn build_quality_presets_for_display(local: &LocalDisplayProfile) -> Vec<Qua
             yuv444: false,
             vsync: false,
             frame_pacing: false,
-            window_mode: WindowMode::Borderless,
+            window_mode: WindowMode::Windowed,
             absolute_mouse: true,
             capture_sys_keys: false,
             color_range: ColorRangeMode::Full,
@@ -2119,7 +2120,7 @@ pub fn build_quality_presets_for_display(local: &LocalDisplayProfile) -> Vec<Qua
             yuv444: false,
             vsync: false,
             frame_pacing: false,
-            window_mode: WindowMode::Borderless,
+            window_mode: WindowMode::Windowed,
             absolute_mouse: true,
             capture_sys_keys: false,
             color_range: ColorRangeMode::Full,
@@ -2229,6 +2230,7 @@ mod tests {
         assert!(!default_preset.hdr);
         assert!(!default_preset.vsync);
         assert!(!default_preset.frame_pacing);
+        assert_eq!(default_preset.window_mode, WindowMode::Windowed);
         assert!(default_preset.absolute_mouse);
         assert!(!default_preset.capture_sys_keys);
 

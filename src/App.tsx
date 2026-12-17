@@ -283,7 +283,7 @@ const FALLBACK_PRESET: QualityPreset = {
   name: "原画 1:1 匹配本机",
   tagline: "自动匹配本机分辨率与高刷 · 全范围色彩 + 锐化 · 默认推荐",
   description:
-    "自动同步本机物理分辨率与刷新率，内置原生硬解 HEVC 8-bit (BT.709 Full) + CAS 文字锐化，默认无边框全屏。",
+    "自动同步本机物理分辨率与刷新率，内置原生硬解 HEVC 8-bit (BT.709 Full) + CAS 文字锐化，默认窗口化全屏。",
   width: 2560,
   height: 1440,
   fps: 60,
@@ -293,7 +293,7 @@ const FALLBACK_PRESET: QualityPreset = {
   yuv444: false,
   vsync: false,
   frame_pacing: false,
-  window_mode: "borderless",
+  window_mode: "windowed",
   absolute_mouse: true,
   capture_sys_keys: false,
   color_range: "full",
@@ -301,7 +301,7 @@ const FALLBACK_PRESET: QualityPreset = {
   low_latency_mode: true,
   match_local_display: true,
   show_perf_hud: false,
-  badges: ["默认原画", "HEVC 8-bit Full", "无边框全屏"],
+  badges: ["默认原画", "HEVC 8-bit Full", "窗口化全屏"],
   capability_note:
     "自动匹配本机显示器点对点分辨率；SDR 默认 HEVC 8-bit 4:2:0，开启 HDR 后启用 HEVC Main10 (10-bit)。",
   is_default: true,

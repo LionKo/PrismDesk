@@ -34,9 +34,9 @@ interface AdvancedSettingsDrawerProps {
 }
 
 const WINDOW_MODES: { value: WindowMode; label: string }[] = [
-  { value: "windowed", label: "窗口化" },
-  { value: "borderless", label: "无边框" },
-  { value: "fullscreen", label: "全屏" },
+  { value: "windowed", label: "窗口化全屏" },
+  { value: "borderless", label: "无边框全屏" },
+  { value: "fullscreen", label: "独占全屏" },
 ];
 
 const RESOLUTION_OPTIONS: { width: number; height: number; label: string }[] = [

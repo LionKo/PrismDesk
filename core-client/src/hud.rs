@@ -132,9 +132,19 @@ impl HudDisplayItem {
 /// Snapshot of every HUD property that actually changes pixels rendered by `paint_hud_window`.
 /// Used to suppress redundant GDI `InvalidateRect` repaints on the 100ms/500ms timer ticks
 /// (especially when collapsed to the slim pull-tab where only `LatencyLevel` / active display kind affects drawing).
+/// Logical height of the custom integrated titlebar in windowed / maximized mode.
+pub const TITLEBAR_HEIGHT: i32 = 38;
+
+/// Returns the DPI-scaled pixel height of the custom integrated titlebar.
+pub fn scaled_titlebar_height(dpi_scale: f32) -> i32 {
+    scale_px(TITLEBAR_HEIGHT, dpi_scale.clamp(1.0, 2.5))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HudPaintSignature {
     pub visual: HudVisualState,
+    pub is_fullscreen: bool,
+    pub dark_mode: bool,
     pub latency_level: LatencyLevel,
     pub active_display_virtual: Option<bool>,
     pub expanded_detail: Option<HudExpandedPaintSignature>,
@@ -142,13 +152,16 @@ pub struct HudPaintSignature {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HudExpandedPaintSignature {
+    pub host_name: String,
     pub metric_label: String,
     pub action_feedback_error: Option<bool>,
     pub displays_sig: Vec<(usize, bool, bool)>,
+    pub can_add_virtual: bool,
     pub privacy_label: String,
     pub privacy_active: bool,
     pub privacy_supported: bool,
     pub is_fullscreen: bool,
+    pub is_maximized: bool,
     pub is_pinned: bool,
     pub menu_open: bool,
     pub show_perf_hud: bool,
@@ -157,12 +170,17 @@ pub struct HudExpandedPaintSignature {
 
 impl HudPaintSignature {
     pub fn from_state(state: &HudState) -> Self {
-        let visual = state.visual_state();
+        let visual = if !state.is_fullscreen {
+            HudVisualState::Expanded
+        } else {
+            state.visual_state()
+        };
         let latency_level = state.latency_level();
         let active_display_virtual = state.active_display().map(|d| d.is_virtual);
         let expanded_detail = match visual {
             HudVisualState::CollapsedTab => None,
             HudVisualState::Expanded => Some(HudExpandedPaintSignature {
+                host_name: state.host_name.clone(),
                 metric_label: state.metric_slot_label(),
                 action_feedback_error: state.action_feedback.as_ref().map(|(_, is_err, _)| *is_err),
                 displays_sig: state
@@ -170,10 +188,12 @@ impl HudPaintSignature {
                     .iter()
                     .map(|d| (d.index, d.is_virtual, d.is_active))
                     .collect(),
+                can_add_virtual: state.can_add_virtual,
                 privacy_label: state.privacy_button_label().to_string(),
                 privacy_active: state.privacy_active,
                 privacy_supported: state.privacy_supported,
                 is_fullscreen: state.is_fullscreen,
+                is_maximized: state.is_maximized,
                 is_pinned: state.mode == HudVisibilityMode::Pinned,
                 menu_open: state.menu_open,
                 show_perf_hud: state.show_perf_hud,
@@ -182,6 +202,8 @@ impl HudPaintSignature {
         };
         Self {
             visual,
+            is_fullscreen: state.is_fullscreen,
+            dark_mode: state.dark_mode,
             latency_level,
             active_display_virtual,
             expanded_detail,
@@ -271,6 +293,8 @@ pub struct HudState {
     pub received_bitrate_kbps: u32,
     pub frames_dropped: u64,
     pub is_fullscreen: bool,
+    pub is_maximized: bool,
+    pub dark_mode: bool,
     pub capture_sys_keys: bool,
     pub status_text: String,
     pub privacy_active: bool,
@@ -319,6 +343,8 @@ impl HudState {
             received_bitrate_kbps: 0,
             frames_dropped: 0,
             is_fullscreen,
+            is_maximized: false,
+            dark_mode: false,
             capture_sys_keys,
             status_text: "连接中...".to_string(),
             privacy_active: false,
@@ -636,10 +662,14 @@ impl HudState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HudButton {
     DisplaySlot(usize),
+    DisplayAdd,
     Fullscreen,
     Privacy,
     More,
     Disconnect,
+    WinMinimize,
+    WinMaximize,
+    WinClose,
 }
 
 pub const HUD_MAX_INLINE_DISPLAYS: usize = 3;
@@ -876,6 +906,186 @@ impl HudLayout {
 
 fn point_in_rect(x: i32, y: i32, r: (i32, i32, i32, i32)) -> bool {
     x >= r.0 && x <= r.2 && y >= r.1 && y <= r.3
+}
+
+/// Full-width integrated Fluent titlebar layout rendered when `!state.is_fullscreen`.
+/// Houses brand icon + hostname + inline display tabs (`+` to add virtual display) on the left,
+/// and latency + privacy + fullscreen + more + disconnect + native window buttons on the right.
+#[derive(Debug, Clone, Copy)]
+pub struct TitlebarLayout {
+    pub width: i32,
+    pub height: i32,
+    pub icon_rect: (i32, i32, i32, i32),
+    pub host_rect: (i32, i32, i32, i32),
+    pub left_div_x: Option<i32>,
+    pub display_btn_count: usize,
+    pub btn_displays: [(i32, i32, i32, i32); HUD_MAX_INLINE_DISPLAYS],
+    pub btn_display_add: Option<(i32, i32, i32, i32)>,
+    pub metric_rect: (i32, i32, i32, i32),
+    pub btn_privacy: (i32, i32, i32, i32),
+    pub btn_fullscreen: (i32, i32, i32, i32),
+    pub btn_more: (i32, i32, i32, i32),
+    pub btn_disconnect: (i32, i32, i32, i32),
+    pub right_div_x: i32,
+    pub btn_win_min: (i32, i32, i32, i32),
+    pub btn_win_max: (i32, i32, i32, i32),
+    pub btn_win_close: (i32, i32, i32, i32),
+}
+
+impl TitlebarLayout {
+    pub fn compute(
+        width: i32,
+        height: i32,
+        scale: f32,
+        host_name_chars: usize,
+        display_count: usize,
+        can_add_virtual: bool,
+        show_perf_hud: bool,
+    ) -> Self {
+        let s = scale.clamp(1.0, 2.5);
+        let w = width.max(scale_px(360, s));
+        let h = height.max(scale_px(TITLEBAR_HEIGHT, s));
+
+        let pad_l = scale_px(12, s);
+        let pad_r = scale_px(4, s);
+        let gap = scale_px(3, s);
+
+        // Rightmost native window controls (Min / Max / Close)
+        let win_btn_w = scale_px(36, s);
+        let win_btn_h = scale_px(28, s).min(h - 4);
+        let win_top = (h - win_btn_h) / 2;
+        let win_bot = win_top + win_btn_h;
+
+        let close_r = w - pad_r;
+        let close_l = close_r - win_btn_w;
+        let max_r = close_l - scale_px(2, s);
+        let max_l = max_r - win_btn_w;
+        let min_r = max_l - scale_px(2, s);
+        let min_l = min_r - win_btn_w;
+
+        let right_div_x = min_l - scale_px(7, s);
+
+        // Action icons left of the window controls: [metric] [Privacy] [Fullscreen] [More] [Disconnect]
+        let act_w = scale_px(28, s);
+        let act_h = scale_px(26, s).min(h - 6);
+        let act_top = (h - act_h) / 2;
+        let act_bot = act_top + act_h;
+
+        let disc_r = right_div_x - scale_px(7, s);
+        let disc_l = disc_r - act_w;
+        let more_r = disc_l - gap;
+        let more_l = more_r - act_w;
+        let fs_r = more_l - gap;
+        let fs_l = fs_r - act_w;
+        let priv_r = fs_l - gap;
+        let priv_l = priv_r - act_w;
+
+        let metric_w = scale_px(if show_perf_hud { 250 } else { 62 }, s);
+        let metric_r = priv_l - scale_px(6, s);
+        let metric_l = (metric_r - metric_w).max(scale_px(140, s));
+
+        // Left side: [Prism icon] [host_name] | [Display tabs...] [+]
+        let icon_sz = scale_px(18, s);
+        let icon_top = (h - icon_sz) / 2;
+        let icon_rect = (pad_l, icon_top, pad_l + icon_sz, icon_top + icon_sz);
+
+        let est_host_w = scale_px((host_name_chars.clamp(4, 18) as i32) * 8 + 8, s);
+        let host_l = icon_rect.2 + scale_px(8, s);
+        let max_left_x = (metric_l - scale_px(16, s)).max(host_l + scale_px(40, s));
+        let host_r = (host_l + est_host_w).min(max_left_x);
+        let host_rect = (host_l, 0, host_r, h);
+
+        let mut left_div_x = None;
+        let mut btn_displays = [(0, 0, 0, 0); HUD_MAX_INLINE_DISPLAYS];
+        let mut display_btn_count = 0usize;
+        let mut btn_display_add = None;
+
+        if display_count > 0 || can_add_virtual {
+            let div_x = host_r + scale_px(8, s);
+            let mut cursor_x = div_x + scale_px(9, s);
+            let tab_h = scale_px(26, s).min(h - 6);
+            let tab_top = (h - tab_h) / 2;
+            let tab_bot = tab_top + tab_h;
+
+            if cursor_x + scale_px(64, s) <= max_left_x {
+                left_div_x = Some(div_x);
+                if display_count > 0 && display_count <= HUD_MAX_INLINE_DISPLAYS {
+                    let tab_w = scale_px(76, s);
+                    for i in 0..display_count {
+                        if cursor_x + tab_w > max_left_x {
+                            break;
+                        }
+                        btn_displays[i] = (cursor_x, tab_top, cursor_x + tab_w, tab_bot);
+                        display_btn_count += 1;
+                        cursor_x += tab_w + scale_px(4, s);
+                    }
+                } else if display_count > HUD_MAX_INLINE_DISPLAYS {
+                    let tab_w = scale_px(98, s);
+                    if cursor_x + tab_w <= max_left_x {
+                        btn_displays[0] = (cursor_x, tab_top, cursor_x + tab_w, tab_bot);
+                        display_btn_count = 1;
+                        cursor_x += tab_w + scale_px(4, s);
+                    }
+                }
+
+                if can_add_virtual {
+                    let add_sz = scale_px(24, s);
+                    let add_top = (h - add_sz) / 2;
+                    if cursor_x + add_sz <= max_left_x {
+                        btn_display_add = Some((cursor_x, add_top, cursor_x + add_sz, add_top + add_sz));
+                    }
+                }
+            }
+        }
+
+        Self {
+            width: w,
+            height: h,
+            icon_rect,
+            host_rect,
+            left_div_x,
+            display_btn_count,
+            btn_displays,
+            btn_display_add,
+            metric_rect: (metric_l, 0, metric_r, h),
+            btn_privacy: (priv_l, act_top, priv_r, act_bot),
+            btn_fullscreen: (fs_l, act_top, fs_r, act_bot),
+            btn_more: (more_l, act_top, more_r, act_bot),
+            btn_disconnect: (disc_l, act_top, disc_r, act_bot),
+            right_div_x,
+            btn_win_min: (min_l, win_top, min_r, win_bot),
+            btn_win_max: (max_l, win_top, max_r, win_bot),
+            btn_win_close: (close_l, win_top, close_r, win_bot),
+        }
+    }
+
+    pub fn hit_test(&self, x: i32, y: i32) -> Option<HudButton> {
+        if point_in_rect(x, y, self.btn_win_close) {
+            Some(HudButton::WinClose)
+        } else if point_in_rect(x, y, self.btn_win_max) {
+            Some(HudButton::WinMaximize)
+        } else if point_in_rect(x, y, self.btn_win_min) {
+            Some(HudButton::WinMinimize)
+        } else if point_in_rect(x, y, self.btn_disconnect) {
+            Some(HudButton::Disconnect)
+        } else if point_in_rect(x, y, self.btn_more) {
+            Some(HudButton::More)
+        } else if point_in_rect(x, y, self.btn_fullscreen) {
+            Some(HudButton::Fullscreen)
+        } else if point_in_rect(x, y, self.btn_privacy) {
+            Some(HudButton::Privacy)
+        } else if let Some(add_r) = self.btn_display_add.filter(|&r| point_in_rect(x, y, r)) {
+            let _ = add_r;
+            Some(HudButton::DisplayAdd)
+        } else {
+            for i in 0..self.display_btn_count {
+                if point_in_rect(x, y, self.btn_displays[i]) {
+                    return Some(HudButton::DisplaySlot(i));
+                }
+            }
+            None
+        }
+    }
 }
 
 /// Converts a Windows DPI value (96 = 100%, 144 = 150%, 192 = 200%) into a clamped UI scale.
@@ -1126,6 +1336,277 @@ impl AaCanvas {
             self.blend_pixel(x, y, col, 1.0);
         }
     }
+
+    fn fill_rect_solid(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, col: Rgba) {
+        let xs = x0.max(0);
+        let xe = x1.min(self.w);
+        let ys = y0.max(0);
+        let ye = y1.min(self.h);
+        for y in ys..ye {
+            for x in xs..xe {
+                self.blend_pixel(x, y, col, 1.0);
+            }
+        }
+    }
+
+    /// Anti-aliased rounded-cap line segment via exact capsule signed distance field.
+    fn draw_segment(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, stroke_w: f32, col: Rgba) {
+        let half_w = (stroke_w * 0.5).max(0.45);
+        let pad = half_w + 1.5;
+        let min_x = (x0.min(x1) - pad).floor().max(0.0) as i32;
+        let max_x = (x0.max(x1) + pad).ceil().min((self.w - 1) as f32) as i32;
+        let min_y = (y0.min(y1) - pad).floor().max(0.0) as i32;
+        let max_y = (y0.max(y1) + pad).ceil().min((self.h - 1) as f32) as i32;
+        let vx = x1 - x0;
+        let vy = y1 - y0;
+        let len_sq = vx * vx + vy * vy;
+
+        for y in min_y..=max_y {
+            let py = y as f32 + 0.5;
+            for x in min_x..=max_x {
+                let px = x as f32 + 0.5;
+                let t = if len_sq > 1e-5 {
+                    (((px - x0) * vx + (py - y0) * vy) / len_sq).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let cx = x0 + vx * t;
+                let cy = y0 + vy * t;
+                let dist = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt() - half_w;
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_pixel(x, y, col, cov);
+                }
+            }
+        }
+    }
+
+    fn stroke_round_rect_outline(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        r: f32,
+        stroke_w: f32,
+        col: Rgba,
+    ) {
+        let half_w = (stroke_w * 0.5).max(0.45);
+        let pad = half_w + 1.5;
+        let min_x = (x0 - pad).floor().max(0.0) as i32;
+        let max_x = (x1 + pad).ceil().min((self.w - 1) as f32) as i32;
+        let min_y = (y0 - pad).floor().max(0.0) as i32;
+        let max_y = (y1 + pad).ceil().min((self.h - 1) as f32) as i32;
+
+        for y in min_y..=max_y {
+            let py = y as f32 + 0.5;
+            for x in min_x..=max_x {
+                let px = x as f32 + 0.5;
+                let d = Self::sdf_round_rect(px, py, x0, y0, x1, y1, r).abs() - half_w;
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_pixel(x, y, col, cov);
+                }
+            }
+        }
+    }
+
+    /// Anti-aliased circular arc with open gap centered at top (-PI/2) for the Power icon.
+    fn draw_power_arc(&mut self, cx: f32, cy: f32, radius: f32, stroke_w: f32, col: Rgba) {
+        let half_w = (stroke_w * 0.5).max(0.45);
+        let outer = radius + half_w + 1.5;
+        let min_x = (cx - outer).floor().max(0.0) as i32;
+        let max_x = (cx + outer).ceil().min((self.w - 1) as f32) as i32;
+        let min_y = (cy - outer).floor().max(0.0) as i32;
+        let max_y = (cy + outer).ceil().min((self.h - 1) as f32) as i32;
+        let gap_half = 0.62f32; // radians on each side of top (-PI/2)
+
+        for y in min_y..=max_y {
+            let dy = (y as f32 + 0.5) - cy;
+            for x in min_x..=max_x {
+                let dx = (x as f32 + 0.5) - cx;
+                let angle = dy.atan2(dx);
+                let diff_from_top = (angle + std::f32::consts::FRAC_PI_2).abs();
+                if diff_from_top < gap_half {
+                    continue;
+                }
+                let r_dist = ((dx * dx + dy * dy).sqrt() - radius).abs() - half_w;
+                let cov = (0.5 - r_dist).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_pixel(x, y, col, cov);
+                }
+            }
+        }
+    }
+
+    fn draw_icon_prism(&mut self, r: (i32, i32, i32, i32)) {
+        let x0 = r.0 as f32;
+        let y0 = r.1 as f32;
+        let x1 = r.2 as f32;
+        let y1 = r.3 as f32;
+        let rad = ((x1 - x0) * 0.24).max(3.0);
+        self.fill_and_stroke_round_rect(
+            x0,
+            y0,
+            x1,
+            y1,
+            rad,
+            Rgba::new(34, 46, 112, 1.0),
+            Rgba::new(22, 34, 96, 1.0),
+            Some(Rgba::new(130, 165, 255, 0.85)),
+            Some(Rgba::new(79, 110, 238, 0.8)),
+            1.0,
+        );
+        // Crystal triangle facet inside the brand badge
+        let w = x1 - x0;
+        let h = y1 - y0;
+        let tx = x0 + w * 0.50;
+        let ty = y0 + h * 0.22;
+        let lx = x0 + w * 0.22;
+        let ly = y0 + h * 0.76;
+        let rx = x0 + w * 0.78;
+        let ry = y0 + h * 0.76;
+        let min_x = lx.floor().max(0.0) as i32;
+        let max_x = rx.ceil().min((self.w - 1) as f32) as i32;
+        let min_y = ty.floor().max(0.0) as i32;
+        let max_y = ly.ceil().min((self.h - 1) as f32) as i32;
+        for y in min_y..=max_y {
+            let py = y as f32 + 0.5;
+            for x in min_x..=max_x {
+                let px = x as f32 + 0.5;
+                let e1 = (px - lx) * (ty - ly) - (py - ly) * (tx - lx);
+                let e2 = (px - tx) * (ry - ty) - (py - ty) * (rx - tx);
+                let e3 = (px - rx) * (ly - ry) - (py - ry) * (lx - rx);
+                if (e1 >= 0.0 && e2 >= 0.0 && e3 >= 0.0) || (e1 <= 0.0 && e2 <= 0.0 && e3 <= 0.0) {
+                    let t = ((py - ty) / (ly - ty).max(1.0)).clamp(0.0, 1.0);
+                    let col = if px < tx {
+                        Rgba::new(186, 246, 255, 0.96).lerp(Rgba::new(66, 178, 255, 0.96), t)
+                    } else {
+                        Rgba::new(130, 195, 255, 0.96).lerp(Rgba::new(88, 108, 245, 0.96), t)
+                    };
+                    self.blend_pixel(x, y, col, 1.0);
+                }
+            }
+        }
+    }
+
+    fn draw_icon_monitor(&mut self, cx: f32, cy: f32, s: f32, col: Rgba) {
+        let sw = (1.35 * s).clamp(1.2, 2.4);
+        let hw = 5.4 * s;
+        let hh = 3.7 * s;
+        let top = cy - hh - 0.8 * s;
+        let bot = cy + hh - 0.8 * s;
+        self.stroke_round_rect_outline(cx - hw, top, cx + hw, bot, 1.4 * s, sw, col);
+        self.draw_segment(cx, bot + 0.3 * s, cx, bot + 2.4 * s, sw, col);
+        self.draw_segment(cx - 2.6 * s, bot + 2.5 * s, cx + 2.6 * s, bot + 2.5 * s, sw, col);
+    }
+
+    fn draw_icon_plus(&mut self, cx: f32, cy: f32, s: f32, col: Rgba) {
+        let sw = (1.4 * s).clamp(1.2, 2.4);
+        let d = 4.2 * s;
+        self.draw_segment(cx - d, cy, cx + d, cy, sw, col);
+        self.draw_segment(cx, cy - d, cx, cy + d, sw, col);
+    }
+
+    fn draw_icon_shield(&mut self, cx: f32, cy: f32, s: f32, col: Rgba, filled_dot: bool) {
+        let sw = (1.4 * s).clamp(1.2, 2.4);
+        let top = cy - 5.4 * s;
+        let mid_y = cy - 3.6 * s;
+        let lower_y = cy + 1.0 * s;
+        let bot = cy + 5.6 * s;
+        let hw = 4.8 * s;
+        self.draw_segment(cx, top, cx + hw, mid_y, sw, col);
+        self.draw_segment(cx + hw, mid_y, cx + hw, lower_y, sw, col);
+        self.draw_segment(cx + hw, lower_y, cx, bot, sw, col);
+        self.draw_segment(cx, bot, cx - hw, lower_y, sw, col);
+        self.draw_segment(cx - hw, lower_y, cx - hw, mid_y, sw, col);
+        self.draw_segment(cx - hw, mid_y, cx, top, sw, col);
+        if filled_dot {
+            self.fill_circle(cx, cy + 0.1 * s, 1.7 * s, col);
+        }
+    }
+
+    fn draw_icon_fullscreen(&mut self, cx: f32, cy: f32, s: f32, col: Rgba, is_exit: bool) {
+        let sw = (1.4 * s).clamp(1.2, 2.4);
+        let d = 4.6 * s;
+        let arm = 2.6 * s;
+        if !is_exit {
+            // 4 outward corners
+            self.draw_segment(cx - d, cy - d, cx - d + arm, cy - d, sw, col);
+            self.draw_segment(cx - d, cy - d, cx - d, cy - d + arm, sw, col);
+            self.draw_segment(cx + d, cy - d, cx + d - arm, cy - d, sw, col);
+            self.draw_segment(cx + d, cy - d, cx + d, cy - d + arm, sw, col);
+            self.draw_segment(cx - d, cy + d, cx - d + arm, cy + d, sw, col);
+            self.draw_segment(cx - d, cy + d, cx - d, cy + d - arm, sw, col);
+            self.draw_segment(cx + d, cy + d, cx + d - arm, cy + d, sw, col);
+            self.draw_segment(cx + d, cy + d, cx + d, cy + d - arm, sw, col);
+        } else {
+            // 4 inward corners (exit fullscreen)
+            let inner = 1.8 * s;
+            self.draw_segment(cx - inner, cy - inner, cx - d, cy - inner, sw, col);
+            self.draw_segment(cx - inner, cy - inner, cx - inner, cy - d, sw, col);
+            self.draw_segment(cx + inner, cy - inner, cx + d, cy - inner, sw, col);
+            self.draw_segment(cx + inner, cy - inner, cx + inner, cy - d, sw, col);
+            self.draw_segment(cx - inner, cy + inner, cx - d, cy + inner, sw, col);
+            self.draw_segment(cx - inner, cy + inner, cx - inner, cy + d, sw, col);
+            self.draw_segment(cx + inner, cy + inner, cx + d, cy + inner, sw, col);
+            self.draw_segment(cx + inner, cy + inner, cx + inner, cy + d, sw, col);
+        }
+    }
+
+    fn draw_icon_more(&mut self, cx: f32, cy: f32, s: f32, col: Rgba) {
+        let r = (1.35 * s).clamp(1.2, 2.6);
+        let sp = 3.8 * s;
+        self.fill_circle(cx - sp, cy, r, col);
+        self.fill_circle(cx, cy, r, col);
+        self.fill_circle(cx + sp, cy, r, col);
+    }
+
+    fn draw_icon_power(&mut self, cx: f32, cy: f32, s: f32, col: Rgba) {
+        let sw = (1.45 * s).clamp(1.25, 2.5);
+        self.draw_power_arc(cx, cy + 0.4 * s, 4.7 * s, sw, col);
+        self.draw_segment(cx, cy - 5.2 * s, cx, cy - 0.6 * s, sw, col);
+    }
+
+    fn draw_icon_minimize(&mut self, cx: f32, cy: f32, s: f32, col: Rgba) {
+        let sw = (1.3 * s).clamp(1.1, 2.2);
+        let d = 4.6 * s;
+        self.draw_segment(cx - d, cy, cx + d, cy, sw, col);
+    }
+
+    fn draw_icon_maximize(&mut self, cx: f32, cy: f32, s: f32, col: Rgba, is_maximized: bool) {
+        let sw = (1.3 * s).clamp(1.1, 2.2);
+        if !is_maximized {
+            let d = 4.4 * s;
+            self.stroke_round_rect_outline(cx - d, cy - d, cx + d, cy + d, 1.0 * s, sw, col);
+        } else {
+            let d = 3.6 * s;
+            let off = 1.8 * s;
+            self.stroke_round_rect_outline(
+                cx - d - off * 0.4,
+                cy - d + off * 0.5,
+                cx + d - off * 0.4,
+                cy + d + off * 0.5,
+                0.8 * s,
+                sw,
+                col,
+            );
+            // Back upper-right L-edge
+            let bx0 = cx - d + off * 0.8;
+            let by0 = cy - d - off * 0.6;
+            let bx1 = cx + d + off * 0.8;
+            let by1 = cy + d - off * 0.6;
+            self.draw_segment(bx0, by0, bx1, by0, sw, col);
+            self.draw_segment(bx1, by0, bx1, by1, sw, col);
+        }
+    }
+
+    fn draw_icon_close(&mut self, cx: f32, cy: f32, s: f32, col: Rgba) {
+        let sw = (1.35 * s).clamp(1.15, 2.3);
+        let d = 4.3 * s;
+        self.draw_segment(cx - d, cy - d, cx + d, cy + d, sw, col);
+        self.draw_segment(cx + d, cy - d, cx - d, cy + d, sw, col);
+    }
 }
 
 /// Renders anti-aliased grayscale text via a temporary GDI 32-bit DIB mask and alpha-composites
@@ -1255,20 +1736,32 @@ pub unsafe fn paint_hud_window(hwnd: HWND, state: &HudState, scale: f32) {
             let old_out = SelectObject(mem_dc, out_bmp);
             let old_mask = SelectObject(mask_dc, mask_bmp);
 
-            match state.visual_state() {
-                HudVisualState::CollapsedTab => {
-                    paint_collapsed_tab_aa(&mut canvas, w, h, state, scale);
-                }
-                HudVisualState::Expanded => {
-                    paint_expanded_pill_aa(
-                        &mut canvas,
-                        mask_dc,
-                        mask_bits_ptr as *mut u32,
-                        w,
-                        h,
-                        state,
-                        scale,
-                    );
+            if !state.is_fullscreen {
+                paint_integrated_titlebar_aa(
+                    &mut canvas,
+                    mask_dc,
+                    mask_bits_ptr as *mut u32,
+                    w,
+                    h,
+                    state,
+                    scale,
+                );
+            } else {
+                match state.visual_state() {
+                    HudVisualState::CollapsedTab => {
+                        paint_collapsed_tab_aa(&mut canvas, w, h, state, scale);
+                    }
+                    HudVisualState::Expanded => {
+                        paint_expanded_pill_aa(
+                            &mut canvas,
+                            mask_dc,
+                            mask_bits_ptr as *mut u32,
+                            w,
+                            h,
+                            state,
+                            scale,
+                        );
+                    }
                 }
             }
 
@@ -1330,6 +1823,22 @@ fn paint_collapsed_tab_aa(
     let s = scale.clamp(1.0, 2.5);
     let r = (scale_px(7, s) as f32).min(h as f32);
 
+    let (fill_top, fill_bot, bdr_top, bdr_bot) = if state.dark_mode {
+        (
+            Rgba::new(28, 33, 44, 0.88),
+            Rgba::new(22, 26, 35, 0.92),
+            Some(Rgba::new(255, 255, 255, 0.08)),
+            Some(Rgba::new(255, 255, 255, 0.16)),
+        )
+    } else {
+        (
+            Rgba::new(255, 255, 255, 0.90),
+            Rgba::new(244, 246, 250, 0.94),
+            Some(Rgba::new(15, 23, 42, 0.06)),
+            Some(Rgba::new(15, 23, 42, 0.14)),
+        )
+    };
+
     // Flush top edge: start slightly negative so only the bottom corners smoothly curve
     canvas.fill_and_stroke_round_rect(
         0.5,
@@ -1337,10 +1846,10 @@ fn paint_collapsed_tab_aa(
         w as f32 - 0.5,
         h as f32 - 0.5,
         r,
-        Rgba::new(15, 19, 28, 0.86),
-        Rgba::new(11, 14, 21, 0.90),
-        Some(Rgba::new(255, 255, 255, 0.08)),
-        Some(Rgba::new(255, 255, 255, 0.16)),
+        fill_top,
+        fill_bot,
+        bdr_top,
+        bdr_bot,
         1.0,
     );
 
@@ -1362,19 +1871,536 @@ fn paint_collapsed_tab_aa(
         None,
         0.0,
     );
+}
 
-    // Subtle side indicator dot on collapsed tab: Cyan = Virtual Display, Amber = Physical Display
-    if let Some(active_disp) = state.active_display() {
-        let disp_col = if active_disp.is_virtual {
-            Rgba::new(34, 211, 238, 0.95)
-        } else {
-            Rgba::new(251, 191, 36, 0.95)
-        };
-        let d_rad = (1.6 * s).clamp(1.4, 3.0);
-        let cx = (gx0 - d_rad - 4.0 * s).max(5.0 * s);
-        let cy = h as f32 * 0.5;
-        canvas.fill_circle(cx, cy, d_rad, disp_col);
+#[cfg(windows)]
+unsafe fn paint_integrated_titlebar_aa(
+    canvas: &mut AaCanvas,
+    mask_dc: HDC,
+    mask_bits: *mut u32,
+    w: i32,
+    h: i32,
+    state: &HudState,
+    scale: f32,
+) {
+    let s = scale.clamp(1.0, 2.5);
+    let dark = state.dark_mode;
+
+    // Fluent Mica titlebar surface + crisp bottom hairline
+    let bg = if dark {
+        Rgba::new(22, 26, 35, 1.0)
+    } else {
+        Rgba::new(238, 241, 246, 1.0)
+    };
+    let bottom_border = if dark {
+        Rgba::new(255, 255, 255, 0.08)
+    } else {
+        Rgba::new(15, 23, 42, 0.09)
+    };
+    let text_1 = if dark {
+        Rgba::new(241, 245, 249, 0.98)
+    } else {
+        Rgba::new(20, 24, 31, 0.98)
+    };
+    let text_2 = if dark {
+        Rgba::new(161, 172, 190, 0.94)
+    } else {
+        Rgba::new(75, 85, 99, 0.95)
+    };
+    let text_muted = if dark {
+        Rgba::new(100, 116, 139, 0.75)
+    } else {
+        Rgba::new(148, 163, 184, 0.85)
+    };
+    let hover_bg = if dark {
+        Rgba::new(255, 255, 255, 0.085)
+    } else {
+        Rgba::new(15, 23, 42, 0.06)
+    };
+    let div_col = if dark {
+        Rgba::new(255, 255, 255, 0.11)
+    } else {
+        Rgba::new(15, 23, 42, 0.10)
+    };
+    let tab_active_bg = if dark {
+        Rgba::new(35, 41, 56, 1.0)
+    } else {
+        Rgba::new(255, 255, 255, 1.0)
+    };
+    let tab_active_border = if dark {
+        Some(Rgba::new(255, 255, 255, 0.10))
+    } else {
+        Some(Rgba::new(15, 23, 42, 0.08))
+    };
+    let accent_fg = if dark {
+        Rgba::new(96, 165, 250, 1.0)
+    } else {
+        Rgba::new(37, 99, 235, 1.0)
+    };
+    let accent_bg = if dark {
+        Rgba::new(59, 130, 246, 0.22)
+    } else {
+        Rgba::new(37, 99, 235, 0.11)
+    };
+    let danger_fg = if dark {
+        Rgba::new(251, 113, 133, 0.96)
+    } else {
+        Rgba::new(225, 29, 72, 0.95)
+    };
+    let danger_hover_bg = Rgba::new(225, 29, 72, if dark { 0.22 } else { 0.11 });
+
+    if state.is_maximized {
+        canvas.fill_rect_solid(0, 0, w, h, bg);
+    } else {
+        let top_r = scale_px(8, s).min(h / 2) as f32;
+        canvas.fill_and_stroke_round_rect(
+            0.0,
+            0.0,
+            w as f32,
+            (h as f32) + top_r,
+            top_r,
+            bg,
+            bg,
+            None,
+            None,
+            0.0,
+        );
     }
+    canvas.fill_rect_solid(0, h - 1, w, h, bottom_border);
+
+    let layout = TitlebarLayout::compute(
+        w,
+        h,
+        s,
+        state.host_name.chars().count(),
+        state.displays.len(),
+        state.can_add_virtual,
+        state.show_perf_hud,
+    );
+
+    let font_name: Vec<u16> = "Microsoft YaHei UI\0".encode_utf16().collect();
+    let title_font = CreateFontW(
+        -scale_px(12, s),
+        0,
+        0,
+        0,
+        FW_SEMIBOLD.0 as i32,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        4,
+        0,
+        windows::core::PCWSTR(font_name.as_ptr()),
+    );
+    let tab_font = CreateFontW(
+        -scale_px(11, s),
+        0,
+        0,
+        0,
+        FW_MEDIUM.0 as i32,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        4,
+        0,
+        windows::core::PCWSTR(font_name.as_ptr()),
+    );
+
+    // 1. PrismDesk icon + Hostname
+    canvas.draw_icon_prism(layout.icon_rect);
+    let host_rc = RECT {
+        left: layout.host_rect.0,
+        top: layout.host_rect.1,
+        right: layout.host_rect.2,
+        bottom: layout.host_rect.3,
+    };
+    draw_aa_text(
+        canvas,
+        mask_dc,
+        mask_bits,
+        w,
+        h,
+        title_font,
+        &state.host_name,
+        host_rc,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        text_1,
+    );
+
+    let div_pad_y = scale_px(11, s);
+    if let Some(dx) = layout.left_div_x {
+        canvas.draw_vertical_divider(dx, div_pad_y, h - div_pad_y, div_col);
+    }
+
+    let hovered = state.hovered_button;
+    let tab_r = scale_px(7, s) as f32;
+
+    // 2. Inline Display Switcher Tabs right inside Titlebar
+    let total_displays = state.displays.len();
+    if total_displays > 0 && layout.display_btn_count > 0 {
+        if total_displays <= HUD_MAX_INLINE_DISPLAYS {
+            for i in 0..layout.display_btn_count.min(total_displays) {
+                let d = &state.displays[i];
+                let rect = layout.btn_displays[i];
+                let is_hov = hovered == Some(HudButton::DisplaySlot(i));
+                if d.is_active {
+                    canvas.fill_and_stroke_round_rect(
+                        rect.0 as f32,
+                        rect.1 as f32,
+                        rect.2 as f32,
+                        rect.3 as f32,
+                        tab_r,
+                        tab_active_bg,
+                        tab_active_bg,
+                        tab_active_border,
+                        tab_active_border,
+                        1.0,
+                    );
+                } else if is_hov {
+                    canvas.fill_and_stroke_round_rect(
+                        rect.0 as f32,
+                        rect.1 as f32,
+                        rect.2 as f32,
+                        rect.3 as f32,
+                        tab_r,
+                        hover_bg,
+                        hover_bg,
+                        None,
+                        None,
+                        0.0,
+                    );
+                }
+                let icon_cx = rect.0 as f32 + 14.0 * s;
+                let icon_cy = (rect.1 + rect.3) as f32 * 0.5;
+                canvas.draw_icon_monitor(
+                    icon_cx,
+                    icon_cy,
+                    s * 0.85,
+                    if d.is_active { accent_fg } else { text_2 },
+                );
+                let lbl = d.compact_tab_label(total_displays);
+                let trc = RECT {
+                    left: (icon_cx + 8.5 * s).round() as i32,
+                    top: rect.1,
+                    right: rect.2 - scale_px(5, s),
+                    bottom: rect.3,
+                };
+                draw_aa_text(
+                    canvas,
+                    mask_dc,
+                    mask_bits,
+                    w,
+                    h,
+                    if d.is_active { title_font } else { tab_font },
+                    &lbl,
+                    trc,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                    if d.is_active || is_hov { text_1 } else { text_2 },
+                );
+            }
+        } else if let Some(active) = state.active_display() {
+            let rect = layout.btn_displays[0];
+            canvas.fill_and_stroke_round_rect(
+                rect.0 as f32,
+                rect.1 as f32,
+                rect.2 as f32,
+                rect.3 as f32,
+                tab_r,
+                tab_active_bg,
+                tab_active_bg,
+                tab_active_border,
+                tab_active_border,
+                1.0,
+            );
+            let icon_cx = rect.0 as f32 + 13.0 * s;
+            let icon_cy = (rect.1 + rect.3) as f32 * 0.5;
+            canvas.draw_icon_monitor(icon_cx, icon_cy, s * 0.85, accent_fg);
+            let lbl = format!("{} · {}屏", active.compact_tab_label(total_displays), total_displays);
+            let trc = RECT {
+                left: (icon_cx + 8.0 * s).round() as i32,
+                top: rect.1,
+                right: rect.2 - scale_px(4, s),
+                bottom: rect.3,
+            };
+            draw_aa_text(
+                canvas,
+                mask_dc,
+                mask_bits,
+                w,
+                h,
+                tab_font,
+                &lbl,
+                trc,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                text_1,
+            );
+        }
+    }
+
+    // 3. Add Virtual Display (+) Button
+    if let Some(add_r) = layout.btn_display_add {
+        let is_hov = hovered == Some(HudButton::DisplayAdd);
+        if is_hov {
+            canvas.fill_and_stroke_round_rect(
+                add_r.0 as f32,
+                add_r.1 as f32,
+                add_r.2 as f32,
+                add_r.3 as f32,
+                scale_px(6, s) as f32,
+                hover_bg,
+                hover_bg,
+                None,
+                None,
+                0.0,
+            );
+        }
+        let cx = (add_r.0 + add_r.2) as f32 * 0.5;
+        let cy = (add_r.1 + add_r.3) as f32 * 0.5;
+        canvas.draw_icon_plus(cx, cy, s * 0.9, if is_hov { text_1 } else { text_2 });
+    }
+
+    // 4. Right Metric Slot (dot + compact latency / feedback)
+    let dot_r = (2.8 * s).clamp(2.5, 5.0);
+    let metric_text = state.metric_slot_label();
+    let est_metric_w = scale_px((metric_text.chars().count().min(40) as i32) * 7 + 8, s);
+    let m_right = layout.metric_rect.2;
+    let m_left = (m_right - est_metric_w).max(layout.metric_rect.0 + scale_px(12, s));
+    let dot_cx = (m_left as f32 - dot_r - 5.0 * s).max(layout.metric_rect.0 as f32 + dot_r + 2.0);
+    let dot_cy = h as f32 * 0.5;
+    canvas.fill_circle(dot_cx, dot_cy, dot_r, latency_rgba(state.latency_level()));
+    let metric_col = match &state.action_feedback {
+        Some((_, true, _)) => danger_fg,
+        Some((_, false, _)) => accent_fg,
+        None => text_2,
+    };
+    let m_rc = RECT {
+        left: m_left,
+        top: 0,
+        right: m_right,
+        bottom: h,
+    };
+    draw_aa_text(
+        canvas,
+        mask_dc,
+        mask_bits,
+        w,
+        h,
+        tab_font,
+        &metric_text,
+        m_rc,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        metric_col,
+    );
+
+    // 5. Right Icon Actions: Privacy / Fullscreen / More / Disconnect
+    let btn_r = scale_px(7, s) as f32;
+
+    // Privacy Shield
+    let priv_r = layout.btn_privacy;
+    let priv_hov = hovered == Some(HudButton::Privacy);
+    if state.privacy_active {
+        canvas.fill_and_stroke_round_rect(
+            priv_r.0 as f32,
+            priv_r.1 as f32,
+            priv_r.2 as f32,
+            priv_r.3 as f32,
+            btn_r,
+            accent_bg,
+            accent_bg,
+            None,
+            None,
+            0.0,
+        );
+    } else if priv_hov {
+        canvas.fill_and_stroke_round_rect(
+            priv_r.0 as f32,
+            priv_r.1 as f32,
+            priv_r.2 as f32,
+            priv_r.3 as f32,
+            btn_r,
+            hover_bg,
+            hover_bg,
+            None,
+            None,
+            0.0,
+        );
+    }
+    canvas.draw_icon_shield(
+        (priv_r.0 + priv_r.2) as f32 * 0.5,
+        (priv_r.1 + priv_r.3) as f32 * 0.5,
+        s,
+        if state.privacy_active {
+            accent_fg
+        } else if !state.privacy_supported {
+            text_muted
+        } else if priv_hov {
+            text_1
+        } else {
+            text_2
+        },
+        state.privacy_active,
+    );
+
+    // Enter True Fullscreen
+    let fs_r = layout.btn_fullscreen;
+    let fs_hov = hovered == Some(HudButton::Fullscreen);
+    if fs_hov {
+        canvas.fill_and_stroke_round_rect(
+            fs_r.0 as f32,
+            fs_r.1 as f32,
+            fs_r.2 as f32,
+            fs_r.3 as f32,
+            btn_r,
+            hover_bg,
+            hover_bg,
+            None,
+            None,
+            0.0,
+        );
+    }
+    canvas.draw_icon_fullscreen(
+        (fs_r.0 + fs_r.2) as f32 * 0.5,
+        (fs_r.1 + fs_r.3) as f32 * 0.5,
+        s,
+        if fs_hov { text_1 } else { text_2 },
+        false,
+    );
+
+    // More Menu (`···`)
+    let more_r = layout.btn_more;
+    let more_hov = hovered == Some(HudButton::More) || state.menu_open;
+    if more_hov {
+        canvas.fill_and_stroke_round_rect(
+            more_r.0 as f32,
+            more_r.1 as f32,
+            more_r.2 as f32,
+            more_r.3 as f32,
+            btn_r,
+            hover_bg,
+            hover_bg,
+            None,
+            None,
+            0.0,
+        );
+    }
+    canvas.draw_icon_more(
+        (more_r.0 + more_r.2) as f32 * 0.5,
+        (more_r.1 + more_r.3) as f32 * 0.5,
+        s,
+        if more_hov { text_1 } else { text_2 },
+    );
+
+    // Disconnect (`⏻`)
+    let disc_r = layout.btn_disconnect;
+    let disc_hov = hovered == Some(HudButton::Disconnect);
+    if disc_hov {
+        canvas.fill_and_stroke_round_rect(
+            disc_r.0 as f32,
+            disc_r.1 as f32,
+            disc_r.2 as f32,
+            disc_r.3 as f32,
+            btn_r,
+            danger_hover_bg,
+            danger_hover_bg,
+            None,
+            None,
+            0.0,
+        );
+    }
+    canvas.draw_icon_power(
+        (disc_r.0 + disc_r.2) as f32 * 0.5,
+        (disc_r.1 + disc_r.3) as f32 * 0.5,
+        s,
+        danger_fg,
+    );
+
+    // 6. Divider + Native Window Controls (Min / Max / Close)
+    canvas.draw_vertical_divider(layout.right_div_x, div_pad_y, h - div_pad_y, div_col);
+
+    let win_r = scale_px(6, s) as f32;
+    let min_r = layout.btn_win_min;
+    let min_hov = hovered == Some(HudButton::WinMinimize);
+    if min_hov {
+        canvas.fill_and_stroke_round_rect(
+            min_r.0 as f32,
+            min_r.1 as f32,
+            min_r.2 as f32,
+            min_r.3 as f32,
+            win_r,
+            hover_bg,
+            hover_bg,
+            None,
+            None,
+            0.0,
+        );
+    }
+    canvas.draw_icon_minimize(
+        (min_r.0 + min_r.2) as f32 * 0.5,
+        (min_r.1 + min_r.3) as f32 * 0.5,
+        s,
+        if min_hov { text_1 } else { text_2 },
+    );
+
+    let max_r = layout.btn_win_max;
+    let max_hov = hovered == Some(HudButton::WinMaximize);
+    if max_hov {
+        canvas.fill_and_stroke_round_rect(
+            max_r.0 as f32,
+            max_r.1 as f32,
+            max_r.2 as f32,
+            max_r.3 as f32,
+            win_r,
+            hover_bg,
+            hover_bg,
+            None,
+            None,
+            0.0,
+        );
+    }
+    canvas.draw_icon_maximize(
+        (max_r.0 + max_r.2) as f32 * 0.5,
+        (max_r.1 + max_r.3) as f32 * 0.5,
+        s,
+        if max_hov { text_1 } else { text_2 },
+        state.is_maximized,
+    );
+
+    let close_r = layout.btn_win_close;
+    let close_hov = hovered == Some(HudButton::WinClose);
+    if close_hov {
+        let red = Rgba::new(225, 29, 72, 1.0);
+        canvas.fill_and_stroke_round_rect(
+            close_r.0 as f32,
+            close_r.1 as f32,
+            close_r.2 as f32,
+            close_r.3 as f32,
+            win_r,
+            red,
+            red,
+            None,
+            None,
+            0.0,
+        );
+    }
+    canvas.draw_icon_close(
+        (close_r.0 + close_r.2) as f32 * 0.5,
+        (close_r.1 + close_r.3) as f32 * 0.5,
+        s,
+        if close_hov {
+            Rgba::new(255, 255, 255, 1.0)
+        } else {
+            text_2
+        },
+    );
+
+    let _ = DeleteObject(title_font);
+    let _ = DeleteObject(tab_font);
 }
 
 #[cfg(windows)]
@@ -1388,24 +2414,39 @@ unsafe fn paint_expanded_pill_aa(
     scale: f32,
 ) {
     let s = scale.clamp(1.0, 2.5);
+    let dark = state.dark_mode;
 
-    // Frosted dark glass capsule with subtle vertical luminance gradient & hairline glass rim
+    // Clean Light/Dark Frosted Glass capsule (no heavy dark borders or colored outlines)
     let pill_r = (h as f32 - 1.0) * 0.5;
+    let (fill_top, fill_bot, rim_top, rim_bot) = if dark {
+        (
+            Rgba::new(30, 35, 46, 0.90),
+            Rgba::new(22, 26, 36, 0.92),
+            Some(Rgba::new(255, 255, 255, 0.14)),
+            Some(Rgba::new(255, 255, 255, 0.08)),
+        )
+    } else {
+        (
+            Rgba::new(255, 255, 255, 0.94),
+            Rgba::new(247, 249, 253, 0.96),
+            Some(Rgba::new(15, 23, 42, 0.10)),
+            Some(Rgba::new(15, 23, 42, 0.14)),
+        )
+    };
     canvas.fill_and_stroke_round_rect(
         0.5,
         0.5,
         w as f32 - 0.5,
         h as f32 - 0.5,
         pill_r,
-        Rgba::new(22, 27, 38, 0.91),
-        Rgba::new(13, 16, 24, 0.93),
-        Some(Rgba::new(255, 255, 255, 0.17)),
-        Some(Rgba::new(255, 255, 255, 0.06)),
+        fill_top,
+        fill_bot,
+        rim_top,
+        rim_bot,
         1.0,
     );
 
     let font_name: Vec<u16> = "Microsoft YaHei UI\0".encode_utf16().collect();
-    // ANTIALIASED_QUALITY (4) gives clean grayscale coverage ideal for per-pixel alpha compositing
     let metric_font = CreateFontW(
         -scale_px(11, s),
         0,
@@ -1423,7 +2464,7 @@ unsafe fn paint_expanded_pill_aa(
         windows::core::PCWSTR(font_name.as_ptr()),
     );
     let btn_font = CreateFontW(
-        -scale_px(11, s),
+        -scale_px(10, s),
         0,
         0,
         0,
@@ -1441,13 +2482,49 @@ unsafe fn paint_expanded_pill_aa(
 
     let layout = HudLayout::compute_local_scaled_with_displays(w, h, s, state.displays.len());
 
-    // 1. Live latency indicator dot with soft glow halo
-    let dot_r = (3.0 * s).clamp(2.6, 6.0);
+    let text_1 = if dark {
+        Rgba::new(241, 245, 249, 0.96)
+    } else {
+        Rgba::new(20, 24, 31, 0.96)
+    };
+    let text_2 = if dark {
+        Rgba::new(203, 213, 225, 0.92)
+    } else {
+        Rgba::new(71, 85, 105, 0.94)
+    };
+    let text_muted = if dark {
+        Rgba::new(100, 116, 139, 0.72)
+    } else {
+        Rgba::new(148, 163, 184, 0.8)
+    };
+    let hover_bg = if dark {
+        Rgba::new(255, 255, 255, 0.11)
+    } else {
+        Rgba::new(15, 23, 42, 0.07)
+    };
+    let active_bg = if dark {
+        Rgba::new(59, 130, 246, 0.24)
+    } else {
+        Rgba::new(37, 99, 235, 0.12)
+    };
+    let active_fg = if dark {
+        Rgba::new(96, 165, 250, 1.0)
+    } else {
+        Rgba::new(37, 99, 235, 1.0)
+    };
+    let danger_fg = if dark {
+        Rgba::new(251, 113, 133, 0.98)
+    } else {
+        Rgba::new(225, 29, 72, 0.96)
+    };
+    let danger_hover_bg = Rgba::new(225, 29, 72, if dark { 0.22 } else { 0.11 });
+
+    // 1. Live latency dot + compact latency metric
+    let dot_r = (2.8 * s).clamp(2.4, 5.5);
     let dot_cx = (scale_px(12, s) as f32).max(dot_r + 4.0);
     let dot_cy = h as f32 * 0.5;
     canvas.draw_glow_dot(dot_cx, dot_cy, dot_r, latency_rgba(state.latency_level()));
 
-    // 2. Concise latency (`6ms`) or transient action feedback (`已锁屏` / `关机中`)
     let controls_left = layout.controls_left_edge();
     let text_left = (dot_cx + dot_r + 5.0 * s).round() as i32;
     let text_right = (controls_left - scale_px(8, s)).max(text_left + 16);
@@ -1458,9 +2535,9 @@ unsafe fn paint_expanded_pill_aa(
         bottom: h,
     };
     let metric_col = match &state.action_feedback {
-        Some((_, true, _)) => Rgba::new(253, 164, 175, 1.0), // soft rose
-        Some((_, false, _)) => Rgba::new(103, 232, 249, 1.0), // crisp cyan
-        None => Rgba::new(241, 245, 249, 0.96),               // crisp slate-100
+        Some((_, true, _)) => danger_fg,
+        Some((_, false, _)) => active_fg,
+        None => text_1,
     };
     draw_aa_text(
         canvas,
@@ -1475,9 +2552,13 @@ unsafe fn paint_expanded_pill_aa(
         metric_col,
     );
 
-    // 3. Subtle hairline vertical dividers separating [metric] | [displays] | [actions]
+    // 2. Hairline dividers
     let div_pad_y = scale_px(7, s);
-    let div_col = Rgba::new(255, 255, 255, 0.11);
+    let div_col = if dark {
+        Rgba::new(255, 255, 255, 0.12)
+    } else {
+        Rgba::new(15, 23, 42, 0.10)
+    };
     canvas.draw_vertical_divider(controls_left - scale_px(5, s), div_pad_y, h - div_pad_y, div_col);
     if layout.display_btn_count > 0 {
         canvas.draw_vertical_divider(
@@ -1488,243 +2569,216 @@ unsafe fn paint_expanded_pill_aa(
         );
     }
 
-    // 4. Modern borderless / frosted-tint pill controls
-    let btn_r = (scale_px(7, s) as f32).min((h as f32 - 8.0) * 0.5);
-    let text_primary = Rgba::new(248, 250, 252, 0.98);
-    let text_secondary = Rgba::new(210, 219, 232, 0.92);
-    let text_muted = Rgba::new(136, 148, 168, 0.78);
-
-    let ghost_idle_bg = Rgba::new(255, 255, 255, 0.035);
-    let ghost_hover_bg = Rgba::new(255, 255, 255, 0.125);
-    let ghost_hover_border = Some(Rgba::new(255, 255, 255, 0.14));
-
-    let draw_btn = |canvas: &mut AaCanvas,
-                    rect: (i32, i32, i32, i32),
-                    label: &str,
-                    fill: Rgba,
-                    outline: Option<Rgba>,
-                    fg: Rgba| {
-        canvas.fill_and_stroke_round_rect(
-            rect.0 as f32,
-            rect.1 as f32,
-            rect.2 as f32,
-            rect.3 as f32,
-            btn_r,
-            fill,
-            fill,
-            outline,
-            outline,
-            1.0,
-        );
-        let brect = RECT {
-            left: rect.0,
-            top: rect.1,
-            right: rect.2,
-            bottom: rect.3,
-        };
-        draw_aa_text(
-            canvas,
-            mask_dc,
-            mask_bits,
-            w,
-            h,
-            btn_font,
-            label,
-            brect,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            fg,
-        );
-    };
-
-    let draw_display_btn = |canvas: &mut AaCanvas,
-                            rect: (i32, i32, i32, i32),
-                            label: &str,
-                            is_virtual: bool,
-                            is_active: bool,
-                            is_hov: bool| {
-        let (fill, outline, fg, dot_col) = if is_active {
-            if is_virtual {
-                (
-                    Rgba::new(34, 211, 238, if is_hov { 0.24 } else { 0.16 }),
-                    Some(Rgba::new(34, 211, 238, 0.44)),
-                    Rgba::new(207, 250, 254, 0.98),
-                    Rgba::new(34, 211, 238, 1.0),
-                )
-            } else {
-                (
-                    Rgba::new(245, 158, 11, if is_hov { 0.24 } else { 0.16 }),
-                    Some(Rgba::new(251, 191, 36, 0.44)),
-                    Rgba::new(254, 243, 199, 0.98),
-                    Rgba::new(251, 191, 36, 1.0),
-                )
-            }
-        } else {
-            (
-                if is_hov { ghost_hover_bg } else { ghost_idle_bg },
-                if is_hov {
-                    Some(if is_virtual {
-                        Rgba::new(34, 211, 238, 0.35)
-                    } else {
-                        Rgba::new(251, 191, 36, 0.35)
-                    })
-                } else {
-                    None
-                },
-                if is_hov { text_primary } else { text_secondary },
-                if is_virtual {
-                    Rgba::new(34, 211, 238, 0.55)
-                } else {
-                    Rgba::new(251, 191, 36, 0.55)
-                },
-            )
-        };
-
-        canvas.fill_and_stroke_round_rect(
-            rect.0 as f32,
-            rect.1 as f32,
-            rect.2 as f32,
-            rect.3 as f32,
-            btn_r,
-            fill,
-            fill,
-            outline,
-            outline,
-            1.0,
-        );
-
-        let d_rad = (if is_active { 2.3 } else { 1.8 } * s).clamp(1.7, 4.5);
-        let d_cx = rect.0 as f32 + 6.5 * s;
-        let d_cy = (rect.1 + rect.3) as f32 * 0.5;
-        canvas.fill_circle(d_cx, d_cy, d_rad, dot_col);
-
-        let brect = RECT {
-            left: (d_cx + d_rad + 2.0 * s).round() as i32,
-            top: rect.1,
-            right: rect.2 - scale_px(3, s),
-            bottom: rect.3,
-        };
-        draw_aa_text(
-            canvas,
-            mask_dc,
-            mask_bits,
-            w,
-            h,
-            btn_font,
-            label,
-            brect,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            fg,
-        );
-    };
-
     let hovered = state.hovered_button;
+    let btn_r = (scale_px(10, s) as f32).min((h as f32 - 6.0) * 0.5);
 
-    // Inline display switcher pills
+    // 3. Borderless inline display pills
     let total_displays = state.displays.len();
     if total_displays > 0 && layout.display_btn_count > 0 {
-        if total_displays <= HUD_MAX_INLINE_DISPLAYS {
-            for i in 0..layout.display_btn_count.min(total_displays) {
+        let count = if total_displays <= HUD_MAX_INLINE_DISPLAYS {
+            layout.display_btn_count.min(total_displays)
+        } else {
+            1
+        };
+        for i in 0..count {
+            let rect = layout.btn_displays[i];
+            let is_hov = hovered == Some(HudButton::DisplaySlot(i));
+            let (lbl, is_active) = if total_displays <= HUD_MAX_INLINE_DISPLAYS {
                 let d = &state.displays[i];
-                let lbl = d.compact_tab_label(total_displays);
-                draw_display_btn(
-                    canvas,
-                    layout.btn_displays[i],
-                    &lbl,
-                    d.is_virtual,
-                    d.is_active,
-                    hovered == Some(HudButton::DisplaySlot(i)),
+                (d.compact_tab_label(total_displays), d.is_active)
+            } else if let Some(a) = state.active_display() {
+                (format!("{}·{}屏", a.compact_tab_label(total_displays), total_displays), true)
+            } else {
+                ("显示器".to_string(), false)
+            };
+            if is_active {
+                canvas.fill_and_stroke_round_rect(
+                    rect.0 as f32,
+                    rect.1 as f32,
+                    rect.2 as f32,
+                    rect.3 as f32,
+                    btn_r,
+                    active_bg,
+                    active_bg,
+                    None,
+                    None,
+                    0.0,
+                );
+            } else if is_hov {
+                canvas.fill_and_stroke_round_rect(
+                    rect.0 as f32,
+                    rect.1 as f32,
+                    rect.2 as f32,
+                    rect.3 as f32,
+                    btn_r,
+                    hover_bg,
+                    hover_bg,
+                    None,
+                    None,
+                    0.0,
                 );
             }
-        } else if let Some(active) = state.active_display() {
-            let lbl = format!(
-                "{} · {}屏▾",
-                active.compact_tab_label(total_displays),
-                total_displays
-            );
-            draw_display_btn(
+            let brect = RECT {
+                left: rect.0,
+                top: rect.1,
+                right: rect.2,
+                bottom: rect.3,
+            };
+            draw_aa_text(
                 canvas,
-                layout.btn_displays[0],
+                mask_dc,
+                mask_bits,
+                w,
+                h,
+                btn_font,
                 &lbl,
-                active.is_virtual,
-                true,
-                hovered == Some(HudButton::DisplaySlot(0)),
+                brect,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                if is_active {
+                    active_fg
+                } else if is_hov {
+                    text_1
+                } else {
+                    text_2
+                },
             );
         }
     }
 
-    // Fullscreen / Windowed
-    let fs_label = if state.is_fullscreen { "窗口" } else { "全屏" };
+    // 4. Clean Borderless Vector Icon Buttons (Fullscreen / Privacy / More / Disconnect)
+    let fs_r = layout.btn_fullscreen;
     let fs_hov = hovered == Some(HudButton::Fullscreen);
-    draw_btn(
-        canvas,
-        layout.btn_fullscreen,
-        fs_label,
-        if fs_hov { ghost_hover_bg } else { ghost_idle_bg },
-        if fs_hov { ghost_hover_border } else { None },
-        if fs_hov { text_primary } else { text_secondary },
-    );
-
-    // Remote Privacy toggle
-    let priv_hov = hovered == Some(HudButton::Privacy);
-    let (priv_fill, priv_outline, priv_fg) = if state.privacy_active {
-        (
-            Rgba::new(16, 185, 129, if priv_hov { 0.28 } else { 0.19 }),
-            Some(Rgba::new(52, 211, 153, 0.48)),
-            Rgba::new(167, 243, 208, 0.98),
-        )
-    } else if !state.privacy_supported {
-        (
-            if priv_hov { ghost_hover_bg } else { ghost_idle_bg },
+    if fs_hov {
+        canvas.fill_and_stroke_round_rect(
+            fs_r.0 as f32,
+            fs_r.1 as f32,
+            fs_r.2 as f32,
+            fs_r.3 as f32,
+            btn_r,
+            hover_bg,
+            hover_bg,
             None,
-            text_muted,
-        )
-    } else {
-        (
-            if priv_hov { ghost_hover_bg } else { ghost_idle_bg },
-            if priv_hov { ghost_hover_border } else { None },
-            if priv_hov { text_primary } else { text_secondary },
-        )
-    };
-    draw_btn(
-        canvas,
-        layout.btn_privacy,
-        state.privacy_button_label(),
-        priv_fill,
-        priv_outline,
-        priv_fg,
+            None,
+            0.0,
+        );
+    }
+    canvas.draw_icon_fullscreen(
+        (fs_r.0 + fs_r.2) as f32 * 0.5,
+        (fs_r.1 + fs_r.3) as f32 * 0.5,
+        s * 0.9,
+        if fs_hov { text_1 } else { text_2 },
+        state.is_fullscreen,
     );
 
-    // More / Context menu button (`···`); subtle blue glass tint when pinned
-    let is_pinned = state.mode == HudVisibilityMode::Pinned;
-    let more_hov = hovered == Some(HudButton::More) || state.menu_open;
-    let (more_fill, more_outline, more_fg) = if is_pinned {
-        (
-            Rgba::new(59, 130, 246, if more_hov { 0.30 } else { 0.21 }),
-            Some(Rgba::new(96, 165, 250, 0.48)),
-            Rgba::new(191, 219, 254, 0.98),
-        )
-    } else {
-        (
-            if more_hov { ghost_hover_bg } else { ghost_idle_bg },
-            if more_hov { ghost_hover_border } else { None },
-            if more_hov { text_primary } else { text_secondary },
-        )
-    };
-    draw_btn(canvas, layout.btn_more, "···", more_fill, more_outline, more_fg);
-
-    // Local Disconnect button (rightmost)
-    let disc_hov = hovered == Some(HudButton::Disconnect);
-    draw_btn(
-        canvas,
-        layout.btn_disconnect,
-        "断开",
-        Rgba::new(244, 63, 94, if disc_hov { 0.32 } else { 0.18 }),
-        Some(Rgba::new(251, 113, 133, if disc_hov { 0.52 } else { 0.30 })),
-        if disc_hov {
-            Rgba::new(255, 228, 230, 1.0)
+    let priv_r = layout.btn_privacy;
+    let priv_hov = hovered == Some(HudButton::Privacy);
+    if state.privacy_active {
+        canvas.fill_and_stroke_round_rect(
+            priv_r.0 as f32,
+            priv_r.1 as f32,
+            priv_r.2 as f32,
+            priv_r.3 as f32,
+            btn_r,
+            active_bg,
+            active_bg,
+            None,
+            None,
+            0.0,
+        );
+    } else if priv_hov {
+        canvas.fill_and_stroke_round_rect(
+            priv_r.0 as f32,
+            priv_r.1 as f32,
+            priv_r.2 as f32,
+            priv_r.3 as f32,
+            btn_r,
+            hover_bg,
+            hover_bg,
+            None,
+            None,
+            0.0,
+        );
+    }
+    canvas.draw_icon_shield(
+        (priv_r.0 + priv_r.2) as f32 * 0.5,
+        (priv_r.1 + priv_r.3) as f32 * 0.5,
+        s * 0.9,
+        if state.privacy_active {
+            active_fg
+        } else if !state.privacy_supported {
+            text_muted
+        } else if priv_hov {
+            text_1
         } else {
-            Rgba::new(253, 164, 175, 0.96)
+            text_2
         },
+        state.privacy_active,
+    );
+
+    let is_pinned = state.mode == HudVisibilityMode::Pinned;
+    let more_r = layout.btn_more;
+    let more_hov = hovered == Some(HudButton::More) || state.menu_open;
+    if is_pinned {
+        canvas.fill_and_stroke_round_rect(
+            more_r.0 as f32,
+            more_r.1 as f32,
+            more_r.2 as f32,
+            more_r.3 as f32,
+            btn_r,
+            active_bg,
+            active_bg,
+            None,
+            None,
+            0.0,
+        );
+    } else if more_hov {
+        canvas.fill_and_stroke_round_rect(
+            more_r.0 as f32,
+            more_r.1 as f32,
+            more_r.2 as f32,
+            more_r.3 as f32,
+            btn_r,
+            hover_bg,
+            hover_bg,
+            None,
+            None,
+            0.0,
+        );
+    }
+    canvas.draw_icon_more(
+        (more_r.0 + more_r.2) as f32 * 0.5,
+        (more_r.1 + more_r.3) as f32 * 0.5,
+        s * 0.9,
+        if is_pinned {
+            active_fg
+        } else if more_hov {
+            text_1
+        } else {
+            text_2
+        },
+    );
+
+    let disc_r = layout.btn_disconnect;
+    let disc_hov = hovered == Some(HudButton::Disconnect);
+    if disc_hov {
+        canvas.fill_and_stroke_round_rect(
+            disc_r.0 as f32,
+            disc_r.1 as f32,
+            disc_r.2 as f32,
+            disc_r.3 as f32,
+            btn_r,
+            danger_hover_bg,
+            danger_hover_bg,
+            None,
+            None,
+            0.0,
+        );
+    }
+    canvas.draw_icon_power(
+        (disc_r.0 + disc_r.2) as f32 * 0.5,
+        (disc_r.1 + disc_r.3) as f32 * 0.5,
+        s * 0.9,
+        danger_fg,
     );
 
     let _ = DeleteObject(metric_font);
@@ -2065,5 +3119,36 @@ mod tests {
         let sig_phys = HudPaintSignature::from_state(&state);
         assert_eq!(sig_phys.active_display_virtual, Some(false));
         assert_ne!(sig_virt, sig_phys);
+    }
+
+    #[test]
+    fn integrated_titlebar_layout_hit_tests_displays_and_window_controls() {
+        let tb = TitlebarLayout::compute(1280, TITLEBAR_HEIGHT, 1.0, 8, 2, true, false);
+        assert_eq!(tb.display_btn_count, 2);
+        assert!(tb.btn_display_add.is_some());
+        assert!(tb.btn_displays[0].2 < tb.btn_displays[1].0);
+        assert!(tb.btn_displays[1].2 < tb.btn_display_add.unwrap().0);
+        assert!(tb.btn_privacy.2 < tb.btn_fullscreen.0);
+        assert!(tb.btn_fullscreen.2 < tb.btn_more.0);
+        assert!(tb.btn_more.2 < tb.btn_disconnect.0);
+        assert!(tb.btn_disconnect.2 < tb.btn_win_min.0);
+        assert!(tb.btn_win_min.2 < tb.btn_win_max.0);
+        assert!(tb.btn_win_max.2 < tb.btn_win_close.0);
+
+        let check = |r: (i32, i32, i32, i32), expected: HudButton| {
+            assert_eq!(tb.hit_test((r.0 + r.2) / 2, (r.1 + r.3) / 2), Some(expected));
+        };
+        check(tb.btn_displays[0], HudButton::DisplaySlot(0));
+        check(tb.btn_displays[1], HudButton::DisplaySlot(1));
+        check(tb.btn_display_add.unwrap(), HudButton::DisplayAdd);
+        check(tb.btn_privacy, HudButton::Privacy);
+        check(tb.btn_fullscreen, HudButton::Fullscreen);
+        check(tb.btn_more, HudButton::More);
+        check(tb.btn_disconnect, HudButton::Disconnect);
+        check(tb.btn_win_min, HudButton::WinMinimize);
+        check(tb.btn_win_max, HudButton::WinMaximize);
+        check(tb.btn_win_close, HudButton::WinClose);
+        // Empty draggable caption gap returns None
+        assert_eq!(tb.hit_test(600, TITLEBAR_HEIGHT / 2), None);
     }
 }

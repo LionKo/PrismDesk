@@ -15,8 +15,9 @@ use crate::decoder::{compute_aspect_fit_rect, DecoderMetrics};
 use crate::ffi;
 use crate::gamestream::RemoteDisplayInfo;
 use crate::hud::{
-    compute_hud_screen_rect_with_displays, HudButton, HudDisplayItem, HudLayout, HudPaintSignature,
-    HudState, HudVisibilityMode, HudVisualState, HUD_MAX_INLINE_DISPLAYS,
+    compute_hud_screen_rect_with_displays, scaled_titlebar_height, HudButton, HudDisplayItem,
+    HudLayout, HudPaintSignature, HudState, HudVisibilityMode, HudVisualState, TitlebarLayout,
+    HUD_MAX_INLINE_DISPLAYS,
 };
 use crate::input::{InputState, LocalShortcutAction};
 use serde::{Deserialize, Serialize};
@@ -42,30 +43,33 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 #[cfg(windows)]
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
 #[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
     TRACKMOUSEEVENT, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_RCONTROL, VK_RMENU, VK_RSHIFT,
 };
 #[cfg(windows)]
-use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, ExtractIconExW, HDROP};
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetWindow,
-    GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW,
-    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenu,
-    TranslateMessage, GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_HWNDPREV, HCURSOR,
-    HWND_TOP, IDC_ARROW, IDC_HAND, IDYES, MA_NOACTIVATE, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO,
-    MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SC_KEYMENU, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
+    GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer,
+    LoadCursorW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
+    SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+    ShowWindow, TrackPopupMenu, TranslateMessage, CS_DBLCLKS, GWLP_USERDATA, GWL_EXSTYLE,
+    GWL_STYLE, GW_HWNDNEXT, GW_HWNDPREV, HCURSOR, HICON, HTCAPTION, HTTOP, HWND_TOP, ICON_BIG,
+    ICON_SMALL, IDC_ARROW, IDC_HAND, IDC_SIZENS, IDYES, MA_NOACTIVATE, MB_DEFBUTTON2,
+    MB_ICONWARNING, MB_YESNO, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+    SC_KEYMENU, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED,
     SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN,
     WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCACTIVATE, WM_NCCALCSIZE,
+    WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETICON, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
     WM_WINDOWPOSCHANGED, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WINDOW_EX_STYLE,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
@@ -137,6 +141,8 @@ const WM_APP_CURSOR_UPDATE: u32 = 0x8001;
 const WM_APP_HUD_SYNC: u32 = 0x8002;
 #[cfg(windows)]
 const WM_APP_HUD_REPAINT: u32 = 0x8003;
+#[cfg(windows)]
+const WM_APP_THEME_SYNC: u32 = 0x8004;
 
 #[cfg(windows)]
 unsafe fn request_hud_repaint(hud_hwnd: HWND) {
@@ -146,7 +152,42 @@ unsafe fn request_hud_repaint(hud_hwnd: HWND) {
 }
 
 #[cfg(windows)]
-unsafe fn apply_stream_window_dark_chrome(hwnd: HWND) {
+fn load_app_exe_icons() -> (HICON, HICON) {
+    use std::sync::OnceLock;
+    static CACHED_ICONS: OnceLock<(isize, isize)> = OnceLock::new();
+    let &(big, small) = CACHED_ICONS.get_or_init(|| unsafe {
+        let mut path_buf = [0u16; 1024];
+        let len = GetModuleFileNameW(None, &mut path_buf) as usize;
+        if len == 0 || len >= path_buf.len() {
+            return (0, 0);
+        }
+        path_buf[len] = 0;
+        let mut h_large = HICON::default();
+        let mut h_small = HICON::default();
+        let extracted = ExtractIconExW(
+            PCWSTR(path_buf.as_ptr()),
+            0,
+            Some(&mut h_large),
+            Some(&mut h_small),
+            1,
+        );
+        if extracted > 0 {
+            let big = h_large.0 as isize;
+            let sm = if !h_small.0.is_null() {
+                h_small.0 as isize
+            } else {
+                big
+            };
+            (big, sm)
+        } else {
+            (0, 0)
+        }
+    });
+    (HICON(big as *mut _), HICON(small as *mut _))
+}
+
+#[cfg(windows)]
+unsafe fn apply_stream_window_chrome(hwnd: HWND, dark_mode: bool) {
     if hwnd.0.is_null() {
         return;
     }
@@ -161,13 +202,15 @@ unsafe fn apply_stream_window_dark_chrome(hwnd: HWND) {
     }
     const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
     const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWA_BORDER_COLOR: u32 = 34;
     const DWMWA_CAPTION_COLOR: u32 = 35;
     const DWMWCP_ROUND: u32 = 2;
 
-    let dark: i32 = 1;
+    let dark: i32 = if dark_mode { 1 } else { 0 };
     let corner: u32 = DWMWCP_ROUND;
-    // Deep obsidian #0B0D12 (COLORREF = 0x00BBGGRR) matching PrismDesk Dark canvas
-    let caption_color: u32 = 0x0012_0D0B;
+    // COLORREF = 0x00BBGGRR matching Fluent Light (#EEF1F6) / Dark (#161A23)
+    let caption_color: u32 = if dark_mode { 0x0023_1A16 } else { 0x00F6_F1EE };
+    let border_color: u32 = if dark_mode { 0x0033_2823 } else { 0x00E4_DCE0 };
     let _ = DwmSetWindowAttribute(
         hwnd.0,
         DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -178,6 +221,12 @@ unsafe fn apply_stream_window_dark_chrome(hwnd: HWND) {
         hwnd.0,
         DWMWA_WINDOW_CORNER_PREFERENCE,
         (&corner as *const u32).cast(),
+        std::mem::size_of::<u32>() as u32,
+    );
+    let _ = DwmSetWindowAttribute(
+        hwnd.0,
+        DWMWA_BORDER_COLOR,
+        (&border_color as *const u32).cast(),
         std::mem::size_of::<u32>() as u32,
     );
     let _ = DwmSetWindowAttribute(
@@ -250,6 +299,8 @@ pub struct StreamWindowConfig {
     pub capture_sys_keys: bool,
     pub show_perf_hud: bool,
     pub absolute_mouse: bool,
+    /// Matches PrismDesk dashboard light/dark theme (`false` = Light Fluent Mica, `true` = Dark).
+    pub dark_mode: bool,
     /// Optional Win32 `HWND` of the launcher/dashboard window; when visible and not minimized,
     /// the streaming window opens on the same monitor for true 1:1 multi-monitor alignment.
     pub target_monitor_hwnd: Option<isize>,
@@ -473,6 +524,30 @@ impl StreamWindowHandle {
         self.invalidate_hud();
     }
 
+    /// Live-syncs light/dark theme with the PrismDesk main window.
+    pub fn set_dark_mode(&self, dark: bool) {
+        if let Ok(mut h) = self.hud_state.lock() {
+            if h.dark_mode == dark {
+                return;
+            }
+            h.dark_mode = dark;
+        }
+        #[cfg(windows)]
+        {
+            let raw = self.hwnd_raw.load(Ordering::Acquire);
+            if raw != 0 {
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(raw as *mut _),
+                        WM_APP_THEME_SYNC,
+                        WPARAM(if dark { 1 } else { 0 }),
+                        LPARAM(0),
+                    );
+                }
+            }
+        }
+    }
+
     fn invalidate_hud(&self) {
         #[cfg(windows)]
         {
@@ -568,6 +643,7 @@ struct WindowContext {
     last_hud_paint_sig: HudPaintSignature,
     last_rtt_poll_ms: u64,
     is_fullscreen: bool,
+    was_maximized_before_fullscreen: bool,
     saved_windowed_rect: RECT,
     buttons_held_mask: u8,
     absolute_mouse: bool,
@@ -632,6 +708,8 @@ pub fn spawn_stream_window(
         config.capture_sys_keys,
     );
     initial_hud.show_perf_hud = config.show_perf_hud;
+    initial_hud.dark_mode = config.dark_mode;
+    initial_hud.is_maximized = !is_fs;
     let hud_state = Arc::new(Mutex::new(initial_hud));
 
     #[cfg(windows)]
@@ -741,10 +819,14 @@ fn run_win32_window_loop(
         let class_name: Vec<u16> = "PrismDeskNativeStreamWindow\0".encode_utf16().collect();
         let hud_class_name: Vec<u16> = "PrismDeskNativeHudPill\0".encode_utf16().collect();
 
+        let (app_icon_big, app_icon_small) = load_app_exe_icons();
+
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(stream_wnd_proc),
             hInstance: hinstance.into(),
+            hIcon: app_icon_big,
+            hIconSm: app_icon_small,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             hbrBackground: HBRUSH(std::ptr::null_mut()),
             lpszClassName: PCWSTR(class_name.as_ptr()),
@@ -754,6 +836,7 @@ fn run_win32_window_loop(
 
         let hud_wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(hud_wnd_proc),
             hInstance: hinstance.into(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
@@ -766,7 +849,8 @@ fn run_win32_window_loop(
         let title_wide: Vec<u16> = format!("{}\0", config.title).encode_utf16().collect();
         // Omit WS_CLIPCHILDREN: the HUD is a separate owned WS_POPUP top-level window so the
         // parent HWND owns a clean DXGI Flip-Discard surface with zero GDI child conflict.
-        let style = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
+        // Omit WS_VISIBLE at creation so windowed-maximized launch opens directly maximized without flash.
+        let style = WS_OVERLAPPEDWINDOW;
 
         // Compute an aspect-accurate client rect sized for physical pixels (up to primary work area),
         // rather than clamping the outer frame to 1920x1080 which squishes client area to ~1904x1041.
@@ -896,7 +980,13 @@ fn run_win32_window_loop(
                 return;
             }
         };
-        apply_stream_window_dark_chrome(hwnd);
+        if !app_icon_big.0.is_null() {
+            let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(app_icon_big.0 as isize));
+        }
+        if !app_icon_small.0.is_null() {
+            let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_SMALL as usize), LPARAM(app_icon_small.0 as isize));
+        }
+        apply_stream_window_chrome(hwnd, config.dark_mode);
 
         let dpi_scale = crate::hud::get_window_dpi_scale(hwnd);
         let mut client_rect = RECT::default();
@@ -960,6 +1050,8 @@ fn run_win32_window_loop(
             .map(|h| HudPaintSignature::from_state(&h))
             .unwrap_or(HudPaintSignature {
                 visual: HudVisualState::Expanded,
+                is_fullscreen: false,
+                dark_mode: config.dark_mode,
                 latency_level: crate::hud::LatencyLevel::Unknown,
                 active_display_virtual: None,
                 expanded_detail: None,
@@ -984,6 +1076,7 @@ fn run_win32_window_loop(
             last_hud_paint_sig: initial_paint_sig,
             last_rtt_poll_ms: 0,
             is_fullscreen: false,
+            was_maximized_before_fullscreen: true,
             saved_windowed_rect: saved_rect,
             buttons_held_mask: 0,
             absolute_mouse: config.absolute_mouse,
@@ -1013,9 +1106,23 @@ fn run_win32_window_loop(
             StreamWindowMode::Borderless | StreamWindowMode::Fullscreen
         ) {
             toggle_borderless_fullscreen(hwnd, &mut *ctx_ptr);
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        } else {
+            // Re-run WM_NCCALCSIZE with ctx attached, then open directly in maximized windowed mode ("窗口化全屏")
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+            let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+            if let Ok(mut h) = (*ctx_ptr).hud.lock() {
+                h.is_maximized = IsZoomed(hwnd).as_bool();
+            }
         }
-
-        let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(hwnd);
         let _ = InvalidateRect(hwnd, None, false);
@@ -1043,7 +1150,12 @@ fn run_win32_window_loop(
 #[cfg(windows)]
 unsafe fn toggle_borderless_fullscreen(hwnd: HWND, ctx: &mut WindowContext) {
     if !ctx.is_fullscreen {
-        let _ = GetWindowRect(hwnd, &mut ctx.saved_windowed_rect);
+        let zoomed = IsZoomed(hwnd).as_bool();
+        ctx.was_maximized_before_fullscreen = zoomed || ctx.was_maximized_before_fullscreen;
+        if !zoomed && IsWindowVisible(hwnd).as_bool() {
+            let _ = GetWindowRect(hwnd, &mut ctx.saved_windowed_rect);
+            ctx.was_maximized_before_fullscreen = false;
+        }
         let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -1051,6 +1163,11 @@ unsafe fn toggle_borderless_fullscreen(hwnd: HWND, ctx: &mut WindowContext) {
         };
         if GetMonitorInfoW(monitor, &mut mi).as_bool() {
             let r = mi.rcMonitor;
+            ctx.is_fullscreen = true;
+            if let Ok(mut h) = ctx.hud.lock() {
+                h.is_fullscreen = true;
+                h.is_maximized = false;
+            }
             SetWindowLongPtrW(
                 hwnd,
                 GWL_STYLE,
@@ -1065,9 +1182,12 @@ unsafe fn toggle_borderless_fullscreen(hwnd: HWND, ctx: &mut WindowContext) {
                 r.bottom - r.top,
                 SWP_FRAMECHANGED,
             );
-            ctx.is_fullscreen = true;
         }
     } else {
+        ctx.is_fullscreen = false;
+        if let Ok(mut h) = ctx.hud.lock() {
+            h.is_fullscreen = false;
+        }
         SetWindowLongPtrW(
             hwnd,
             GWL_STYLE,
@@ -1083,12 +1203,14 @@ unsafe fn toggle_borderless_fullscreen(hwnd: HWND, ctx: &mut WindowContext) {
             (r.bottom - r.top).max(540),
             SWP_FRAMECHANGED,
         );
-        ctx.is_fullscreen = false;
+        if ctx.was_maximized_before_fullscreen {
+            let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+        }
+        if let Ok(mut h) = ctx.hud.lock() {
+            h.is_maximized = IsZoomed(hwnd).as_bool();
+        }
     }
 
-    if let Ok(mut h) = ctx.hud.lock() {
-        h.is_fullscreen = ctx.is_fullscreen;
-    }
     sync_hud_window(hwnd, ctx, true);
 }
 
@@ -1181,15 +1303,21 @@ unsafe fn sync_hud_window(parent: HWND, ctx: &mut WindowContext, force_geometry:
     let mut origin = POINT { x: 0, y: 0 };
     let _ = ClientToScreen(parent, &mut origin);
 
-    let screen_rect = compute_hud_screen_rect_with_displays(
-        origin.x,
-        origin.y,
-        client_w,
-        visual,
-        ctx.dpi_scale,
-        show_perf,
-        display_count,
-    );
+    let screen_rect = if ctx.is_fullscreen {
+        compute_hud_screen_rect_with_displays(
+            origin.x,
+            origin.y,
+            client_w,
+            visual,
+            ctx.dpi_scale,
+            show_perf,
+            display_count,
+        )
+    } else {
+        // Integrated Fluent titlebar docked flush above the client area (which WM_NCCALCSIZE reserves)
+        let titlebar_h = scaled_titlebar_height(ctx.dpi_scale);
+        (origin.x, origin.y - titlebar_h, client_w, titlebar_h)
+    };
     let (sx, sy, w, h) = screen_rect;
 
     let rect_changed = force_geometry
@@ -1353,16 +1481,8 @@ unsafe fn apply_shortcut(hwnd: HWND, ctx: &mut WindowContext, action: LocalShort
 
 #[cfg(windows)]
 unsafe fn update_stream_window_title(parent: HWND, ctx: &WindowContext) {
-    let badge = ctx
-        .hud
-        .lock()
-        .ok()
-        .and_then(|h| h.active_display().map(|d| d.window_title_badge()));
-    let title = match badge {
-        Some(b) => format!("{} [{}]", ctx.base_title, b),
-        None => ctx.base_title.clone(),
-    };
-    let w = to_wide_null(&title);
+    // Keep the native taskbar/Alt-Tab title clean (host name only; displays live directly in titlebar tabs)
+    let w = to_wide_null(&ctx.base_title);
     let _ = SetWindowTextW(parent, PCWSTR(w.as_ptr()));
 }
 
@@ -2346,7 +2466,18 @@ unsafe extern "system" fn hud_wnd_proc(
                 let h = rc.bottom - rc.top;
                 let now_ms = ctx.now_ms();
                 let (vis_changed, hover_changed) = if let Ok(mut state) = ctx.hud.lock() {
-                    let hovered_btn = if state.visual_state() == HudVisualState::Expanded {
+                    let hovered_btn = if !state.is_fullscreen {
+                        let tb = TitlebarLayout::compute(
+                            w,
+                            h,
+                            ctx.dpi_scale,
+                            state.host_name.chars().count(),
+                            state.displays.len(),
+                            state.can_add_virtual,
+                            state.show_perf_hud,
+                        );
+                        tb.hit_test(x, y)
+                    } else if state.visual_state() == HudVisualState::Expanded {
                         let layout = HudLayout::compute_local_scaled_with_displays(
                             w,
                             h,
@@ -2399,18 +2530,86 @@ unsafe extern "system" fn hud_wnd_proc(
         WM_SETCURSOR => {
             if !ctx_ptr.is_null() {
                 let ctx = &*ctx_ptr;
-                let use_hand = ctx
-                    .hud
-                    .lock()
-                    .map(|s| {
-                        s.visual_state() == HudVisualState::CollapsedTab
-                            || s.hovered_button.is_some()
-                    })
-                    .unwrap_or(false);
-                let cursor_id = if use_hand { IDC_HAND } else { IDC_ARROW };
+                let mut cursor_id = IDC_ARROW;
+                if !ctx.is_fullscreen {
+                    let parent = ctx.parent_hwnd;
+                    let on_top_resize = if !parent.0.is_null() && !IsZoomed(parent).as_bool() {
+                        let mut pt = POINT::default();
+                        if GetCursorPos(&mut pt).is_ok() && ScreenToClient(hwnd, &mut pt).as_bool() {
+                            pt.y >= 0 && pt.y < ((5.0 * ctx.dpi_scale).round() as i32).max(4)
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if on_top_resize {
+                        cursor_id = IDC_SIZENS;
+                    } else if ctx
+                        .hud
+                        .lock()
+                        .map(|s| s.hovered_button.is_some())
+                        .unwrap_or(false)
+                    {
+                        cursor_id = IDC_HAND;
+                    }
+                } else {
+                    let use_hand = ctx
+                        .hud
+                        .lock()
+                        .map(|s| {
+                            s.visual_state() == HudVisualState::CollapsedTab
+                                || s.hovered_button.is_some()
+                        })
+                        .unwrap_or(false);
+                    if use_hand {
+                        cursor_id = IDC_HAND;
+                    }
+                }
                 if let Ok(cur) = LoadCursorW(None, cursor_id) {
                     SetCursor(cur);
                     return LRESULT(1);
+                }
+            }
+        }
+        WM_LBUTTONDBLCLK => {
+            if !ctx_ptr.is_null() {
+                let ctx = &mut *ctx_ptr;
+                if !ctx.is_fullscreen {
+                    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let mut rc = RECT::default();
+                    let _ = GetClientRect(hwnd, &mut rc);
+                    let w = rc.right - rc.left;
+                    let h = rc.bottom - rc.top;
+                    let hit = ctx
+                        .hud
+                        .lock()
+                        .ok()
+                        .and_then(|s| {
+                            TitlebarLayout::compute(
+                                w,
+                                h,
+                                ctx.dpi_scale,
+                                s.host_name.chars().count(),
+                                s.displays.len(),
+                                s.can_add_virtual,
+                                s.show_perf_hud,
+                            )
+                            .hit_test(x, y)
+                        });
+                    if hit.is_none() {
+                        let parent = ctx.parent_hwnd;
+                        if !parent.0.is_null() {
+                            if IsZoomed(parent).as_bool() {
+                                let _ = ShowWindow(parent, SW_RESTORE);
+                            } else {
+                                let _ = ShowWindow(parent, SW_MAXIMIZE);
+                            }
+                            let _ = SetFocus(parent);
+                        }
+                    }
+                    return LRESULT(0);
                 }
             }
         }
@@ -2427,6 +2626,107 @@ unsafe extern "system" fn hud_wnd_proc(
 
                 let parent = ctx.parent_hwnd;
                 if !parent.0.is_null() {
+                    if !ctx.is_fullscreen {
+                        let (displays_snapshot, host_chars, can_add_virtual, show_perf) = ctx
+                            .hud
+                            .lock()
+                            .map(|s| {
+                                (
+                                    s.displays.clone(),
+                                    s.host_name.chars().count(),
+                                    s.can_add_virtual,
+                                    s.show_perf_hud,
+                                )
+                            })
+                            .unwrap_or_default();
+                        let tb = TitlebarLayout::compute(
+                            w,
+                            h,
+                            ctx.dpi_scale,
+                            host_chars,
+                            displays_snapshot.len(),
+                            can_add_virtual,
+                            show_perf,
+                        );
+                        if let Some(btn) = tb.hit_test(x, y) {
+                            match btn {
+                                HudButton::DisplaySlot(slot_idx) => {
+                                    let total = displays_snapshot.len();
+                                    let open_dropdown = total == 1
+                                        || total > HUD_MAX_INLINE_DISPLAYS
+                                        || displays_snapshot
+                                            .get(slot_idx)
+                                            .is_some_and(|d| d.is_active);
+                                    if open_dropdown {
+                                        let btn_rect = tb.btn_displays[slot_idx.min(HUD_MAX_INLINE_DISPLAYS - 1)];
+                                        let mut anchor = POINT { x: btn_rect.0, y: h + 2 };
+                                        let _ = ClientToScreen(hwnd, &mut anchor);
+                                        show_display_switcher_menu(
+                                            parent, hwnd, ctx, anchor.x, anchor.y,
+                                        );
+                                    } else if let Some(target_disp) = displays_snapshot.get(slot_idx) {
+                                        trigger_display_switch(parent, hwnd, ctx, target_disp);
+                                    }
+                                }
+                                HudButton::DisplayAdd => {
+                                    if let Ok(mut s) = ctx.hud.lock() {
+                                        s.set_action_feedback("新增扩展屏", false, now_ms);
+                                    }
+                                    sync_hud_window(parent, ctx, false);
+                                    request_hud_repaint(hwnd);
+                                    (ctx.callbacks.on_add_virtual_display)();
+                                }
+                                HudButton::Fullscreen => {
+                                    apply_shortcut(
+                                        parent,
+                                        ctx,
+                                        LocalShortcutAction::ToggleFullscreen,
+                                    );
+                                }
+                                HudButton::Privacy => {
+                                    trigger_privacy_toggle(parent, ctx);
+                                }
+                                HudButton::More => {
+                                    let mut anchor = POINT { x: tb.btn_more.0, y: h + 2 };
+                                    let _ = ClientToScreen(hwnd, &mut anchor);
+                                    show_hud_context_menu(parent, hwnd, ctx, anchor.x, anchor.y);
+                                }
+                                HudButton::Disconnect => {
+                                    (ctx.callbacks.log_fn)(
+                                        "通过标题栏断开按钮触发本地安全断开（不关闭远端应用）",
+                                    );
+                                    let _ = PostMessageW(parent, WM_CLOSE, WPARAM(0), LPARAM(0));
+                                }
+                                HudButton::WinMinimize => {
+                                    let _ = ShowWindow(parent, SW_MINIMIZE);
+                                }
+                                HudButton::WinMaximize => {
+                                    if IsZoomed(parent).as_bool() {
+                                        let _ = ShowWindow(parent, SW_RESTORE);
+                                    } else {
+                                        let _ = ShowWindow(parent, SW_MAXIMIZE);
+                                    }
+                                }
+                                HudButton::WinClose => {
+                                    let _ = PostMessageW(parent, WM_CLOSE, WPARAM(0), LPARAM(0));
+                                }
+                            }
+                            let _ = SetFocus(parent);
+                        } else {
+                            // Empty titlebar space -> native Win11 drag & Aero Snap (or top-edge resize)
+                            let _ = SetForegroundWindow(parent);
+                            let _ = ReleaseCapture();
+                            let top_edge = ((5.0 * ctx.dpi_scale).round() as i32).max(4);
+                            let ht = if !IsZoomed(parent).as_bool() && y < top_edge {
+                                HTTOP
+                            } else {
+                                HTCAPTION
+                            };
+                            let _ = SendMessageW(parent, WM_NCLBUTTONDOWN, WPARAM(ht as usize), LPARAM(0));
+                        }
+                        return LRESULT(0);
+                    }
+
                     let current_vis = ctx
                         .hud
                         .lock()
@@ -2473,6 +2773,9 @@ unsafe extern "system" fn hud_wnd_proc(
                                         trigger_display_switch(parent, hwnd, ctx, target_disp);
                                     }
                                 }
+                                HudButton::DisplayAdd => {
+                                    (ctx.callbacks.on_add_virtual_display)();
+                                }
                                 HudButton::Fullscreen => {
                                     apply_shortcut(
                                         parent,
@@ -2491,11 +2794,21 @@ unsafe extern "system" fn hud_wnd_proc(
                                     let _ = ClientToScreen(hwnd, &mut anchor);
                                     show_hud_context_menu(parent, hwnd, ctx, anchor.x, anchor.y);
                                 }
-                                HudButton::Disconnect => {
+                                HudButton::Disconnect | HudButton::WinClose => {
                                     (ctx.callbacks.log_fn)(
                                         "通过顶部状态栏按钮触发本地安全断开（不关闭远端应用）",
                                     );
                                     let _ = PostMessageW(parent, WM_CLOSE, WPARAM(0), LPARAM(0));
+                                }
+                                HudButton::WinMinimize => {
+                                    let _ = ShowWindow(parent, SW_MINIMIZE);
+                                }
+                                HudButton::WinMaximize => {
+                                    if IsZoomed(parent).as_bool() {
+                                        let _ = ShowWindow(parent, SW_RESTORE);
+                                    } else {
+                                        let _ = ShowWindow(parent, SW_MAXIMIZE);
+                                    }
                                 }
                             }
                         }
@@ -2560,6 +2873,42 @@ unsafe extern "system" fn stream_wnd_proc(
 
     match msg {
         WM_ERASEBKGND => return LRESULT(1),
+        WM_NCCALCSIZE => {
+            if wparam.0 != 0 && !ctx.is_fullscreen {
+                #[link(name = "user32")]
+                extern "system" {
+                    fn GetSystemMetricsForDpi(n_index: i32, dpi: u32) -> i32;
+                }
+                const SM_CXFRAME: i32 = 32;
+                const SM_CYFRAME: i32 = 33;
+                const SM_CXPADDEDBORDER: i32 = 92;
+
+                ctx.dpi_scale = crate::hud::get_window_dpi_scale(hwnd);
+                let dpi = (ctx.dpi_scale * 96.0).round() as u32;
+                let pad = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                let frame_x = GetSystemMetricsForDpi(SM_CXFRAME, dpi) + pad;
+                let frame_y = GetSystemMetricsForDpi(SM_CYFRAME, dpi) + pad;
+                let titlebar_h = scaled_titlebar_height(ctx.dpi_scale);
+
+                let rc = &mut *(lparam.0 as *mut RECT);
+                rc.left += frame_x;
+                rc.right -= frame_x;
+                rc.bottom -= frame_y;
+                if IsZoomed(hwnd).as_bool() {
+                    rc.top += frame_y + titlebar_h;
+                } else {
+                    rc.top += titlebar_h;
+                }
+                return LRESULT(0);
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        WM_NCACTIVATE => {
+            if !ctx.is_fullscreen && !IsIconic(hwnd).as_bool() {
+                return DefWindowProcW(hwnd, msg, wparam, LPARAM(-1));
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
         WM_SYSCOMMAND => {
             // Prevent bare Alt from entering Win32 modal menu bar loop (which swallows Ctrl+Alt+Shift+S)
             if (wparam.0 & 0xFFF0) == SC_KEYMENU as usize {
@@ -2587,10 +2936,16 @@ unsafe extern "system" fn stream_wnd_proc(
         WM_SIZE => {
             // SIZE_MINIMIZED == 1 -> pass (0, 0) so renderer skips Present while minimized
             let is_minimized = wparam.0 == 1;
+            let is_maximized = wparam.0 == 2 || IsZoomed(hwnd).as_bool();
             let new_w = if is_minimized { 0 } else { (lparam.0 & 0xFFFF) as u32 };
             let new_h = if is_minimized { 0 } else { ((lparam.0 >> 16) & 0xFFFF) as u32 };
             ctx.parent_minimized = is_minimized;
             ctx.dpi_scale = crate::hud::get_window_dpi_scale(hwnd);
+            if !ctx.is_fullscreen {
+                if let Ok(mut h) = ctx.hud.lock() {
+                    h.is_maximized = is_maximized;
+                }
+            }
             (ctx.callbacks.on_resize)(new_w, new_h);
             sync_hud_window(hwnd, ctx, !is_minimized);
             return LRESULT(0);
@@ -2636,6 +2991,12 @@ unsafe extern "system" fn stream_wnd_proc(
         }
         WM_APP_HUD_SYNC => {
             update_stream_window_title(hwnd, ctx);
+            sync_hud_window(hwnd, ctx, false);
+            return LRESULT(0);
+        }
+        WM_APP_THEME_SYNC => {
+            let dark = wparam.0 != 0;
+            apply_stream_window_chrome(hwnd, dark);
             sync_hud_window(hwnd, ctx, false);
             return LRESULT(0);
         }
@@ -2820,23 +3181,25 @@ unsafe extern "system" fn stream_wnd_proc(
             return LRESULT(0);
         }
         WM_MOUSEMOVE => {
-            let x = (lparam.0 & 0xFFFF) as i16 as i32;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let mut rc = RECT::default();
-            let _ = GetClientRect(hwnd, &mut rc);
-            let client_w = rc.right - rc.left;
+            if ctx.is_fullscreen {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let client_w = rc.right - rc.left;
 
-            // Check top-center hotzone for auto-hide reveal (skip hud mutex in the common collapsed case)
-            let in_hotzone = HudLayout::is_in_top_hotzone(x, y, client_w, ctx.dpi_scale);
-            if in_hotzone || ctx.last_hud_visual != HudVisualState::CollapsedTab {
-                let now_ms = ctx.now_ms();
-                let vis_changed = ctx
-                    .hud
-                    .lock()
-                    .map(|mut h| h.on_parent_mouse_move(in_hotzone, now_ms))
-                    .unwrap_or(false);
-                if vis_changed {
-                    sync_hud_window(hwnd, ctx, false);
+                // Check top-center hotzone for auto-hide reveal (skip hud mutex in the common collapsed case)
+                let in_hotzone = HudLayout::is_in_top_hotzone(x, y, client_w, ctx.dpi_scale);
+                if in_hotzone || ctx.last_hud_visual != HudVisualState::CollapsedTab {
+                    let now_ms = ctx.now_ms();
+                    let vis_changed = ctx
+                        .hud
+                        .lock()
+                        .map(|mut h| h.on_parent_mouse_move(in_hotzone, now_ms))
+                        .unwrap_or(false);
+                    if vis_changed {
+                        sync_hud_window(hwnd, ctx, false);
+                    }
                 }
             }
 
@@ -3080,6 +3443,7 @@ mod tests {
                 capture_sys_keys: false,
                 show_perf_hud: false,
                 absolute_mouse: true,
+                dark_mode: false,
                 target_monitor_hwnd: None,
             };
             let handle = spawn_stream_window(cfg, Arc::new(AtomicBool::new(false)), cbs)

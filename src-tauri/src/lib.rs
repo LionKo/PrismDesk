@@ -61,9 +61,17 @@ fn apply_win11_window_chrome(window: &tauri::WebviewWindow, dark: bool) {
 #[cfg(not(windows))]
 fn apply_win11_window_chrome(_window: &tauri::WebviewWindow, _dark: bool) {}
 
+static APP_DARK_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn current_app_dark_mode() -> bool {
+    APP_DARK_MODE.load(std::sync::atomic::Ordering::Acquire)
+}
+
 #[tauri::command]
 fn sync_window_theme(window: tauri::WebviewWindow, dark: bool) {
+    APP_DARK_MODE.store(dark, std::sync::atomic::Ordering::Release);
     apply_win11_window_chrome(&window, dark);
+    prismdesk_client::session::set_active_session_dark_mode(dark);
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

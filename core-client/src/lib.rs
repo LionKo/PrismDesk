@@ -21,7 +21,7 @@ pub mod window;
 
 pub use gamestream::{
     query_remote_privacy, set_remote_privacy, AutoPairResult, RemotePrivacyResponse,
-    RemotePrivacyUpdate,
+    RemotePrivacyUpdate, RemoteWallpaperResponse,
 };
 pub use session::{
     get_active_session_telemetry, ClientCodec, ClientTelemetrySnapshot, NativeConnectRequest,

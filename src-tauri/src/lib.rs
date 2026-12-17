@@ -273,6 +273,7 @@ pub fn run() {
             native_client::get_session_telemetry,
             native_client::get_local_display_profile,
             native_client::remote_power_action,
+            native_client::get_peer_wallpaper,
             native_client::start_native_pairing,
             native_client::get_pairing_status,
             native_client::cancel_native_pairing,

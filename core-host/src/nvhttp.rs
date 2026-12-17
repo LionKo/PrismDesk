@@ -447,6 +447,7 @@ fn http_status_text(status: u16) -> &'static str {
     match status {
         200 => "OK",
         204 => "No Content",
+        304 => "Not Modified",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
@@ -1105,6 +1106,56 @@ async fn handle_http_connection<S>(
                         .unwrap_or(1024 * 1024)
                         .min(crate::files::MAX_FILE_RANGE_CHUNK_BYTES);
                     handle_file_range_stream(&mut stream, &token, offset, len, &state, allow_keep_alive).await
+                }
+                "/prismdesk/wallpaper" if head.method == "GET" => {
+                    let client_etag = head
+                        .query
+                        .get("etag")
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let snap =
+                        tokio::task::spawn_blocking(crate::wallpaper::get_host_wallpaper_cached)
+                            .await
+                            .ok()
+                            .flatten();
+                    match snap {
+                        Some(w) if client_etag.as_deref() == Some(w.etag.as_str()) => {
+                            let headers = vec![("ETag", w.etag)];
+                            let _ = write_http_response(
+                                &mut stream,
+                                304,
+                                w.content_type,
+                                &headers,
+                                &[],
+                                false,
+                            )
+                            .await;
+                        }
+                        Some(w) => {
+                            let headers = vec![("ETag", w.etag)];
+                            let _ = write_http_response(
+                                &mut stream,
+                                200,
+                                w.content_type,
+                                &headers,
+                                &w.bytes,
+                                false,
+                            )
+                            .await;
+                        }
+                        None => {
+                            let _ = write_http_response(
+                                &mut stream,
+                                404,
+                                "application/json; charset=utf-8",
+                                &[],
+                                &json_error_bytes("Wallpaper unavailable"),
+                                false,
+                            )
+                            .await;
+                        }
+                    }
+                    false
                 }
                 _ => {
                     let _ = write_http_response(

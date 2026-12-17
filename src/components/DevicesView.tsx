@@ -18,6 +18,7 @@ interface DevicesViewProps {
   tailscaleStatus: TailscaleStatus | null;
   hostStatus: UnifiedHostStatus | null;
   selectedPeer: TailscalePeer | null;
+  selectedPeerWallpaper: string | null;
   presets: QualityPreset[];
   activeSessions: ActiveSession[];
   sessionTelemetry: StreamTelemetrySnapshot | null;
@@ -47,6 +48,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   tailscaleStatus,
   hostStatus,
   selectedPeer,
+  selectedPeerWallpaper,
   presets,
   activeSessions,
   sessionTelemetry,
@@ -82,7 +84,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
 
   if (!tailscaleStatus) {
     return (
-      <div className="flex h-full flex-col items-center justify-center text-center">
+      <div className="flex h-full min-h-[360px] flex-col items-center justify-center text-center">
         <RefreshCw className="h-5 w-5 animate-spin text-slate-400" />
         <p className="mt-3 text-xs font-medium text-slate-500 dark:text-slate-400">
           加载中…
@@ -93,7 +95,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
 
   if (!tsReady && tsReconnecting) {
     return (
-      <div className="flex h-full flex-col items-center justify-center text-center">
+      <div className="flex h-full min-h-[360px] flex-col items-center justify-center text-center">
         <RefreshCw className="h-6 w-6 animate-spin text-blue-500" />
         <h2 className="mt-3.5 text-sm font-semibold text-slate-900 dark:text-slate-100">
           正在重连
@@ -122,7 +124,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
 
   if (!tsReady) {
     return (
-      <div className="flex h-full flex-col items-center justify-center text-center">
+      <div className="flex h-full min-h-[360px] flex-col items-center justify-center text-center">
         <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-slate-900/[0.045] text-slate-500 dark:bg-white/[0.06] dark:text-slate-400">
           <LogIn className="h-5 w-5" />
         </div>
@@ -158,7 +160,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
 
   if (!selectedPeer) {
     return (
-      <div className="flex h-full flex-col items-center justify-center text-center">
+      <div className="flex h-full min-h-[360px] flex-col items-center justify-center text-center">
         <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-slate-900/[0.045] text-slate-400 dark:bg-white/[0.06] dark:text-slate-500">
           <Monitor className="h-5 w-5" />
         </div>
@@ -186,6 +188,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   return (
     <DeviceCard
       peer={selectedPeer}
+      wallpaperDataUrl={selectedPeerWallpaper}
       presets={presets}
       options={getOptionsForPeer(selectedPeer)}
       isCustomized={isPeerCustomized(selectedPeer)}

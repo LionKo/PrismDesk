@@ -15,6 +15,7 @@ import type {
   NetworkStartLoginResult,
   PairedHost,
   PairingSession,
+  PeerWallpaperResult,
   PendingPairRequest,
   PingResult,
   PreflightReport,
@@ -1683,5 +1684,22 @@ export async function syncWindowTheme(dark: boolean): Promise<void> {
     await invoke("sync_window_theme", { dark });
   } catch {
     // non-fatal on unsupported platforms
+  }
+}
+
+export async function getPeerWallpaper(
+  hostIp: string,
+  knownEtag?: string | null
+): Promise<PeerWallpaperResult | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  try {
+    return await invoke<PeerWallpaperResult | null>("get_peer_wallpaper", {
+      hostIp,
+      knownEtag: knownEtag ?? null,
+    });
+  } catch {
+    return null;
   }
 }

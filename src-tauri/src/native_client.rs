@@ -16,7 +16,7 @@ use chrono::Utc;
 use prismdesk_client::certs::{generate_pairing_pin, parse_pem_certificate, ClientIdentity};
 use prismdesk_client::gamestream::{
     normalize_remote_power_delay, validate_host, validate_remote_power_action, GameStreamClient,
-    GameStreamError, DEFAULT_REMOTE_POWER_DELAY_SECS,
+    GameStreamError, RemoteWallpaperResponse, DEFAULT_REMOTE_POWER_DELAY_SECS,
 };
 use prismdesk_client::session::{
     self, ClientCodec, NativeConnectRequest, NativeSessionInfo,
@@ -1585,6 +1585,108 @@ pub async fn remote_power_action(
     );
 
     Ok(result)
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PeerWallpaperResult {
+    pub host_ip: String,
+    pub etag: String,
+    pub not_modified: bool,
+    pub data_url: Option<String>,
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Fetches a paired remote host's current desktop/lock-screen wallpaper thumbnail.
+/// Returns `Ok(None)` quietly when the host is offline, unpaired, or runs an older version.
+#[tauri::command]
+pub async fn get_peer_wallpaper(
+    host_ip: String,
+    known_etag: Option<String>,
+) -> Result<Option<PeerWallpaperResult>, String> {
+    let Ok(target_ip) = validate_host(&host_ip) else {
+        return Ok(None);
+    };
+    let Ok(identity) = ensure_client_identity() else {
+        return Ok(None);
+    };
+    let pinned_cert = load_pinned_host_cert(&target_ip)
+        .filter(|pem| !pem.trim().is_empty() && parse_pem_certificate(pem).is_ok());
+
+    let req_ip = target_ip.clone();
+    let res = tokio::task::spawn_blocking(move || -> Option<PeerWallpaperResult> {
+        let ep = crate::network::resolve_transport_endpoint_sync(&req_ip).ok()?;
+        let _tunnel_guard = EmbeddedTunnelGuard::new(req_ip.clone(), ep.via_embedded_tunnel);
+        let client = GameStreamClient::new(
+            &ep.transport_host,
+            ep.http_port,
+            ep.https_port,
+            identity,
+            pinned_cert.as_deref(),
+        )
+        .ok()?;
+        match client.get_remote_wallpaper(known_etag.as_deref()) {
+            Ok(RemoteWallpaperResponse::NotModified { etag }) => Some(PeerWallpaperResult {
+                host_ip: req_ip,
+                etag,
+                not_modified: true,
+                data_url: None,
+            }),
+            Ok(RemoteWallpaperResponse::Image {
+                etag,
+                content_type,
+                bytes,
+            }) => {
+                if bytes.is_empty() || bytes.len() > 2 * 1024 * 1024 {
+                    return None;
+                }
+                let mime = if content_type.starts_with("image/") {
+                    content_type
+                        .split(';')
+                        .next()
+                        .unwrap_or("image/jpeg")
+                        .trim()
+                } else {
+                    "image/jpeg"
+                };
+                let b64 = encode_base64(&bytes);
+                Some(PeerWallpaperResult {
+                    host_ip: req_ip,
+                    etag,
+                    not_modified: false,
+                    data_url: Some(format!("data:{mime};base64,{b64}")),
+                })
+            }
+            Err(_) => None,
+        }
+    })
+    .await
+    .ok()
+    .flatten();
+
+    Ok(res)
 }
 
 /// Internal cleanup hook called by `tray.rs` when quitting PrismDesk cleanly.

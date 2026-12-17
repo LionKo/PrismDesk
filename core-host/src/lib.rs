@@ -26,6 +26,7 @@ pub mod stream;
 pub mod stream_crypto;
 pub mod tailscale_whois;
 pub mod vda;
+pub mod wallpaper;
 
 use crate::audio_privacy::AudioPrivacyManager;
 use crate::cert::{load_host_settings, HostIdentity, PairingManager};

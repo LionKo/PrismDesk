@@ -441,6 +441,13 @@ export interface RemotePowerResult {
   message: string;
 }
 
+export interface PeerWallpaperResult {
+  host_ip: string;
+  etag: string;
+  not_modified: boolean;
+  data_url: string | null;
+}
+
 export interface AppVersionInfo {
   product_name: string;
   version: string;

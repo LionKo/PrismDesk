@@ -44,6 +44,7 @@ import {
   getAppConfig,
   getAppVersionInfo,
   getLocalDisplayProfile,
+  getPeerWallpaper,
   getQualityPresets,
   getSessionTelemetry,
   getShortcutCheatsheet,
@@ -110,6 +111,36 @@ interface PendingPowerUndoState {
   action: "shutdown" | "reboot";
   remainingSecs: number;
   cancelling: boolean;
+}
+
+interface CachedPeerWallpaper {
+  etag: string;
+  dataUrl: string;
+}
+
+const WALLPAPER_STORAGE_KEY = "prismdesk-peer-wallpapers-v1";
+
+function loadCachedWallpapers(): Record<string, CachedPeerWallpaper> {
+  try {
+    const raw = localStorage.getItem(WALLPAPER_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, CachedPeerWallpaper>;
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveCachedWallpapers(map: Record<string, CachedPeerWallpaper>): void {
+  try {
+    const entries = Object.entries(map).slice(-8);
+    localStorage.setItem(
+      WALLPAPER_STORAGE_KEY,
+      JSON.stringify(Object.fromEntries(entries))
+    );
+  } catch {
+    // ignore storage quota errors
+  }
 }
 
 function getInitialTheme(): ThemeMode {
@@ -280,6 +311,10 @@ export function App() {
   // Navigation & Theme
   const [activeTab, setActiveTab] = useState<NavTab>("devices");
   const [selectedPeerIp, setSelectedPeerIp] = useState<string | null>(null);
+  const [peerWallpapers, setPeerWallpapers] = useState<
+    Record<string, CachedPeerWallpaper>
+  >(loadCachedWallpapers);
+  const wallpaperFetchInFlightRef = useRef<Set<string>>(new Set());
   const [settingsSubTab, setSettingsSubTab] =
     useState<SettingsSubTab>("general");
   const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
@@ -1612,8 +1647,6 @@ export function App() {
 
   const pendingPairs = hostStatus?.pending_pair_requests ?? [];
   const isDemoMode = !isTauriRuntime();
-  const hostRunning = Boolean(hostStatus?.service_running);
-  const allowRemote = appConfig?.allow_remote_control ?? hostRunning;
 
   const selectedPeer = useMemo(() => {
     const peers = mergedTailscaleStatus?.peers ?? [];
@@ -1650,170 +1683,214 @@ export function App() {
   }, [mergedTailscaleStatus, selectedPeerIp, activeSessions, hostStatus]);
 
   const effectiveSelectedPeerIp = selectedPeer?.tailscale_ip ?? null;
+  const selectedPeerOnline = Boolean(selectedPeer?.online);
+  const selectedPeerPaired = Boolean(selectedPeer?.paired);
+  const selectedPeerSupported = selectedPeer
+    ? isRemoteControlSupported(selectedPeer)
+    : false;
+
+  // Fetch remote desktop/lock-screen wallpaper quietly for the selected paired online peer
+  useEffect(() => {
+    if (
+      !effectiveSelectedPeerIp ||
+      !selectedPeerOnline ||
+      !selectedPeerPaired ||
+      !selectedPeerSupported ||
+      activeSessions.length > 0
+    ) {
+      return;
+    }
+    if (wallpaperFetchInFlightRef.current.has(effectiveSelectedPeerIp)) {
+      return;
+    }
+
+    let cancelled = false;
+    const ip = effectiveSelectedPeerIp;
+    const knownEtag = peerWallpapers[ip]?.etag ?? null;
+    wallpaperFetchInFlightRef.current.add(ip);
+
+    void getPeerWallpaper(ip, knownEtag)
+      .then((res) => {
+        if (cancelled || !res || res.not_modified || !res.data_url) return;
+        setPeerWallpapers((prev) => {
+          const next = {
+            ...prev,
+            [ip]: { etag: res.etag, dataUrl: res.data_url! },
+          };
+          saveCachedWallpapers(next);
+          return next;
+        });
+      })
+      .finally(() => {
+        wallpaperFetchInFlightRef.current.delete(ip);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    effectiveSelectedPeerIp,
+    selectedPeerOnline,
+    selectedPeerPaired,
+    selectedPeerSupported,
+    activeSessions.length,
+  ]);
+
+  const selectedPeerWallpaper = effectiveSelectedPeerIp
+    ? peerWallpapers[effectiveSelectedPeerIp]?.dataUrl ?? null
+    : null;
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[#F6F8FC] text-slate-900 dark:bg-[#0B0E15] dark:text-slate-100">
-      {/* Left Sidebar Rail */}
-      <Sidebar
+    <div
+      className="flex h-screen w-screen flex-col overflow-hidden text-slate-900 dark:text-slate-100"
+      style={{
+        background:
+          theme === "dark"
+            ? "radial-gradient(ellipse 55% 45% at 10% 0%, rgba(37, 99, 235, 0.14), transparent 70%), #10131A"
+            : "radial-gradient(ellipse 55% 45% at 10% 0%, rgba(191, 219, 254, 0.35), transparent 70%), #EEF1F6",
+      }}
+    >
+      {/* Full-Width Seamless Mica Top Header */}
+      <TitleBar
         activeTab={activeTab}
-        onSelectTab={(tab) => {
-          setActiveTab(tab);
-          if (tab === "settings") {
-            setSettingsSubTab("general");
-          }
-        }}
-        selectedPeerIp={effectiveSelectedPeerIp}
-        onSelectPeer={(peerIp) => {
-          setSelectedPeerIp(peerIp);
-          setActiveTab("devices");
-        }}
         activeSessions={activeSessions}
-        connectingIps={connectingIps}
+        sessionTelemetry={sessionTelemetry}
         tailscaleStatus={mergedTailscaleStatus}
-        hostStatus={hostStatus}
-        preflightReport={preflightReport}
         theme={theme}
+        isRefreshing={isRefreshing}
+        appVersion={versionInfo?.version ?? null}
+        isDemoMode={isDemoMode}
         onToggleTheme={() =>
           setTheme((prev) => (prev === "light" ? "dark" : "light"))
         }
-        isRefreshing={isRefreshing}
         onRefresh={refreshAll}
         onOpenTailscaleLogin={handleOpenTailscaleLogin}
-        isDemoMode={isDemoMode}
-        appVersion={versionInfo?.version ?? null}
-        availableUpdateVersion={availableUpdateVersion}
-        onOpenUpdate={handleOpenUpdateFromSidebar}
+        onFocusSession={(hostIp) => {
+          setSelectedPeerIp(hostIp);
+          setActiveTab("devices");
+        }}
       />
 
-      {/* Main Content Workspace */}
-      <main
-        className="flex min-w-0 flex-1 flex-col overflow-hidden"
-        style={{
-          background:
-            theme === "dark"
-              ? "radial-gradient(ellipse 68% 45% at 80% -10%, rgba(59, 130, 246, 0.14), transparent 70%), #0B0E15"
-              : "radial-gradient(ellipse 68% 45% at 80% -10%, rgba(59, 130, 246, 0.085), transparent 70%), #F6F8FC",
-        }}
-      >
-        <TitleBar
+      {/* Split Workspace: Left Mica Tree + Right Crisp Rounded Sheet */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        <Sidebar
           activeTab={activeTab}
-          activeSessions={activeSessions}
-          sessionTelemetry={sessionTelemetry}
-          hostRunning={hostRunning}
-          allowRemote={allowRemote}
-          togglingAllowRemote={togglingService}
-          onToggleAllowRemote={handleSetAllowRemoteControl}
-          onFocusSession={(hostIp) => {
-            setSelectedPeerIp(hostIp);
+          onSelectTab={(tab) => {
+            setActiveTab(tab);
+            if (tab === "settings") {
+              setSettingsSubTab("general");
+            }
+          }}
+          selectedPeerIp={effectiveSelectedPeerIp}
+          onSelectPeer={(peerIp) => {
+            setSelectedPeerIp(peerIp);
             setActiveTab("devices");
           }}
+          activeSessions={activeSessions}
+          connectingIps={connectingIps}
+          tailscaleStatus={mergedTailscaleStatus}
+          hostStatus={hostStatus}
+          preflightReport={preflightReport}
+          availableUpdateVersion={availableUpdateVersion}
+          onOpenUpdate={handleOpenUpdateFromSidebar}
         />
-        <div
-          className={
-            activeTab === "devices"
-              ? "flex min-h-0 flex-1 flex-col overflow-hidden px-7 pt-2 pb-7"
-              : "flex-1 overflow-y-auto px-8 py-6"
-          }
-        >
-          <div
-            className={
-              activeTab === "devices"
-                ? "mx-auto flex h-full w-full max-w-[960px] flex-col gap-4"
-                : "mx-auto max-w-[1040px] space-y-5"
-            }
-          >
-            {/* Global Incoming Pair Request Banner (non-intrusive, visible from any tab) */}
-            {pendingPairs.length > 0 && activeTab !== "host" && (
-              <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/20 bg-amber-500/[0.07] px-4 py-2.5 dark:border-amber-400/20 dark:bg-amber-500/10">
-                <div className="flex flex-wrap items-center gap-2 text-xs">
-                  <KeyRound className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
-                  <span className="font-medium text-amber-900 dark:text-amber-200">
-                    收到「{pendingPairs[0].client_name}」的配对请求
-                  </span>
-                  {pendingPairs.length > 1 && (
-                    <span className="text-[11px] text-amber-700/80 dark:text-amber-300/80">
-                      +{pendingPairs.length - 1}
+
+        {/* Right Elevated White Rounded Sheet */}
+        <main className="flex min-w-0 flex-1 flex-col overflow-hidden rounded-tl-2xl border-t border-l border-slate-900/[0.06] bg-white dark:border-white/[0.065] dark:bg-[#161A23]">
+          <div className="flex-1 overflow-y-auto px-8 py-6">
+            <div className="mx-auto max-w-[780px] space-y-5">
+              {/* Global Incoming Pair Request Banner (non-intrusive, visible from any tab) */}
+              {pendingPairs.length > 0 && activeTab !== "host" && (
+                <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/20 bg-amber-500/[0.07] px-4 py-2.5 dark:border-amber-400/20 dark:bg-amber-500/10">
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <KeyRound className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                    <span className="font-medium text-amber-900 dark:text-amber-200">
+                      收到「{pendingPairs[0].client_name}」的配对请求
                     </span>
-                  )}
+                    {pendingPairs.length > 1 && (
+                      <span className="text-[11px] text-amber-700/80 dark:text-amber-300/80">
+                        +{pendingPairs.length - 1}
+                      </span>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setReviewingPairRequest(pendingPairs[0])}
+                    className="inline-flex items-center rounded-lg bg-amber-500 px-3 py-1 text-xs font-medium text-white transition hover:bg-amber-600 dark:bg-amber-400 dark:text-slate-950 dark:hover:bg-amber-300"
+                  >
+                    审批
+                  </button>
                 </div>
+              )}
 
-                <button
-                  type="button"
-                  onClick={() => setReviewingPairRequest(pendingPairs[0])}
-                  className="inline-flex items-center rounded-lg bg-amber-500 px-3 py-1 text-xs font-medium text-white transition hover:bg-amber-600 dark:bg-amber-400 dark:text-slate-950 dark:hover:bg-amber-300"
+              {/* Dismissible Inline Connection Error Banner */}
+              {connectionError && (
+                <div
+                  role="alert"
+                  className="flex shrink-0 flex-wrap items-start justify-between gap-3 rounded-xl border border-rose-500/20 bg-rose-500/[0.06] px-4 py-3 dark:border-rose-500/25 dark:bg-rose-500/10"
                 >
-                  审批
-                </button>
-              </div>
-            )}
-
-            {/* Dismissible Inline Connection Error Banner */}
-            {connectionError && (
-              <div
-                role="alert"
-                className="flex shrink-0 flex-wrap items-start justify-between gap-3 rounded-xl border border-rose-500/20 bg-rose-500/[0.06] px-4 py-3 dark:border-rose-500/25 dark:bg-rose-500/10"
-              >
-                <div className="flex min-w-0 flex-1 items-start gap-2.5">
-                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
-                  <div className="min-w-0 space-y-0.5">
-                    <div className="text-xs font-semibold text-rose-900 dark:text-rose-200">
-                      连接「{connectionError.hostName}」失败
+                  <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="text-xs font-semibold text-rose-900 dark:text-rose-200">
+                        连接「{connectionError.hostName}」失败
+                      </div>
+                      <p className="break-words text-xs leading-relaxed text-rose-700/90 dark:text-rose-200/85">
+                        {connectionError.message}
+                      </p>
                     </div>
-                    <p className="break-words text-xs leading-relaxed text-rose-700/90 dark:text-rose-200/85">
-                      {connectionError.message}
-                    </p>
+                  </div>
+
+                  <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                    {errorPeer && errorPeer.online && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={Boolean(connectingIps[errorPeer.tailscale_ip])}
+                          onClick={() => handleConnectPeer(errorPeer)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-rose-300 bg-white px-2.5 py-1 text-xs font-medium text-rose-700 transition hover:bg-rose-50 disabled:opacity-50 dark:border-rose-500/35 dark:bg-rose-500/15 dark:text-rose-200"
+                        >
+                          <RefreshCw className="h-3 w-3" />
+                          <span>重试</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPairingPeer(errorPeer)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-white/[0.1] dark:bg-[#1E222E] dark:text-slate-200"
+                        >
+                          <KeyRound className="h-3 w-3 text-amber-500" />
+                          <span>PIN 配对</span>
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleJumpToLogs}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-white/[0.1] dark:bg-[#1E222E] dark:text-slate-200"
+                    >
+                      <FileText className="h-3 w-3 text-blue-500" />
+                      <span>日志</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConnectionError(null)}
+                      aria-label="关闭错误提示"
+                      className="rounded-lg p-1 text-rose-500 transition hover:bg-rose-100 dark:text-rose-300 dark:hover:bg-rose-500/20"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
                   </div>
                 </div>
+              )}
 
-                <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                  {errorPeer && errorPeer.online && (
-                    <>
-                      <button
-                        type="button"
-                        disabled={Boolean(connectingIps[errorPeer.tailscale_ip])}
-                        onClick={() => handleConnectPeer(errorPeer)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-rose-300 bg-white px-2.5 py-1 text-xs font-medium text-rose-700 transition hover:bg-rose-50 disabled:opacity-50 dark:border-rose-500/35 dark:bg-rose-500/15 dark:text-rose-200"
-                      >
-                        <RefreshCw className="h-3 w-3" />
-                        <span>重试</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setPairingPeer(errorPeer)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-white/[0.1] dark:bg-[#1E222E] dark:text-slate-200"
-                      >
-                        <KeyRound className="h-3 w-3 text-amber-500" />
-                        <span>PIN 配对</span>
-                      </button>
-                    </>
-                  )}
-                  <button
-                    type="button"
-                    onClick={handleJumpToLogs}
-                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-white/[0.1] dark:bg-[#1E222E] dark:text-slate-200"
-                  >
-                    <FileText className="h-3 w-3 text-blue-500" />
-                    <span>日志</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setConnectionError(null)}
-                    aria-label="关闭错误提示"
-                    className="rounded-lg p-1 text-rose-500 transition hover:bg-rose-100 dark:text-rose-300 dark:hover:bg-rose-500/20"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {/* Active Workspace View */}
-            {activeTab === "devices" && (
-              <div className="min-h-0 flex-1">
+              {/* Active Workspace View */}
+              {activeTab === "devices" && (
                 <DevicesView
                   tailscaleStatus={mergedTailscaleStatus}
                   hostStatus={hostStatus}
                   selectedPeer={selectedPeer}
+                  selectedPeerWallpaper={selectedPeerWallpaper}
                   presets={presets}
                   activeSessions={activeSessions}
                   sessionTelemetry={sessionTelemetry}
@@ -1836,8 +1913,7 @@ export function App() {
                   onOpenTailscaleLogin={handleOpenTailscaleLogin}
                   onRefresh={refreshAll}
                 />
-              </div>
-            )}
+              )}
 
             {activeTab === "host" && (
               <HostView
@@ -1932,9 +2008,10 @@ export function App() {
                 onNotify={(msg) => notify(msg, "info")}
               />
             )}
+            </div>
           </div>
-        </div>
-      </main>
+        </main>
+      </div>
 
       {/* Modals & Drawers */}
       <AdvancedSettingsDrawer

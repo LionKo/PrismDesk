@@ -155,6 +155,18 @@ pub const SUPPORTED_REMOTE_POWER_ACTIONS: &[&str] =
 pub const DEFAULT_REMOTE_POWER_DELAY_SECS: u32 = 5;
 pub const MAX_REMOTE_POWER_DELAY_SECS: u32 = 3600;
 
+#[derive(Debug, Clone)]
+pub enum RemoteWallpaperResponse {
+    NotModified {
+        etag: String,
+    },
+    Image {
+        etag: String,
+        content_type: String,
+        bytes: Vec<u8>,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemotePowerResponse {
     pub action: String,
@@ -776,6 +788,44 @@ impl GameStreamClient {
         parse_remote_power_xml(&xml, canonical, effective_delay)
     }
 
+    /// Fetches the host's current desktop/lock-screen wallpaper thumbnail over mTLS HTTPS.
+    /// Returns `NotModified` when `known_etag` matches the host's cached wallpaper hash.
+    pub fn get_remote_wallpaper(
+        &self,
+        known_etag: Option<&str>,
+    ) -> Result<RemoteWallpaperResponse, GameStreamError> {
+        let path = match known_etag.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(etag) => format!("/prismdesk/wallpaper?etag={}", url_encode(etag)),
+            None => "/prismdesk/wallpaper".to_string(),
+        };
+        let raw = self.https_get_raw(&path, Duration::from_secs(5))?;
+        if raw.status == 304 {
+            return Ok(RemoteWallpaperResponse::NotModified {
+                etag: raw
+                    .etag
+                    .or_else(|| known_etag.map(ToString::to_string))
+                    .unwrap_or_default(),
+            });
+        }
+        if !(200..300).contains(&raw.status) {
+            let msg = String::from_utf8_lossy(&raw.body)
+                .chars()
+                .take(256)
+                .collect();
+            return Err(GameStreamError::Http {
+                status: raw.status,
+                message: msg,
+            });
+        }
+        Ok(RemoteWallpaperResponse::Image {
+            etag: raw.etag.unwrap_or_default(),
+            content_type: raw
+                .content_type
+                .unwrap_or_else(|| "image/jpeg".to_string()),
+            bytes: raw.body,
+        })
+    }
+
     /// Queries current host remote privacy status via mTLS HTTPS `GET /privacy`.
     pub fn query_remote_privacy(&self) -> Result<RemotePrivacyResponse, GameStreamError> {
         self.send_privacy_request(None)
@@ -876,6 +926,18 @@ impl GameStreamClient {
     }
 
     fn https_get(&self, path: &str, timeout: Duration) -> Result<String, GameStreamError> {
+        let raw = self.https_get_raw(path, timeout)?;
+        let body = String::from_utf8_lossy(&raw.body).into_owned();
+        if !(200..300).contains(&raw.status) {
+            return Err(GameStreamError::Http {
+                status: raw.status,
+                message: body.chars().take(512).collect(),
+            });
+        }
+        Ok(body)
+    }
+
+    fn https_get_raw(&self, path: &str, timeout: Duration) -> Result<HttpBinaryResponse, GameStreamError> {
         let tcp = self.connect_tcp(self.https_port, timeout)?;
 
         let verifier = Arc::new(PinnedServerCertVerifier {
@@ -915,8 +977,15 @@ impl GameStreamClient {
             .flush()
             .map_err(|e| classify_https_io_error("HTTPS flush", e))?;
 
-        read_http_response_body(&mut tls_stream)
+        read_http_response_raw(&mut tls_stream)
     }
+}
+
+struct HttpBinaryResponse {
+    status: u16,
+    content_type: Option<String>,
+    etag: Option<String>,
+    body: Vec<u8>,
 }
 
 fn format_host_port(host: &str, port: u16) -> String {
@@ -947,6 +1016,18 @@ pub fn validate_host(raw: &str) -> Result<String, GameStreamError> {
 }
 
 fn read_http_response_body<R: Read>(reader: &mut R) -> Result<String, GameStreamError> {
+    let raw = read_http_response_raw(reader)?;
+    let body = String::from_utf8_lossy(&raw.body).into_owned();
+    if !(200..300).contains(&raw.status) {
+        return Err(GameStreamError::Http {
+            status: raw.status,
+            message: body.chars().take(512).collect(),
+        });
+    }
+    Ok(body)
+}
+
+fn read_http_response_raw<R: Read>(reader: &mut R) -> Result<HttpBinaryResponse, GameStreamError> {
     let mut raw = Vec::new();
     let mut buf = [0u8; 4096];
     let mut header_end: Option<usize> = None;
@@ -1024,6 +1105,20 @@ fn read_http_response_body<R: Read>(reader: &mut R) -> Result<String, GameStream
         .and_then(|code| code.parse::<u16>().ok())
         .unwrap_or(0);
 
+    let mut content_type = None;
+    let mut etag = None;
+    for line in headers_str.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().trim_matches('"').to_string();
+            if key == "content-type" && !val.is_empty() {
+                content_type = Some(val);
+            } else if key == "etag" && !val.is_empty() {
+                etag = Some(val);
+            }
+        }
+    }
+
     let body_bytes = match content_length {
         Some(cl) if !is_chunked => {
             let start = split + 4;
@@ -1038,15 +1133,12 @@ fn read_http_response_body<R: Read>(reader: &mut R) -> Result<String, GameStream
         body_bytes.to_vec()
     };
 
-    let body = String::from_utf8_lossy(&decoded_body).into_owned();
-    if !(200..300).contains(&status) {
-        return Err(GameStreamError::Http {
-            status,
-            message: body.chars().take(512).collect(),
-        });
-    }
-
-    Ok(body)
+    Ok(HttpBinaryResponse {
+        status,
+        content_type,
+        etag,
+        body: decoded_body,
+    })
 }
 
 fn decode_chunked_body(mut input: &[u8]) -> Vec<u8> {

@@ -562,6 +562,12 @@ unsafe extern "C" fn ar_decode_and_play(sample_data: *mut c_char, sample_len: c_
 
 unsafe extern "C" fn cl_stage_starting(stage: c_int) {
     emit_log("debug", format!("串流阶段开始: {}", ffi::stage_name(stage)));
+    let (progress, label) = crate::hud::stage_progress_and_label(stage);
+    if let Ok(active) = active_session_slot().lock() {
+        if let Some(sess) = active.as_ref() {
+            sess.window.update_connection_stage(progress, label);
+        }
+    }
 }
 
 unsafe extern "C" fn cl_stage_complete(stage: c_int) {
@@ -588,7 +594,8 @@ unsafe extern "C" fn cl_connection_started() {
     emit_log("info", "moonlight-common-c 串流通道已建立，开始原生硬解渲染");
     if let Ok(active) = active_session_slot().lock() {
         if let Some(sess) = active.as_ref() {
-            sess.window.update_status("已连接 · 等待首帧画面...");
+            sess.window
+                .update_connection_stage(0.92, "已连接 · 正在等待首帧画面…");
         }
     }
 }

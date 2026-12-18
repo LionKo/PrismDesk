@@ -18,8 +18,8 @@ use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW, GetDC,
     GetDeviceCaps, ReleaseDC, SelectObject, SetBkMode, SetTextColor, ValidateRect, AC_SRC_ALPHA,
-    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, DT_CENTER,
-    DT_LEFT, DT_SINGLELINE, DT_VCENTER, FW_MEDIUM, FW_SEMIBOLD, HDC, HFONT, LOGPIXELSX,
+    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, DT_CALCRECT,
+    DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER, FW_MEDIUM, FW_SEMIBOLD, HDC, HFONT, LOGPIXELSX,
     TRANSPARENT,
 };
 #[cfg(windows)]
@@ -657,6 +657,282 @@ impl HudState {
         let vis_changed = self.visual_state() != prev_vis;
         (vis_changed, needs_repaint || vis_changed)
     }
+
+    /// Returns a clear, human-friendly Chinese hover explanation (including keyboard shortcut and
+    /// live toggle state) for any interactive button on the windowed titlebar or fullscreen HUD pill.
+    pub fn tooltip_for_button(&self, btn: HudButton) -> String {
+        match btn {
+            HudButton::Privacy => {
+                if !self.privacy_supported {
+                    "隐私防窥 · 当前远端主机不支持".to_string()
+                } else if self.privacy_active {
+                    "关闭隐私防窥（远端已黑屏） · Ctrl+Alt+Shift+P".to_string()
+                } else {
+                    "开启隐私防窥（远端黑屏静音防偷看） · Ctrl+Alt+Shift+P".to_string()
+                }
+            }
+            HudButton::Fullscreen => {
+                if self.is_fullscreen {
+                    "退出全屏 · Ctrl+Alt+Shift+X".to_string()
+                } else {
+                    "进入全屏 · Ctrl+Alt+Shift+X".to_string()
+                }
+            }
+            HudButton::More => "更多操作（锁屏、关机、文件传输、性能面板等）".to_string(),
+            HudButton::Disconnect => {
+                "断开本次连接（仅退出串流，不关闭远端电脑） · Ctrl+Alt+Shift+Q".to_string()
+            }
+            HudButton::WinMinimize => "最小化窗口".to_string(),
+            HudButton::WinMaximize => {
+                if self.is_maximized {
+                    "还原窗口大小".to_string()
+                } else {
+                    "最大化窗口".to_string()
+                }
+            }
+            HudButton::WinClose => "关闭窗口并断开连接（不关闭远端电脑）".to_string(),
+            HudButton::DisplayAdd => "新增虚拟扩展屏".to_string(),
+            HudButton::DisplaySlot(slot_idx) => {
+                let total = self.displays.len();
+                if total > HUD_MAX_INLINE_DISPLAYS {
+                    format!("切换显示器（共 {total} 块屏） · Ctrl+Alt+Shift+N")
+                } else if let Some(d) = self.displays.get(slot_idx) {
+                    let kind = if d.is_virtual { "虚拟屏" } else { "物理屏" };
+                    if total <= 1 || d.is_active {
+                        format!(
+                            "当前：屏{} {} ({}×{}) · 点击打开显示器菜单",
+                            d.index, kind, d.width, d.height
+                        )
+                    } else {
+                        format!("切换至 屏{} {} ({}×{})", d.index, kind, d.width, d.height)
+                    }
+                } else {
+                    "切换显示器".to_string()
+                }
+            }
+        }
+    }
+}
+
+/// Hover delay (ms) before showing the first HUD/titlebar button tooltip.
+pub const HUD_TOOLTIP_DELAY_MS: u64 = 240;
+/// Duration (ms) of the smooth fade-out transition once the first video frame arrives.
+pub const LOADING_FADE_OUT_MS: u64 = 260;
+/// Logical dimensions of the centered connecting transition card.
+pub const LOADING_CARD_LOGICAL_W: i32 = 380;
+pub const LOADING_CARD_LOGICAL_H: i32 = 192;
+
+/// Pure hover-tooltip state machine for HUD & windowed titlebar icon buttons:
+/// - Waits `HUD_TOOLTIP_DELAY_MS` on initial hover to avoid flashing during quick cursor sweeps.
+/// - Switches instantaneously (0ms) when sliding across adjacent buttons while already visible.
+/// - Hides immediately on leave, click, context menu open, or HUD collapse.
+#[derive(Debug, Clone, Default)]
+pub struct HudTooltipState {
+    pending_button: Option<HudButton>,
+    pending_since_ms: u64,
+    active_button: Option<HudButton>,
+}
+
+impl HudTooltipState {
+    pub fn active_button(&self) -> Option<HudButton> {
+        self.active_button
+    }
+
+    pub fn on_hover_change(
+        &mut self,
+        hovered: Option<HudButton>,
+        menu_open: bool,
+        now_ms: u64,
+    ) -> bool {
+        if menu_open || hovered.is_none() {
+            return self.hide();
+        }
+        if hovered == self.active_button {
+            return false;
+        }
+        if self.active_button.is_some() {
+            self.active_button = hovered;
+            self.pending_button = hovered;
+            self.pending_since_ms = now_ms;
+            return true;
+        }
+        if hovered != self.pending_button {
+            self.pending_button = hovered;
+            self.pending_since_ms = now_ms;
+        }
+        false
+    }
+
+    pub fn tick(&mut self, now_ms: u64, menu_open: bool) -> bool {
+        if menu_open {
+            return self.hide();
+        }
+        if self.active_button.is_none() {
+            if let Some(btn) = self.pending_button {
+                if now_ms.saturating_sub(self.pending_since_ms) >= HUD_TOOLTIP_DELAY_MS {
+                    self.active_button = Some(btn);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn hide(&mut self) -> bool {
+        let was_active = self.active_button.is_some();
+        self.pending_button = None;
+        self.active_button = None;
+        was_active
+    }
+}
+
+/// Computes the screen-space `(x, y, width, height)` for a tooltip anchored below (or above if near
+/// the bottom edge) `anchor_screen_rect`, clamped cleanly inside `monitor_rect`.
+pub fn compute_tooltip_screen_rect(
+    anchor_screen_rect: (i32, i32, i32, i32),
+    tip_w: i32,
+    tip_h: i32,
+    monitor_rect: (i32, i32, i32, i32),
+    scale: f32,
+) -> (i32, i32, i32, i32) {
+    let s = scale.clamp(1.0, 2.5);
+    let margin = scale_px(8, s);
+    let gap = scale_px(6, s);
+    let ideal_x = (anchor_screen_rect.0 + anchor_screen_rect.2 - tip_w) / 2;
+    let min_x = monitor_rect.0 + margin;
+    let max_x = (monitor_rect.2 - margin - tip_w).max(min_x);
+    let x = ideal_x.clamp(min_x, max_x);
+
+    let below_y = anchor_screen_rect.3 + gap;
+    let y = if below_y + tip_h <= monitor_rect.3 - margin {
+        below_y
+    } else {
+        (anchor_screen_rect.1 - tip_h - gap).max(monitor_rect.1 + margin)
+    };
+    (x, y, tip_w.max(16), tip_h.max(16))
+}
+
+/// Lifecycle phase of the native connecting transition overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadingPhase {
+    Connecting,
+    FadingOut { started_at_ms: u64 },
+    Finished,
+}
+
+/// Pure, unit-testable state machine for the connecting transition animation overlay.
+#[derive(Debug, Clone)]
+pub struct ConnectingOverlayState {
+    pub host_name: String,
+    pub status_text: String,
+    pub target_progress: f32,
+    pub display_progress: f32,
+    pub phase: LoadingPhase,
+}
+
+impl ConnectingOverlayState {
+    pub fn new(host_name: impl Into<String>) -> Self {
+        Self {
+            host_name: host_name.into(),
+            status_text: "正在建立加密串流会话…".to_string(),
+            target_progress: 0.14,
+            display_progress: 0.08,
+            phase: LoadingPhase::Connecting,
+        }
+    }
+
+    pub fn set_stage(&mut self, progress: f32, status: impl Into<String>) {
+        if self.phase != LoadingPhase::Connecting {
+            return;
+        }
+        let s = status.into();
+        if !s.trim().is_empty() {
+            self.status_text = s;
+        }
+        self.target_progress = self.target_progress.max(progress.clamp(0.08, 0.95));
+    }
+
+    pub fn begin_fade_out(&mut self, now_ms: u64) {
+        if self.phase == LoadingPhase::Connecting {
+            self.phase = LoadingPhase::FadingOut {
+                started_at_ms: now_ms,
+            };
+            self.target_progress = 1.0;
+            self.display_progress = 1.0;
+            self.status_text = "画面已就绪".to_string();
+        }
+    }
+
+    /// Advances smooth progress interpolation & fade-out alpha.
+    /// Returns `(constant_alpha_0_to_255, is_finished)`.
+    pub fn tick(&mut self, now_ms: u64) -> (u8, bool) {
+        match self.phase {
+            LoadingPhase::Connecting => {
+                let delta = self.target_progress - self.display_progress;
+                if delta > 0.002 {
+                    self.display_progress += (delta * 0.16).max(0.004);
+                    if self.display_progress > self.target_progress {
+                        self.display_progress = self.target_progress;
+                    }
+                } else {
+                    let soft_cap = (self.target_progress + 0.05).min(0.95);
+                    if self.display_progress < soft_cap {
+                        self.display_progress = (self.display_progress + 0.0012).min(soft_cap);
+                    }
+                }
+                (255, false)
+            }
+            LoadingPhase::FadingOut { started_at_ms } => {
+                let elapsed = now_ms.saturating_sub(started_at_ms);
+                if elapsed >= LOADING_FADE_OUT_MS {
+                    self.phase = LoadingPhase::Finished;
+                    (0, true)
+                } else {
+                    let t = (elapsed as f32 / LOADING_FADE_OUT_MS as f32).clamp(0.0, 1.0);
+                    let inv = 1.0 - t;
+                    let alpha = (255.0 * inv * inv).round().clamp(0.0, 255.0) as u8;
+                    (alpha, false)
+                }
+            }
+            LoadingPhase::Finished => (0, true),
+        }
+    }
+}
+
+/// Maps `moonlight-common-c` `STAGE_*` numeric IDs to friendly Chinese status copy and progress.
+pub fn stage_progress_and_label(stage: i32) -> (f32, &'static str) {
+    match stage {
+        1 | 2 => (0.18, "正在初始化安全连接…"),
+        3 => (0.28, "正在初始化音频通道…"),
+        4 => (0.42, "正在协商串流参数 (RTSP)…"),
+        5 => (0.52, "正在建立控制通道…"),
+        6 => (0.64, "正在初始化硬件视频解码器…"),
+        7 => (0.72, "正在建立键鼠输入通道…"),
+        8..=11 => (0.82, "正在启动音视频串流…"),
+        _ => (0.20, "正在建立加密串流会话…"),
+    }
+}
+
+/// Computes the centered screen-space `(x, y, width, height)` for the connecting overlay card
+/// strictly inside the streaming window's client area.
+pub fn compute_loading_overlay_screen_rect(
+    client_origin_x: i32,
+    client_origin_y: i32,
+    client_width: i32,
+    client_height: i32,
+    scale: f32,
+) -> (i32, i32, i32, i32) {
+    let s = scale.clamp(1.0, 2.5);
+    let pad = scale_px(24, s);
+    let w = scale_px(LOADING_CARD_LOGICAL_W, s)
+        .min((client_width - pad).max(scale_px(220, s)))
+        .max(120);
+    let h = scale_px(LOADING_CARD_LOGICAL_H, s)
+        .min((client_height - pad).max(scale_px(136, s)))
+        .max(96);
+    let x = client_origin_x + (client_width - w) / 2;
+    let y = client_origin_y + (client_height - h) / 2;
+    (x, y, w, h)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -902,6 +1178,17 @@ impl HudLayout {
             None
         }
     }
+
+    pub fn button_rect(&self, btn: HudButton) -> Option<(i32, i32, i32, i32)> {
+        match btn {
+            HudButton::DisplaySlot(i) if i < self.display_btn_count => Some(self.btn_displays[i]),
+            HudButton::Fullscreen => Some(self.btn_fullscreen),
+            HudButton::Privacy => Some(self.btn_privacy),
+            HudButton::More => Some(self.btn_more),
+            HudButton::Disconnect => Some(self.btn_disconnect),
+            _ => None,
+        }
+    }
 }
 
 fn point_in_rect(x: i32, y: i32, r: (i32, i32, i32, i32)) -> bool {
@@ -1084,6 +1371,21 @@ impl TitlebarLayout {
                 }
             }
             None
+        }
+    }
+
+    pub fn button_rect(&self, btn: HudButton) -> Option<(i32, i32, i32, i32)> {
+        match btn {
+            HudButton::DisplaySlot(i) if i < self.display_btn_count => Some(self.btn_displays[i]),
+            HudButton::DisplayAdd => self.btn_display_add,
+            HudButton::Privacy => Some(self.btn_privacy),
+            HudButton::Fullscreen => Some(self.btn_fullscreen),
+            HudButton::More => Some(self.btn_more),
+            HudButton::Disconnect => Some(self.btn_disconnect),
+            HudButton::WinMinimize => Some(self.btn_win_min),
+            HudButton::WinMaximize => Some(self.btn_win_max),
+            HudButton::WinClose => Some(self.btn_win_close),
+            _ => None,
         }
     }
 }
@@ -1437,6 +1739,79 @@ impl AaCanvas {
                 }
             }
         }
+    }
+
+    /// Soft radial ambient glow centered at `(cx, cy)` with smooth cubic falloff.
+    fn draw_radial_glow(&mut self, cx: f32, cy: f32, radius: f32, col: Rgba) {
+        let min_x = ((cx - radius).floor() as i32).max(0);
+        let max_x = ((cx + radius).ceil() as i32).min(self.w - 1);
+        let min_y = ((cy - radius).floor() as i32).max(0);
+        let max_y = ((cy + radius).ceil() as i32).min(self.h - 1);
+        let inv_r = 1.0 / radius.max(1.0);
+        for y in min_y..=max_y {
+            let dy = (y as f32 + 0.5) - cy;
+            for x in min_x..=max_x {
+                let dx = (x as f32 + 0.5) - cx;
+                let t = 1.0 - (dx * dx + dy * dy).sqrt() * inv_r;
+                if t > 0.0 {
+                    let c = Rgba {
+                        a: col.a * t * t * t,
+                        ..col
+                    };
+                    self.blend_pixel(x, y, c, 1.0);
+                }
+            }
+        }
+    }
+
+    /// Smooth anti-aliased orbital comet spinner ring for the connecting transition card.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_orbital_spinner(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        stroke_w: f32,
+        head_angle: f32,
+        sweep_rad: f32,
+        track_col: Rgba,
+        tail_col: Rgba,
+        head_col: Rgba,
+    ) {
+        let half_w = (stroke_w * 0.5).max(0.5);
+        let outer = radius + half_w + 3.0;
+        let min_x = (cx - outer).floor().max(0.0) as i32;
+        let max_x = (cx + outer).ceil().min((self.w - 1) as f32) as i32;
+        let min_y = (cy - outer).floor().max(0.0) as i32;
+        let max_y = (cy + outer).ceil().min((self.h - 1) as f32) as i32;
+        let tau = std::f32::consts::TAU;
+
+        for y in min_y..=max_y {
+            let dy = (y as f32 + 0.5) - cy;
+            for x in min_x..=max_x {
+                let dx = (x as f32 + 0.5) - cx;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let ring_d = (dist - radius).abs() - half_w;
+                let cov = (0.5 - ring_d).clamp(0.0, 1.0);
+                if cov <= 0.0 {
+                    continue;
+                }
+                self.blend_pixel(x, y, track_col, cov);
+
+                let ang = dy.atan2(dx);
+                let behind = (head_angle - ang).rem_euclid(tau);
+                if behind <= sweep_rad {
+                    let u = 1.0 - (behind / sweep_rad).clamp(0.0, 1.0);
+                    let fade = u * u;
+                    let mut c = tail_col.lerp(head_col, u);
+                    c.a *= fade;
+                    self.blend_pixel(x, y, c, cov);
+                }
+            }
+        }
+        let hx = cx + radius * head_angle.cos();
+        let hy = cy + radius * head_angle.sin();
+        self.draw_glow_dot(hx, hy, half_w * 1.15, head_col);
     }
 
     fn draw_icon_prism(&mut self, r: (i32, i32, i32, i32)) {
@@ -2785,6 +3160,598 @@ unsafe fn paint_expanded_pill_aa(
     let _ = DeleteObject(btn_font);
 }
 
+/// Measures the exact pixel dimensions `(width, height)` needed for the Fluent hover tooltip pill
+/// containing `text` at the given DPI `scale`.
+#[cfg(windows)]
+pub unsafe fn measure_tooltip_size(text: &str, scale: f32) -> (i32, i32) {
+    let s = scale.clamp(1.0, 2.5);
+    let pad_x = scale_px(11, s);
+    let pad_y = scale_px(6, s);
+    let shadow_pad = scale_px(3, s);
+
+    let screen_dc = GetDC(HWND(std::ptr::null_mut()));
+    if screen_dc.is_invalid() {
+        let est_w = scale_px((text.chars().count() as i32) * 11 + 24, s);
+        return (est_w.max(scale_px(64, s)), scale_px(28, s) + shadow_pad * 2);
+    }
+    let font_name: Vec<u16> = "Microsoft YaHei UI\0".encode_utf16().collect();
+    let font = CreateFontW(
+        -scale_px(11, s),
+        0,
+        0,
+        0,
+        FW_MEDIUM.0 as i32,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        4,
+        0,
+        windows::core::PCWSTR(font_name.as_ptr()),
+    );
+    let old = SelectObject(screen_dc, font);
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    let mut rc = RECT::default();
+    DrawTextW(screen_dc, &mut wide, &mut rc, DT_CALCRECT | DT_SINGLELINE);
+    SelectObject(screen_dc, old);
+    let _ = DeleteObject(font);
+    let _ = ReleaseDC(HWND(std::ptr::null_mut()), screen_dc);
+
+    let tw = (rc.right - rc.left).max(scale_px(24, s));
+    let th = (rc.bottom - rc.top).max(scale_px(14, s));
+    (tw + pad_x * 2 + shadow_pad * 2, th + pad_y * 2 + shadow_pad * 2)
+}
+
+/// Paints the anti-aliased Fluent hover tooltip popup via `UpdateLayeredWindow`.
+#[cfg(windows)]
+pub unsafe fn paint_tooltip_window(
+    hwnd: HWND,
+    text: &str,
+    dark_mode: bool,
+    scale: f32,
+    screen_x: i32,
+    screen_y: i32,
+    w: i32,
+    h: i32,
+) {
+    if hwnd.0.is_null() || w <= 0 || h <= 0 || text.is_empty() {
+        return;
+    }
+    let _ = ValidateRect(hwnd, None);
+    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if (ex & (WS_EX_LAYERED.0 as isize)) == 0 {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | (WS_EX_LAYERED.0 as isize));
+    }
+
+    let s = scale.clamp(1.0, 2.5);
+    let shadow_pad = scale_px(3, s) as f32;
+    let rad = scale_px(7, s) as f32;
+    let mut canvas = AaCanvas::new(w, h);
+
+    // Subtle soft drop shadow behind the tooltip card
+    let shadow_col = if dark_mode {
+        Rgba::new(0, 0, 0, 0.32)
+    } else {
+        Rgba::new(15, 23, 42, 0.14)
+    };
+    canvas.fill_and_stroke_round_rect(
+        shadow_pad,
+        shadow_pad + 1.5 * s,
+        w as f32 - shadow_pad,
+        h as f32 - shadow_pad + 1.5 * s,
+        rad + 1.0,
+        shadow_col,
+        shadow_col,
+        None,
+        None,
+        0.0,
+    );
+
+    let (fill_top, fill_bot, bdr_top, bdr_bot, text_col) = if dark_mode {
+        (
+            Rgba::new(30, 36, 49, 0.97),
+            Rgba::new(23, 28, 39, 0.98),
+            Some(Rgba::new(255, 255, 255, 0.16)),
+            Some(Rgba::new(255, 255, 255, 0.09)),
+            Rgba::new(241, 245, 249, 0.98),
+        )
+    } else {
+        (
+            Rgba::new(255, 255, 255, 0.98),
+            Rgba::new(248, 250, 252, 0.99),
+            Some(Rgba::new(15, 23, 42, 0.13)),
+            Some(Rgba::new(15, 23, 42, 0.16)),
+            Rgba::new(20, 24, 31, 0.96),
+        )
+    };
+    canvas.fill_and_stroke_round_rect(
+        shadow_pad,
+        shadow_pad,
+        w as f32 - shadow_pad,
+        h as f32 - shadow_pad,
+        rad,
+        fill_top,
+        fill_bot,
+        bdr_top,
+        bdr_bot,
+        1.0,
+    );
+
+    let screen_dc = GetDC(HWND(std::ptr::null_mut()));
+    if screen_dc.is_invalid() {
+        return;
+    }
+    let mem_dc = CreateCompatibleDC(screen_dc);
+    let mask_dc = CreateCompatibleDC(screen_dc);
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut out_bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+    let out_bmp = CreateDIBSection(
+        screen_dc,
+        &bmi,
+        DIB_RGB_COLORS,
+        &mut out_bits_ptr,
+        None,
+        0,
+    );
+    let mut mask_bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+    let mask_bmp = CreateDIBSection(
+        screen_dc,
+        &bmi,
+        DIB_RGB_COLORS,
+        &mut mask_bits_ptr,
+        None,
+        0,
+    );
+
+    if let (Ok(out_bmp), Ok(mask_bmp)) = (out_bmp, mask_bmp) {
+        if !mem_dc.is_invalid()
+            && !mask_dc.is_invalid()
+            && !out_bits_ptr.is_null()
+            && !mask_bits_ptr.is_null()
+        {
+            let old_out = SelectObject(mem_dc, out_bmp);
+            let old_mask = SelectObject(mask_dc, mask_bmp);
+
+            let font_name: Vec<u16> = "Microsoft YaHei UI\0".encode_utf16().collect();
+            let font = CreateFontW(
+                -scale_px(11, s),
+                0,
+                0,
+                0,
+                FW_MEDIUM.0 as i32,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                4,
+                0,
+                windows::core::PCWSTR(font_name.as_ptr()),
+            );
+            let inset = shadow_pad.round() as i32;
+            let text_rc = RECT {
+                left: inset,
+                top: inset,
+                right: w - inset,
+                bottom: h - inset,
+            };
+            draw_aa_text(
+                &mut canvas,
+                mask_dc,
+                mask_bits_ptr as *mut u32,
+                w,
+                h,
+                font,
+                text,
+                text_rc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                text_col,
+            );
+            let _ = DeleteObject(font);
+
+            std::ptr::copy_nonoverlapping(
+                canvas.pixels.as_ptr(),
+                out_bits_ptr as *mut u32,
+                canvas.pixels.len(),
+            );
+
+            let pt_dst = POINT {
+                x: screen_x,
+                y: screen_y,
+            };
+            let pt_src = POINT { x: 0, y: 0 };
+            let sz = SIZE { cx: w, cy: h };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let _ = UpdateLayeredWindow(
+                hwnd,
+                screen_dc,
+                Some(&pt_dst),
+                Some(&sz),
+                mem_dc,
+                Some(&pt_src),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+
+            SelectObject(mem_dc, old_out);
+            SelectObject(mask_dc, old_mask);
+        }
+        let _ = DeleteObject(out_bmp);
+        let _ = DeleteObject(mask_bmp);
+    }
+
+    if !mask_dc.is_invalid() {
+        let _ = DeleteDC(mask_dc);
+    }
+    if !mem_dc.is_invalid() {
+        let _ = DeleteDC(mem_dc);
+    }
+    let _ = ReleaseDC(HWND(std::ptr::null_mut()), screen_dc);
+}
+
+/// Paints the anti-aliased connecting transition overlay (animated luminous orbital ring +
+/// PrismDesk crystal emblem + live connection stage + animated progress track) via
+/// `UpdateLayeredWindow`, compositing cleanly above the DXGI Flip-Discard swapchain and
+/// fading out smoothly via `constant_alpha` once the first video frame arrives.
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn paint_connecting_overlay_window(
+    hwnd: HWND,
+    state: &ConnectingOverlayState,
+    now_ms: u64,
+    constant_alpha: u8,
+    scale: f32,
+    screen_x: i32,
+    screen_y: i32,
+    w: i32,
+    h: i32,
+) {
+    if hwnd.0.is_null() || w <= 0 || h <= 0 {
+        return;
+    }
+    let _ = ValidateRect(hwnd, None);
+    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if (ex & (WS_EX_LAYERED.0 as isize)) == 0 {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | (WS_EX_LAYERED.0 as isize));
+    }
+
+    let s = scale.clamp(1.0, 2.5);
+    let mut canvas = AaCanvas::new(w, h);
+    let rad = scale_px(16, s) as f32;
+
+    // Elevated obsidian glass card harmonizing with the #0B0E14 DXGI backdrop and fading cleanly over live video
+    canvas.fill_and_stroke_round_rect(
+        0.5,
+        0.5,
+        w as f32 - 0.5,
+        h as f32 - 0.5,
+        rad,
+        Rgba::new(22, 28, 41, 0.94),
+        Rgba::new(15, 19, 29, 0.96),
+        Some(Rgba::new(148, 163, 184, 0.20)),
+        Some(Rgba::new(148, 163, 184, 0.08)),
+        1.0,
+    );
+
+    let cx = w as f32 * 0.5;
+    let orb_cy = scale_px(54, s) as f32;
+    let time_s = (now_ms as f32) * 0.001;
+    let breathe = 0.5 + 0.5 * (time_s * 2.6).sin();
+
+    // Soft breathing cobalt-cyan ambient aura behind the brand emblem
+    canvas.draw_radial_glow(
+        cx,
+        orb_cy,
+        44.0 * s,
+        Rgba::new(56, 189, 248, 0.14 + 0.08 * breathe),
+    );
+
+    // Smooth rotating orbital comet ring
+    let head_angle = (time_s * 3.8).rem_euclid(std::f32::consts::TAU) - std::f32::consts::FRAC_PI_2;
+    let sweep = 3.55f32 + 0.35 * (time_s * 1.9).sin();
+    canvas.draw_orbital_spinner(
+        cx,
+        orb_cy,
+        24.5 * s,
+        (2.4 * s).clamp(2.0, 4.5),
+        head_angle,
+        sweep,
+        Rgba::new(148, 163, 184, 0.14),
+        Rgba::new(59, 130, 246, 0.30),
+        Rgba::new(96, 205, 255, 0.98),
+    );
+
+    // Centered PrismDesk crystal emblem inside the orbital ring
+    let icon_sz = scale_px(28, s);
+    let icon_x0 = (cx - (icon_sz as f32) * 0.5).round() as i32;
+    let icon_y0 = (orb_cy - (icon_sz as f32) * 0.5).round() as i32;
+    canvas.draw_icon_prism((icon_x0, icon_y0, icon_x0 + icon_sz, icon_y0 + icon_sz));
+
+    // Animated sleek progress track + traveling light sheen
+    let bar_w = (scale_px(224, s).min(w - scale_px(56, s))).max(scale_px(100, s)) as f32;
+    let bar_h = (4.0 * s).clamp(3.0, 8.0);
+    let bar_x0 = cx - bar_w * 0.5;
+    let bar_y0 = (h - scale_px(44, s)) as f32;
+    let bar_r = bar_h * 0.5;
+    canvas.fill_and_stroke_round_rect(
+        bar_x0,
+        bar_y0,
+        bar_x0 + bar_w,
+        bar_y0 + bar_h,
+        bar_r,
+        Rgba::new(255, 255, 255, 0.09),
+        Rgba::new(255, 255, 255, 0.09),
+        None,
+        None,
+        0.0,
+    );
+
+    let fill_w = (bar_w * state.display_progress.clamp(0.06, 1.0)).max(bar_h * 2.0);
+    canvas.fill_and_stroke_round_rect(
+        bar_x0,
+        bar_y0,
+        bar_x0 + fill_w,
+        bar_y0 + bar_h,
+        bar_r,
+        Rgba::new(59, 130, 246, 0.95),
+        Rgba::new(56, 189, 248, 0.98),
+        None,
+        None,
+        0.0,
+    );
+
+    // Subtle traveling shimmer highlight inside the filled progress bar
+    if state.phase == LoadingPhase::Connecting && fill_w > 18.0 * s {
+        let shimmer_phase = (time_s * 0.95).fract();
+        let sh_w = (36.0 * s).min(fill_w * 0.55);
+        let sh_cx = bar_x0 + shimmer_phase * fill_w;
+        let sh_x0 = (sh_cx - sh_w * 0.5).max(bar_x0);
+        let sh_x1 = (sh_cx + sh_w * 0.5).min(bar_x0 + fill_w);
+        if sh_x1 > sh_x0 + 2.0 {
+            canvas.fill_and_stroke_round_rect(
+                sh_x0,
+                bar_y0,
+                sh_x1,
+                bar_y0 + bar_h,
+                bar_r,
+                Rgba::new(224, 242, 254, 0.55),
+                Rgba::new(186, 230, 253, 0.45),
+                None,
+                None,
+                0.0,
+            );
+        }
+    }
+
+    let screen_dc = GetDC(HWND(std::ptr::null_mut()));
+    if screen_dc.is_invalid() {
+        return;
+    }
+    let mem_dc = CreateCompatibleDC(screen_dc);
+    let mask_dc = CreateCompatibleDC(screen_dc);
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut out_bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+    let out_bmp = CreateDIBSection(
+        screen_dc,
+        &bmi,
+        DIB_RGB_COLORS,
+        &mut out_bits_ptr,
+        None,
+        0,
+    );
+    let mut mask_bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+    let mask_bmp = CreateDIBSection(
+        screen_dc,
+        &bmi,
+        DIB_RGB_COLORS,
+        &mut mask_bits_ptr,
+        None,
+        0,
+    );
+
+    if let (Ok(out_bmp), Ok(mask_bmp)) = (out_bmp, mask_bmp) {
+        if !mem_dc.is_invalid()
+            && !mask_dc.is_invalid()
+            && !out_bits_ptr.is_null()
+            && !mask_bits_ptr.is_null()
+        {
+            let old_out = SelectObject(mem_dc, out_bmp);
+            let old_mask = SelectObject(mask_dc, mask_bmp);
+
+            let font_name: Vec<u16> = "Microsoft YaHei UI\0".encode_utf16().collect();
+            let title_font = CreateFontW(
+                -scale_px(15, s),
+                0,
+                0,
+                0,
+                FW_SEMIBOLD.0 as i32,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                4,
+                0,
+                windows::core::PCWSTR(font_name.as_ptr()),
+            );
+            let sub_font = CreateFontW(
+                -scale_px(12, s),
+                0,
+                0,
+                0,
+                FW_MEDIUM.0 as i32,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                4,
+                0,
+                windows::core::PCWSTR(font_name.as_ptr()),
+            );
+            let hint_font = CreateFontW(
+                -scale_px(10, s),
+                0,
+                0,
+                0,
+                FW_MEDIUM.0 as i32,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                4,
+                0,
+                windows::core::PCWSTR(font_name.as_ptr()),
+            );
+
+            let pad_x = scale_px(20, s);
+            let title_text = if state.host_name.trim().is_empty() {
+                "PrismDesk"
+            } else {
+                state.host_name.as_str()
+            };
+            let title_rc = RECT {
+                left: pad_x,
+                top: scale_px(90, s),
+                right: w - pad_x,
+                bottom: scale_px(114, s),
+            };
+            draw_aa_text(
+                &mut canvas,
+                mask_dc,
+                mask_bits_ptr as *mut u32,
+                w,
+                h,
+                title_font,
+                title_text,
+                title_rc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                Rgba::new(248, 250, 252, 0.98),
+            );
+
+            let sub_rc = RECT {
+                left: pad_x,
+                top: scale_px(115, s),
+                right: w - pad_x,
+                bottom: scale_px(138, s),
+            };
+            draw_aa_text(
+                &mut canvas,
+                mask_dc,
+                mask_bits_ptr as *mut u32,
+                w,
+                h,
+                sub_font,
+                &state.status_text,
+                sub_rc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                Rgba::new(148, 163, 184, 0.96),
+            );
+
+            let hint_rc = RECT {
+                left: pad_x,
+                top: h - scale_px(32, s),
+                right: w - pad_x,
+                bottom: h - scale_px(12, s),
+            };
+            draw_aa_text(
+                &mut canvas,
+                mask_dc,
+                mask_bits_ptr as *mut u32,
+                w,
+                h,
+                hint_font,
+                "Ctrl+Alt+Shift+Q 可随时安全断开",
+                hint_rc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                Rgba::new(100, 116, 139, 0.86),
+            );
+
+            let _ = DeleteObject(title_font);
+            let _ = DeleteObject(sub_font);
+            let _ = DeleteObject(hint_font);
+
+            std::ptr::copy_nonoverlapping(
+                canvas.pixels.as_ptr(),
+                out_bits_ptr as *mut u32,
+                canvas.pixels.len(),
+            );
+
+            let pt_dst = POINT {
+                x: screen_x,
+                y: screen_y,
+            };
+            let pt_src = POINT { x: 0, y: 0 };
+            let sz = SIZE { cx: w, cy: h };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: constant_alpha,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let _ = UpdateLayeredWindow(
+                hwnd,
+                screen_dc,
+                Some(&pt_dst),
+                Some(&sz),
+                mem_dc,
+                Some(&pt_src),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+
+            SelectObject(mem_dc, old_out);
+            SelectObject(mask_dc, old_mask);
+        }
+        let _ = DeleteObject(out_bmp);
+        let _ = DeleteObject(mask_bmp);
+    }
+
+    if !mask_dc.is_invalid() {
+        let _ = DeleteDC(mask_dc);
+    }
+    if !mem_dc.is_invalid() {
+        let _ = DeleteDC(mem_dc);
+    }
+    let _ = ReleaseDC(HWND(std::ptr::null_mut()), screen_dc);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3150,5 +4117,139 @@ mod tests {
         check(tb.btn_win_close, HudButton::WinClose);
         // Empty draggable caption gap returns None
         assert_eq!(tb.hit_test(600, TITLEBAR_HEIGHT / 2), None);
+
+        // button_rect matches every hit-testable button
+        assert_eq!(tb.button_rect(HudButton::Privacy), Some(tb.btn_privacy));
+        assert_eq!(tb.button_rect(HudButton::Fullscreen), Some(tb.btn_fullscreen));
+        assert_eq!(tb.button_rect(HudButton::More), Some(tb.btn_more));
+        assert_eq!(tb.button_rect(HudButton::Disconnect), Some(tb.btn_disconnect));
+        assert_eq!(tb.button_rect(HudButton::WinMinimize), Some(tb.btn_win_min));
+        assert_eq!(tb.button_rect(HudButton::WinMaximize), Some(tb.btn_win_max));
+        assert_eq!(tb.button_rect(HudButton::WinClose), Some(tb.btn_win_close));
+        assert_eq!(tb.button_rect(HudButton::DisplayAdd), tb.btn_display_add);
+    }
+
+    #[test]
+    fn tooltip_copy_state_machine_and_screen_clamping_work_for_all_buttons() {
+        let mut state = sample_state();
+        state.is_fullscreen = false;
+        state.is_maximized = true;
+        state.set_displays(vec![
+            HudDisplayItem {
+                index: 1,
+                output_name: r"\\.\DISPLAY1".to_string(),
+                monitor_name: "Primary".to_string(),
+                width: 2560,
+                height: 1440,
+                left: 0,
+                top: 0,
+                is_virtual: true,
+                is_primary: true,
+                is_active: true,
+                is_removable_virtual: false,
+            },
+            HudDisplayItem {
+                index: 2,
+                output_name: r"\\.\DISPLAY2".to_string(),
+                monitor_name: "Side".to_string(),
+                width: 1920,
+                height: 1080,
+                left: 2560,
+                top: 0,
+                is_virtual: false,
+                is_primary: false,
+                is_active: false,
+                is_removable_virtual: false,
+            },
+        ]);
+
+        assert!(state.tooltip_for_button(HudButton::Privacy).contains("隐私防窥"));
+        assert!(state.tooltip_for_button(HudButton::Fullscreen).contains("进入全屏"));
+        assert!(state.tooltip_for_button(HudButton::More).contains("更多操作"));
+        assert!(state
+            .tooltip_for_button(HudButton::Disconnect)
+            .contains("不关闭远端电脑"));
+        assert!(state.tooltip_for_button(HudButton::WinMinimize).contains("最小化"));
+        assert!(state.tooltip_for_button(HudButton::WinMaximize).contains("还原"));
+        assert!(state.tooltip_for_button(HudButton::WinClose).contains("关闭窗口"));
+        assert!(state.tooltip_for_button(HudButton::DisplayAdd).contains("虚拟扩展屏"));
+        assert!(state.tooltip_for_button(HudButton::DisplaySlot(0)).contains("当前"));
+        assert!(state.tooltip_for_button(HudButton::DisplaySlot(1)).contains("切换至"));
+
+        state.privacy_active = true;
+        assert!(state.tooltip_for_button(HudButton::Privacy).contains("关闭隐私防窥"));
+        state.privacy_supported = false;
+        assert!(state.tooltip_for_button(HudButton::Privacy).contains("不支持"));
+        state.is_fullscreen = true;
+        assert!(state.tooltip_for_button(HudButton::Fullscreen).contains("退出全屏"));
+
+        // Hover delay + instant adjacent button switching + hide on leave/menu
+        let mut tip = HudTooltipState::default();
+        assert!(!tip.on_hover_change(Some(HudButton::Privacy), false, 1_000));
+        assert_eq!(tip.active_button(), None);
+        assert!(!tip.tick(1_000 + HUD_TOOLTIP_DELAY_MS - 10, false));
+        assert!(tip.tick(1_000 + HUD_TOOLTIP_DELAY_MS, false));
+        assert_eq!(tip.active_button(), Some(HudButton::Privacy));
+
+        // Sliding to adjacent button switches instantaneously
+        assert!(tip.on_hover_change(Some(HudButton::Disconnect), false, 1_400));
+        assert_eq!(tip.active_button(), Some(HudButton::Disconnect));
+
+        // Opening menu hides immediately
+        assert!(tip.tick(1_500, true));
+        assert_eq!(tip.active_button(), None);
+
+        // Screen clamping keeps rightmost WinClose tooltip inside monitor right edge
+        let (tx, ty, tw, th) = compute_tooltip_screen_rect(
+            (1880, 4, 1916, 32),
+            240,
+            32,
+            (0, 0, 1920, 1040),
+            1.0,
+        );
+        assert!(tx + tw <= 1920 - 8, "tooltip clipped right edge: x={tx}, w={tw}");
+        assert!(ty >= 32, "tooltip should appear below titlebar button: y={ty}");
+        assert_eq!(th, 32);
+    }
+
+    #[test]
+    fn connecting_overlay_advances_monotonically_and_fades_out_smoothly() {
+        let mut ov = ConnectingOverlayState::new("Workstation-Pro");
+        assert_eq!(ov.phase, LoadingPhase::Connecting);
+        let (a0, done0) = ov.tick(100);
+        assert_eq!(a0, 255);
+        assert!(!done0);
+
+        let (p_rtsp, lbl_rtsp) = stage_progress_and_label(4);
+        assert!(lbl_rtsp.contains("RTSP"));
+        ov.set_stage(p_rtsp, lbl_rtsp);
+        assert!((ov.target_progress - p_rtsp).abs() < 1e-4);
+
+        // Regression guard: lower stage progress must never move target backwards
+        ov.set_stage(0.15, "回退阶段");
+        assert!(ov.target_progress >= p_rtsp);
+
+        // First frame triggers smooth fade-out from 255 -> 0 over LOADING_FADE_OUT_MS
+        ov.begin_fade_out(2_000);
+        assert_eq!(ov.phase, LoadingPhase::FadingOut { started_at_ms: 2_000 });
+        let (a_start, done_start) = ov.tick(2_000);
+        assert_eq!(a_start, 255);
+        assert!(!done_start);
+
+        let (a_mid, done_mid) = ov.tick(2_000 + LOADING_FADE_OUT_MS / 2);
+        assert!(a_mid > 0 && a_mid < 255, "expected intermediate fade alpha, got {a_mid}");
+        assert!(!done_mid);
+
+        let (a_end, done_end) = ov.tick(2_000 + LOADING_FADE_OUT_MS);
+        assert_eq!(a_end, 0);
+        assert!(done_end);
+        assert_eq!(ov.phase, LoadingPhase::Finished);
+
+        // Centered loading card geometry fits within client rect
+        let (lx, ly, lw, lh) = compute_loading_overlay_screen_rect(100, 38, 1920, 1042, 1.0);
+        assert_eq!(lw, LOADING_CARD_LOGICAL_W);
+        assert_eq!(lh, LOADING_CARD_LOGICAL_H);
+        assert_eq!(lx, 100 + (1920 - LOADING_CARD_LOGICAL_W) / 2);
+        assert_eq!(ly, 38 + (1042 - LOADING_CARD_LOGICAL_H) / 2);
     }
 }

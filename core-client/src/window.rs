@@ -15,9 +15,10 @@ use crate::decoder::{compute_aspect_fit_rect, DecoderMetrics};
 use crate::ffi;
 use crate::gamestream::RemoteDisplayInfo;
 use crate::hud::{
-    compute_hud_screen_rect_with_displays, scaled_titlebar_height, HudButton, HudDisplayItem,
-    HudLayout, HudPaintSignature, HudState, HudVisibilityMode, HudVisualState, TitlebarLayout,
-    HUD_MAX_INLINE_DISPLAYS,
+    compute_hud_screen_rect_with_displays, compute_loading_overlay_screen_rect,
+    compute_tooltip_screen_rect, scaled_titlebar_height, ConnectingOverlayState, HudButton,
+    HudDisplayItem, HudLayout, HudPaintSignature, HudState, HudTooltipState, HudVisibilityMode,
+    HudVisualState, TitlebarLayout, HUD_MAX_INLINE_DISPLAYS,
 };
 use crate::input::{InputState, LocalShortcutAction};
 use serde::{Deserialize, Serialize};
@@ -35,12 +36,9 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 #[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
-    CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect,
-    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromWindow, RoundRect,
-    ScreenToClient, SelectObject, SetBkMode, SetTextColor, DT_CENTER, DT_SINGLELINE, DT_VCENTER,
-    FW_MEDIUM, FW_SEMIBOLD, HBRUSH, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    BeginPaint, ClientToScreen, CreateSolidBrush, DeleteObject, EndPaint, FillRect,
+    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromWindow, ScreenToClient, HBRUSH,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
 };
 #[cfg(windows)]
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
@@ -71,7 +69,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
     WM_SETICON, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
     WM_WINDOWPOSCHANGED, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WINDOW_EX_STYLE,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
 
 /// Win32 style constants exported for unit-testable anti-flicker invariants:
@@ -143,6 +142,10 @@ const WM_APP_HUD_SYNC: u32 = 0x8002;
 const WM_APP_HUD_REPAINT: u32 = 0x8003;
 #[cfg(windows)]
 const WM_APP_THEME_SYNC: u32 = 0x8004;
+#[cfg(windows)]
+const WM_APP_FIRST_FRAME: u32 = 0x8005;
+#[cfg(windows)]
+const WM_APP_LOADING_STAGE: u32 = 0x8006;
 
 #[cfg(windows)]
 unsafe fn request_hud_repaint(hud_hwnd: HWND) {
@@ -315,6 +318,7 @@ pub struct StreamWindowHandle {
     cached_vid_h: Arc<AtomicU32>,
     created_at: Instant,
     hud_state: Arc<Mutex<HudState>>,
+    loading_state: Arc<Mutex<ConnectingOverlayState>>,
     pending_cursor: Arc<Mutex<Option<RemoteCursorSnapshot>>>,
     remote_displays: Arc<Mutex<(Option<String>, Vec<RemoteDisplayInfo>)>>,
     clipboard_sync_enabled: Arc<AtomicBool>,
@@ -343,19 +347,71 @@ impl StreamWindowHandle {
             if let Ok(mut h) = self.hud_state.lock() {
                 h.reset_initial_peek(now_ms);
             }
+            if let Ok(mut l) = self.loading_state.lock() {
+                l.begin_fade_out(now_ms);
+            }
+            #[cfg(windows)]
+            {
+                let raw = self.hwnd_raw.load(Ordering::Acquire);
+                if raw != 0 {
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(raw as *mut _),
+                            WM_APP_FIRST_FRAME,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            }
         }
     }
 
-    pub fn update_status(&self, status: impl Into<String>) {
+    /// Updates the live connection progress & stage copy displayed on the connecting overlay.
+    pub fn update_connection_stage(&self, progress: f32, status: impl Into<String>) {
+        let text = status.into();
         if let Ok(mut h) = self.hud_state.lock() {
-            h.status_text = status.into();
+            h.status_text = text.clone();
+        }
+        if let Ok(mut l) = self.loading_state.lock() {
+            l.set_stage(progress, text);
         }
         #[cfg(windows)]
         {
             let raw = self.hwnd_raw.load(Ordering::Acquire);
             if raw != 0 && !self.first_frame_presented.load(Ordering::Acquire) {
                 unsafe {
-                    let _ = InvalidateRect(HWND(raw as *mut _), None, false);
+                    let _ = PostMessageW(
+                        HWND(raw as *mut _),
+                        WM_APP_LOADING_STAGE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn update_status(&self, status: impl Into<String>) {
+        let text = status.into();
+        if let Ok(mut h) = self.hud_state.lock() {
+            h.status_text = text.clone();
+        }
+        if let Ok(mut l) = self.loading_state.lock() {
+            let cur_progress = l.target_progress;
+            l.set_stage(cur_progress, text);
+        }
+        #[cfg(windows)]
+        {
+            let raw = self.hwnd_raw.load(Ordering::Acquire);
+            if raw != 0 && !self.first_frame_presented.load(Ordering::Acquire) {
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(raw as *mut _),
+                        WM_APP_LOADING_STAGE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
                 }
             }
         }
@@ -628,10 +684,18 @@ struct WindowContext {
     base_title: String,
     input: InputState,
     hud: Arc<Mutex<HudState>>,
+    loading_state: Arc<Mutex<ConnectingOverlayState>>,
     parent_hwnd: HWND,
     hud_hwnd: HWND,
+    loading_hwnd: HWND,
+    tooltip_hwnd: HWND,
     parent_minimized: bool,
     hud_visible: bool,
+    loading_visible: bool,
+    loading_timer_active: bool,
+    tooltip_visible: bool,
+    tooltip_state: HudTooltipState,
+    last_tooltip_key: Option<(HudButton, String, bool, i32, i32)>,
     created_at: Instant,
     dpi_scale: f32,
     hud_tracking_mouse: bool,
@@ -676,6 +740,10 @@ const HUD_TIMER_ID: usize = 1001;
 const HUD_TIMER_INTERVAL_MS: u32 = 100;
 #[cfg(windows)]
 const HUD_RTT_POLL_INTERVAL_MS: u64 = 500;
+#[cfg(windows)]
+const LOADING_TIMER_ID: usize = 1002;
+#[cfg(windows)]
+const LOADING_TIMER_INTERVAL_MS: u32 = 33;
 
 /// Spawns a dedicated Win32 message-loop thread creating the native streaming window + HUD child bar.
 pub fn spawn_stream_window(
@@ -711,6 +779,9 @@ pub fn spawn_stream_window(
     initial_hud.dark_mode = config.dark_mode;
     initial_hud.is_maximized = !is_fs;
     let hud_state = Arc::new(Mutex::new(initial_hud));
+    let loading_state = Arc::new(Mutex::new(ConnectingOverlayState::new(
+        config.host_name.clone(),
+    )));
 
     #[cfg(windows)]
     {
@@ -722,6 +793,7 @@ pub fn spawn_stream_window(
         let cached_w_bg = cached_vid_w.clone();
         let cached_h_bg = cached_vid_h.clone();
         let hud_bg = hud_state.clone();
+        let loading_bg = loading_state.clone();
         let pending_cursor_bg = pending_cursor.clone();
         let remote_displays_bg = remote_displays.clone();
         let clipboard_sync_bg = clipboard_sync_enabled.clone();
@@ -733,6 +805,7 @@ pub fn spawn_stream_window(
                 run_win32_window_loop(
                     config,
                     hud_bg,
+                    loading_bg,
                     created_at,
                     forward_input,
                     first_frame_bg,
@@ -765,6 +838,7 @@ pub fn spawn_stream_window(
             cached_vid_h,
             created_at,
             hud_state,
+            loading_state,
             pending_cursor,
             remote_displays,
             clipboard_sync_enabled,
@@ -785,6 +859,7 @@ pub fn spawn_stream_window(
             cached_vid_h,
             created_at,
             hud_state,
+            loading_state,
             pending_cursor,
             remote_displays,
             clipboard_sync_enabled,
@@ -799,6 +874,7 @@ pub fn spawn_stream_window(
 fn run_win32_window_loop(
     config: StreamWindowConfig,
     hud: Arc<Mutex<HudState>>,
+    loading_state: Arc<Mutex<ConnectingOverlayState>>,
     created_at: Instant,
     forward_input: Arc<AtomicBool>,
     first_frame_presented: Arc<AtomicBool>,
@@ -818,6 +894,8 @@ fn run_win32_window_loop(
         let hinstance = GetModuleHandleW(None).unwrap_or_default();
         let class_name: Vec<u16> = "PrismDeskNativeStreamWindow\0".encode_utf16().collect();
         let hud_class_name: Vec<u16> = "PrismDeskNativeHudPill\0".encode_utf16().collect();
+        let loading_class_name: Vec<u16> = "PrismDeskNativeLoadingOverlay\0".encode_utf16().collect();
+        let tooltip_class_name: Vec<u16> = "PrismDeskNativeHudTooltip\0".encode_utf16().collect();
 
         let (app_icon_big, app_icon_small) = load_app_exe_icons();
 
@@ -845,6 +923,28 @@ fn run_win32_window_loop(
             ..Default::default()
         };
         let _ = RegisterClassExW(&hud_wc);
+
+        let loading_wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(overlay_wnd_proc),
+            hInstance: hinstance.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hbrBackground: HBRUSH(std::ptr::null_mut()),
+            lpszClassName: PCWSTR(loading_class_name.as_ptr()),
+            ..Default::default()
+        };
+        let _ = RegisterClassExW(&loading_wc);
+
+        let tooltip_wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(overlay_wnd_proc),
+            hInstance: hinstance.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hbrBackground: HBRUSH(std::ptr::null_mut()),
+            lpszClassName: PCWSTR(tooltip_class_name.as_ptr()),
+            ..Default::default()
+        };
+        let _ = RegisterClassExW(&tooltip_wc);
 
         let title_wide: Vec<u16> = format!("{}\0", config.title).encode_utf16().collect();
         // Omit WS_CLIPCHILDREN: the HUD is a separate owned WS_POPUP top-level window so the
@@ -1034,6 +1134,41 @@ fn run_win32_window_loop(
             );
         }
 
+        // Owned click-through layered popup for the connecting transition animation (composites
+        // cleanly above DXGI Flip-Discard while connecting, then fades out & destroys itself).
+        let loading_hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
+            PCWSTR(loading_class_name.as_ptr()),
+            PCWSTR::null(),
+            WS_POPUP,
+            client_origin.x,
+            client_origin.y,
+            1,
+            1,
+            hwnd,
+            None,
+            hinstance,
+            None,
+        )
+        .unwrap_or_default();
+
+        // Owned click-through layered popup for Fluent hover tooltips on titlebar / HUD buttons.
+        let tooltip_hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
+            PCWSTR(tooltip_class_name.as_ptr()),
+            PCWSTR::null(),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            hwnd,
+            None,
+            hinstance,
+            None,
+        )
+        .unwrap_or_default();
+
         let mut saved_rect = RECT::default();
         let _ = GetWindowRect(hwnd, &mut saved_rect);
 
@@ -1061,10 +1196,18 @@ fn run_win32_window_loop(
             base_title: config.title.clone(),
             input: InputState::new(config.capture_sys_keys),
             hud: hud.clone(),
+            loading_state,
             parent_hwnd: hwnd,
             hud_hwnd,
+            loading_hwnd,
+            tooltip_hwnd,
             parent_minimized: false,
             hud_visible,
+            loading_visible: false,
+            loading_timer_active: false,
+            tooltip_visible: false,
+            tooltip_state: HudTooltipState::default(),
+            last_tooltip_key: None,
             created_at,
             dpi_scale,
             hud_tracking_mouse: false,
@@ -1127,6 +1270,11 @@ fn run_win32_window_loop(
         let _ = SetFocus(hwnd);
         let _ = InvalidateRect(hwnd, None, false);
         sync_hud_window(hwnd, &mut *ctx_ptr, true);
+        if !(*ctx_ptr).loading_hwnd.0.is_null() {
+            sync_loading_overlay(hwnd, &mut *ctx_ptr);
+            let _ = SetTimer(hwnd, LOADING_TIMER_ID, LOADING_TIMER_INTERVAL_MS, None);
+            (*ctx_ptr).loading_timer_active = true;
+        }
         let _ = SetTimer(hwnd, HUD_TIMER_ID, HUD_TIMER_INTERVAL_MS, None);
 
         hwnd_raw_slot.store(hwnd.0 as isize, Ordering::Release);
@@ -1211,7 +1359,9 @@ unsafe fn toggle_borderless_fullscreen(hwnd: HWND, ctx: &mut WindowContext) {
         }
     }
 
+    hide_tooltip_window(ctx);
     sync_hud_window(hwnd, ctx, true);
+    sync_loading_overlay(hwnd, ctx);
 }
 
 /// Returns `true` if the owned `hud` popup currently sits above `parent` in desktop Z-order.
@@ -1236,15 +1386,16 @@ unsafe fn is_hud_above_parent(parent: HWND, hud: HWND) -> bool {
     false
 }
 
-/// Computes the `hWndInsertAfter` target placing `hud` immediately above `parent` without
-/// jumping over unrelated windows that legitimately cover `parent` or entering `WS_EX_TOPMOST`.
+/// Computes the `hWndInsertAfter` target placing an owned overlay immediately above `anchor`
+/// without jumping over unrelated windows that legitimately cover `anchor` or entering
+/// `WS_EX_TOPMOST`. Skips our own owned helper windows in `skip`.
 #[cfg(windows)]
-unsafe fn hud_insert_after_target(parent: HWND, hud: HWND) -> HWND {
-    let mut cur = parent;
+unsafe fn hud_insert_after_target(anchor: HWND, skip: &[HWND]) -> HWND {
+    let mut cur = anchor;
     for _ in 0..16 {
         match GetWindow(cur, GW_HWNDPREV) {
             Ok(prev) if !prev.0.is_null() => {
-                if prev == hud {
+                if skip.iter().any(|&s| !s.0.is_null() && s == prev) {
                     cur = prev;
                     continue;
                 }
@@ -1258,6 +1409,249 @@ unsafe fn hud_insert_after_target(parent: HWND, hud: HWND) -> HWND {
         }
     }
     HWND_TOP
+}
+
+/// Minimal WndProc for click-through layered popups (connecting transition overlay & hover tooltip).
+#[cfg(windows)]
+unsafe extern "system" fn overlay_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// Immediately hides the hover tooltip popup and resets its state.
+#[cfg(windows)]
+unsafe fn hide_tooltip_window(ctx: &mut WindowContext) {
+    ctx.tooltip_state.hide();
+    ctx.last_tooltip_key = None;
+    if ctx.tooltip_visible && !ctx.tooltip_hwnd.0.is_null() {
+        let _ = ShowWindow(ctx.tooltip_hwnd, SW_HIDE);
+        ctx.tooltip_visible = false;
+    }
+}
+
+/// Synchronizes the Fluent hover tooltip popup with `ctx.tooltip_state` and the hovered button's
+/// live screen-space anchor rectangle, clamped cleanly inside the active monitor bounds.
+#[cfg(windows)]
+unsafe fn sync_tooltip_window(parent: HWND, ctx: &mut WindowContext) {
+    if ctx.tooltip_hwnd.0.is_null() {
+        return;
+    }
+    let Some(btn) = ctx.tooltip_state.active_button() else {
+        if ctx.tooltip_visible {
+            let _ = ShowWindow(ctx.tooltip_hwnd, SW_HIDE);
+            ctx.tooltip_visible = false;
+            ctx.last_tooltip_key = None;
+        }
+        return;
+    };
+    if ctx.parent_minimized || !ctx.hud_visible || ctx.hud_hwnd.0.is_null() {
+        hide_tooltip_window(ctx);
+        return;
+    }
+
+    let mut hud_wr = RECT::default();
+    if GetWindowRect(ctx.hud_hwnd, &mut hud_wr).is_err() {
+        hide_tooltip_window(ctx);
+        return;
+    }
+    let hud_w = (hud_wr.right - hud_wr.left).max(1);
+    let hud_h = (hud_wr.bottom - hud_wr.top).max(1);
+
+    let info = ctx.hud.lock().ok().and_then(|state| {
+        if state.menu_open
+            || (state.is_fullscreen && state.visual_state() != HudVisualState::Expanded)
+        {
+            return None;
+        }
+        let rect = if !state.is_fullscreen {
+            TitlebarLayout::compute(
+                hud_w,
+                hud_h,
+                ctx.dpi_scale,
+                state.host_name.chars().count(),
+                state.displays.len(),
+                state.can_add_virtual,
+                state.show_perf_hud,
+            )
+            .button_rect(btn)
+        } else {
+            HudLayout::compute_local_scaled_with_displays(
+                hud_w,
+                hud_h,
+                ctx.dpi_scale,
+                state.displays.len(),
+            )
+            .button_rect(btn)
+        }?;
+        Some((state.tooltip_for_button(btn), state.dark_mode, rect))
+    });
+
+    let Some((text, dark_mode, local_r)) = info else {
+        hide_tooltip_window(ctx);
+        return;
+    };
+    let anchor_screen = (
+        hud_wr.left + local_r.0,
+        hud_wr.top + local_r.1,
+        hud_wr.left + local_r.2,
+        hud_wr.top + local_r.3,
+    );
+
+    let mut mon_rect = (0i32, 0i32, 1920i32, 1080i32);
+    let mon = MonitorFromWindow(parent, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetMonitorInfoW(mon, &mut mi).as_bool() {
+        let r = if ctx.is_fullscreen {
+            mi.rcMonitor
+        } else {
+            mi.rcWork
+        };
+        mon_rect = (r.left, r.top, r.right, r.bottom);
+    }
+
+    let (tw, th) = crate::hud::measure_tooltip_size(&text, ctx.dpi_scale);
+    let (tx, ty, tw, th) =
+        compute_tooltip_screen_rect(anchor_screen, tw, th, mon_rect, ctx.dpi_scale);
+
+    let next_key = (btn, text.clone(), dark_mode, tx, ty);
+    if !ctx.tooltip_visible || ctx.last_tooltip_key.as_ref() != Some(&next_key) {
+        crate::hud::paint_tooltip_window(
+            ctx.tooltip_hwnd,
+            &text,
+            dark_mode,
+            ctx.dpi_scale,
+            tx,
+            ty,
+            tw,
+            th,
+        );
+        ctx.last_tooltip_key = Some(next_key);
+    }
+
+    let insert_after = hud_insert_after_target(ctx.hud_hwnd, &[ctx.tooltip_hwnd]);
+    let _ = SetWindowPos(
+        ctx.tooltip_hwnd,
+        insert_after,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+    );
+    if !ctx.tooltip_visible {
+        let _ = ShowWindow(ctx.tooltip_hwnd, SW_SHOWNOACTIVATE);
+        ctx.tooltip_visible = true;
+    }
+}
+
+/// Synchronizes and animates the connecting transition overlay popup above the DXGI Flip-Discard
+/// swapchain until the first decoded video frame finishes fading in, then destroys it cleanly.
+#[cfg(windows)]
+unsafe fn sync_loading_overlay(parent: HWND, ctx: &mut WindowContext) {
+    if ctx.loading_hwnd.0.is_null() {
+        return;
+    }
+
+    if ctx.parent_minimized || !IsWindowVisible(parent).as_bool() {
+        if ctx.loading_visible {
+            let _ = ShowWindow(ctx.loading_hwnd, SW_HIDE);
+            ctx.loading_visible = false;
+        }
+        return;
+    }
+
+    let now_ms = ctx.now_ms();
+    let first_frame = ctx.first_frame_presented.load(Ordering::Acquire);
+    let (alpha, finished, snapshot) = match ctx.loading_state.lock() {
+        Ok(mut st) => {
+            if first_frame {
+                st.begin_fade_out(now_ms);
+            }
+            let (a, done) = st.tick(now_ms);
+            (a, done, st.clone())
+        }
+        Err(_) => (0, true, ConnectingOverlayState::new("")),
+    };
+
+    if finished || alpha == 0 {
+        let _ = ShowWindow(ctx.loading_hwnd, SW_HIDE);
+        let _ = DestroyWindow(ctx.loading_hwnd);
+        ctx.loading_hwnd = HWND::default();
+        ctx.loading_visible = false;
+        if ctx.loading_timer_active {
+            let _ = KillTimer(parent, LOADING_TIMER_ID);
+            ctx.loading_timer_active = false;
+        }
+        return;
+    }
+
+    let mut rc = RECT::default();
+    let _ = GetClientRect(parent, &mut rc);
+    let client_w = (rc.right - rc.left).max(1);
+    let client_h = (rc.bottom - rc.top).max(1);
+    let mut origin = POINT { x: 0, y: 0 };
+    let _ = ClientToScreen(parent, &mut origin);
+
+    let (lx, ly, lw, lh) = compute_loading_overlay_screen_rect(
+        origin.x,
+        origin.y,
+        client_w,
+        client_h,
+        ctx.dpi_scale,
+    );
+
+    crate::hud::paint_connecting_overlay_window(
+        ctx.loading_hwnd,
+        &snapshot,
+        now_ms,
+        alpha,
+        ctx.dpi_scale,
+        lx,
+        ly,
+        lw,
+        lh,
+    );
+
+    // Keep Z-order strictly: tooltip > hud_hwnd > loading_hwnd > parent (stream_hwnd)
+    let needs_z = !is_hud_above_parent(parent, ctx.loading_hwnd)
+        || (ctx.hud_visible
+            && !ctx.hud_hwnd.0.is_null()
+            && is_hud_above_parent(ctx.hud_hwnd, ctx.loading_hwnd));
+    if needs_z || !ctx.loading_visible {
+        let insert_after = if ctx.hud_visible
+            && !ctx.hud_hwnd.0.is_null()
+            && is_hud_above_parent(parent, ctx.hud_hwnd)
+        {
+            ctx.hud_hwnd
+        } else {
+            hud_insert_after_target(parent, &[ctx.loading_hwnd, ctx.hud_hwnd, ctx.tooltip_hwnd])
+        };
+        let _ = SetWindowPos(
+            ctx.loading_hwnd,
+            insert_after,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
+    }
+
+    if !ctx.loading_visible {
+        let _ = ShowWindow(ctx.loading_hwnd, SW_SHOWNOACTIVATE);
+        ctx.loading_visible = true;
+    }
 }
 
 /// Synchronizes the owned `WS_POPUP` HUD window screen-space geometry, rounded clipping region,
@@ -1336,7 +1730,7 @@ unsafe fn sync_hud_window(parent: HWND, ctx: &mut WindowContext, force_geometry:
     if rect_changed || needs_zorder {
         let mut swp_flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
         let insert_after = if needs_zorder {
-            hud_insert_after_target(parent, ctx.hud_hwnd)
+            hud_insert_after_target(parent, &[ctx.hud_hwnd, ctx.loading_hwnd, ctx.tooltip_hwnd])
         } else {
             swp_flags |= SWP_NOZORDER;
             HWND_TOP
@@ -1685,7 +2079,7 @@ unsafe fn trigger_privacy_toggle(parent: HWND, ctx: &mut WindowContext) {
 }
 
 #[cfg(windows)]
-unsafe fn paint_obsidian_backdrop(hwnd: HWND, status_text: &str) {
+unsafe fn paint_obsidian_backdrop(hwnd: HWND, _status_text: &str) {
     let mut ps = PAINTSTRUCT::default();
     let hdc = BeginPaint(hwnd, &mut ps);
     if hdc.is_invalid() {
@@ -1693,145 +2087,11 @@ unsafe fn paint_obsidian_backdrop(hwnd: HWND, status_text: &str) {
     }
     let mut rc = RECT::default();
     let _ = GetClientRect(hwnd, &mut rc);
-    let w = (rc.right - rc.left).max(1);
-    let h = (rc.bottom - rc.top).max(1);
-
-    let mem_dc = CreateCompatibleDC(hdc);
-    let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
-    let (target_dc, old_bmp) = if !mem_dc.is_invalid() && !mem_bmp.is_invalid() {
-        let prev = SelectObject(mem_dc, mem_bmp);
-        (mem_dc, Some(prev))
-    } else {
-        (hdc, None)
-    };
-
-    // Deep obsidian canvas #0B0D12 (COLORREF = 0x00BBGGRR)
-    let bg_brush = CreateSolidBrush(COLORREF(0x0012_0D0B));
-    let _ = FillRect(target_dc, &rc, bg_brush);
+    // Deep obsidian canvas #0B0E14 (COLORREF = 0x00BBGGRR) matching decoder::present_obsidian_frame
+    // pixel-for-pixel so DXGI Flip-Discard attach produces zero flash behind the layered connecting card.
+    let bg_brush = CreateSolidBrush(COLORREF(0x0014_0E0B));
+    let _ = FillRect(hdc, &rc, bg_brush);
     let _ = DeleteObject(bg_brush);
-
-    // Centered elevated glass-obsidian status card
-    let scale = crate::hud::get_window_dpi_scale(hwnd).clamp(1.0, 2.5);
-    let s = |v: i32| ((v as f32) * scale).round() as i32;
-    let card_w = s(360).min((w - s(48)).max(s(220)));
-    let card_h = s(108);
-    let cx = w / 2;
-    let cy = h / 2;
-    let card_l = cx - card_w / 2;
-    let card_t = cy - card_h / 2;
-    let card_r = card_l + card_w;
-    let card_b = card_t + card_h;
-
-    let card_brush = CreateSolidBrush(COLORREF(0x0021_1814)); // #141821
-    let card_pen = CreatePen(PS_SOLID, 1, COLORREF(0x0038_2C25)); // subtle hairline border
-    let old_b = SelectObject(target_dc, card_brush);
-    let old_p = SelectObject(target_dc, card_pen);
-    let rad = s(16);
-    let _ = RoundRect(target_dc, card_l, card_t, card_r, card_b, rad, rad);
-
-    // Subtle cobalt brand accent dot
-    let dot_sz = s(8);
-    let dot_x = cx - dot_sz / 2;
-    let dot_y = card_t + s(20);
-    let dot_brush = CreateSolidBrush(COLORREF(0x00F6_823B)); // #3B82F6 cobalt blue
-    let dot_pen = CreatePen(PS_SOLID, 1, COLORREF(0x00F6_823B));
-    SelectObject(target_dc, dot_brush);
-    SelectObject(target_dc, dot_pen);
-    let _ = Ellipse(target_dc, dot_x, dot_y, dot_x + dot_sz, dot_y + dot_sz);
-    SelectObject(target_dc, old_b);
-    SelectObject(target_dc, old_p);
-    let _ = DeleteObject(dot_brush);
-    let _ = DeleteObject(dot_pen);
-    let _ = DeleteObject(card_brush);
-    let _ = DeleteObject(card_pen);
-
-    let font_name: Vec<u16> = "Microsoft YaHei UI\0".encode_utf16().collect();
-    let title_font = CreateFontW(
-        -s(15),
-        0,
-        0,
-        0,
-        FW_SEMIBOLD.0 as i32,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        5,
-        0,
-        PCWSTR(font_name.as_ptr()),
-    );
-    let sub_font = CreateFontW(
-        -s(13),
-        0,
-        0,
-        0,
-        FW_MEDIUM.0 as i32,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        5,
-        0,
-        PCWSTR(font_name.as_ptr()),
-    );
-
-    SetBkMode(target_dc, TRANSPARENT);
-    let old_font = SelectObject(target_dc, title_font);
-    SetTextColor(target_dc, COLORREF(0x00F8_F4F1));
-    let mut title_wide: Vec<u16> = "PrismDesk".encode_utf16().collect();
-    let mut title_rc = RECT {
-        left: card_l + s(16),
-        top: card_t + s(36),
-        right: card_r - s(16),
-        bottom: card_t + s(62),
-    };
-    let _ = DrawTextW(
-        target_dc,
-        &mut title_wide,
-        &mut title_rc,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-    );
-
-    let subtitle = if status_text.is_empty() {
-        "正在建立加密串流会话…"
-    } else {
-        status_text
-    };
-    SelectObject(target_dc, sub_font);
-    SetTextColor(target_dc, COLORREF(0x00B8_A394));
-    let mut sub_wide: Vec<u16> = subtitle.encode_utf16().collect();
-    let mut sub_rc = RECT {
-        left: card_l + s(16),
-        top: card_t + s(64),
-        right: card_r - s(16),
-        bottom: card_b - s(14),
-    };
-    let _ = DrawTextW(
-        target_dc,
-        &mut sub_wide,
-        &mut sub_rc,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-    );
-
-    SelectObject(target_dc, old_font);
-    let _ = DeleteObject(title_font);
-    let _ = DeleteObject(sub_font);
-
-    if let Some(prev_bmp) = old_bmp {
-        let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
-        SelectObject(mem_dc, prev_bmp);
-    }
-    if !mem_bmp.is_invalid() {
-        let _ = DeleteObject(mem_bmp);
-    }
-    if !mem_dc.is_invalid() {
-        let _ = DeleteDC(mem_dc);
-    }
-
     let _ = EndPaint(hwnd, &ps);
 }
 
@@ -2465,33 +2725,35 @@ unsafe extern "system" fn hud_wnd_proc(
                 let w = rc.right - rc.left;
                 let h = rc.bottom - rc.top;
                 let now_ms = ctx.now_ms();
-                let (vis_changed, hover_changed) = if let Ok(mut state) = ctx.hud.lock() {
-                    let hovered_btn = if !state.is_fullscreen {
-                        let tb = TitlebarLayout::compute(
-                            w,
-                            h,
-                            ctx.dpi_scale,
-                            state.host_name.chars().count(),
-                            state.displays.len(),
-                            state.can_add_virtual,
-                            state.show_perf_hud,
-                        );
-                        tb.hit_test(x, y)
-                    } else if state.visual_state() == HudVisualState::Expanded {
-                        let layout = HudLayout::compute_local_scaled_with_displays(
-                            w,
-                            h,
-                            ctx.dpi_scale,
-                            state.displays.len(),
-                        );
-                        layout.hit_test_button(x, y)
+                let (vis_changed, hover_changed, hovered_btn, menu_open) =
+                    if let Ok(mut state) = ctx.hud.lock() {
+                        let hovered_btn = if !state.is_fullscreen {
+                            let tb = TitlebarLayout::compute(
+                                w,
+                                h,
+                                ctx.dpi_scale,
+                                state.host_name.chars().count(),
+                                state.displays.len(),
+                                state.can_add_virtual,
+                                state.show_perf_hud,
+                            );
+                            tb.hit_test(x, y)
+                        } else if state.visual_state() == HudVisualState::Expanded {
+                            let layout = HudLayout::compute_local_scaled_with_displays(
+                                w,
+                                h,
+                                ctx.dpi_scale,
+                                state.displays.len(),
+                            );
+                            layout.hit_test_button(x, y)
+                        } else {
+                            None
+                        };
+                        let (vc, hc) = state.on_hud_mouse_move(hovered_btn, now_ms);
+                        (vc, hc, hovered_btn, state.menu_open)
                     } else {
-                        None
+                        (false, false, None, false)
                     };
-                    state.on_hud_mouse_move(hovered_btn, now_ms)
-                } else {
-                    (false, false)
-                };
 
                 if vis_changed {
                     let parent = ctx.parent_hwnd;
@@ -2504,6 +2766,12 @@ unsafe extern "system" fn hud_wnd_proc(
                         crate::hud::paint_hud_window(hwnd, &state, ctx.dpi_scale);
                     }
                 }
+                if ctx.tooltip_state.on_hover_change(hovered_btn, menu_open, now_ms) {
+                    let parent = ctx.parent_hwnd;
+                    if !parent.0.is_null() {
+                        sync_tooltip_window(parent, ctx);
+                    }
+                }
                 return LRESULT(0);
             }
         }
@@ -2511,6 +2779,7 @@ unsafe extern "system" fn hud_wnd_proc(
             if !ctx_ptr.is_null() {
                 let ctx = &mut *ctx_ptr;
                 ctx.hud_tracking_mouse = false;
+                hide_tooltip_window(ctx);
                 let now_ms = ctx.now_ms();
                 let hover_changed = if let Ok(mut state) = ctx.hud.lock() {
                     let (_, hc) = state.on_hud_mouse_leave(now_ms);
@@ -2575,6 +2844,7 @@ unsafe extern "system" fn hud_wnd_proc(
         WM_LBUTTONDBLCLK => {
             if !ctx_ptr.is_null() {
                 let ctx = &mut *ctx_ptr;
+                hide_tooltip_window(ctx);
                 if !ctx.is_fullscreen {
                     let x = (lparam.0 & 0xFFFF) as i16 as i32;
                     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
@@ -2616,6 +2886,7 @@ unsafe extern "system" fn hud_wnd_proc(
         WM_LBUTTONDOWN => {
             if !ctx_ptr.is_null() {
                 let ctx = &mut *ctx_ptr;
+                hide_tooltip_window(ctx);
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 let mut rc = RECT::default();
@@ -2822,6 +3093,7 @@ unsafe extern "system" fn hud_wnd_proc(
         WM_RBUTTONUP => {
             if !ctx_ptr.is_null() {
                 let ctx = &mut *ctx_ptr;
+                hide_tooltip_window(ctx);
                 let parent = ctx.parent_hwnd;
                 if !parent.0.is_null() {
                     let mut pt = POINT::default();
@@ -2947,25 +3219,36 @@ unsafe extern "system" fn stream_wnd_proc(
                 }
             }
             (ctx.callbacks.on_resize)(new_w, new_h);
+            hide_tooltip_window(ctx);
             sync_hud_window(hwnd, ctx, !is_minimized);
+            sync_loading_overlay(hwnd, ctx);
             return LRESULT(0);
         }
         WM_MOVE => {
+            hide_tooltip_window(ctx);
             sync_hud_window(hwnd, ctx, false);
+            sync_loading_overlay(hwnd, ctx);
             return LRESULT(0);
         }
         WM_WINDOWPOSCHANGED => {
             sync_hud_window(hwnd, ctx, false);
+            sync_loading_overlay(hwnd, ctx);
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
         WM_SHOWWINDOW => {
             if wparam.0 == 0 {
+                hide_tooltip_window(ctx);
                 if ctx.hud_visible && !ctx.hud_hwnd.0.is_null() {
                     let _ = ShowWindow(ctx.hud_hwnd, SW_HIDE);
                     ctx.hud_visible = false;
                 }
+                if ctx.loading_visible && !ctx.loading_hwnd.0.is_null() {
+                    let _ = ShowWindow(ctx.loading_hwnd, SW_HIDE);
+                    ctx.loading_visible = false;
+                }
             } else if !ctx.parent_minimized {
                 sync_hud_window(hwnd, ctx, false);
+                sync_loading_overlay(hwnd, ctx);
             }
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
@@ -2986,7 +3269,9 @@ unsafe extern "system" fn stream_wnd_proc(
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
+            hide_tooltip_window(ctx);
             sync_hud_window(hwnd, ctx, true);
+            sync_loading_overlay(hwnd, ctx);
             return LRESULT(0);
         }
         WM_APP_HUD_SYNC => {
@@ -2998,6 +3283,12 @@ unsafe extern "system" fn stream_wnd_proc(
             let dark = wparam.0 != 0;
             apply_stream_window_chrome(hwnd, dark);
             sync_hud_window(hwnd, ctx, false);
+            ctx.last_tooltip_key = None;
+            sync_tooltip_window(hwnd, ctx);
+            return LRESULT(0);
+        }
+        WM_APP_FIRST_FRAME | WM_APP_LOADING_STAGE => {
+            sync_loading_overlay(hwnd, ctx);
             return LRESULT(0);
         }
         WM_APP_CURSOR_UPDATE => {
@@ -3109,6 +3400,10 @@ unsafe extern "system" fn stream_wnd_proc(
             return LRESULT(0);
         }
         WM_TIMER => {
+            if wparam.0 == LOADING_TIMER_ID {
+                sync_loading_overlay(hwnd, ctx);
+                return LRESULT(0);
+            }
             if wparam.0 == HUD_TIMER_ID {
                 let now_ms = ctx.now_ms();
                 let over_hud = is_cursor_over_hud(ctx);
@@ -3121,7 +3416,7 @@ unsafe extern "system" fn stream_wnd_proc(
                     None
                 };
 
-                let (vis_changed, current_vis, display_count, next_sig) =
+                let (vis_changed, current_vis, display_count, next_sig, menu_open) =
                     if let Ok(mut h) = ctx.hud.lock() {
                         if let Some(rtt) = rtt_sample {
                             h.rtt_ms = Some(rtt);
@@ -3130,13 +3425,15 @@ unsafe extern "system" fn stream_wnd_proc(
                         let cur = h.visual_state();
                         let dc = h.displays.len();
                         let sig = HudPaintSignature::from_state(&h);
-                        (vc, cur, dc, sig)
+                        let mo = h.menu_open;
+                        (vc, cur, dc, sig, mo)
                     } else {
                         (
                             false,
                             HudVisualState::CollapsedTab,
                             ctx.last_hud_display_count,
                             ctx.last_hud_paint_sig.clone(),
+                            false,
                         )
                     };
 
@@ -3153,6 +3450,12 @@ unsafe extern "system" fn stream_wnd_proc(
                     if let Ok(state) = ctx.hud.lock() {
                         crate::hud::paint_hud_window(ctx.hud_hwnd, &state, ctx.dpi_scale);
                     }
+                }
+
+                if !over_hud || menu_open || (ctx.is_fullscreen && current_vis != HudVisualState::Expanded) {
+                    hide_tooltip_window(ctx);
+                } else if ctx.tooltip_state.tick(now_ms, menu_open) {
+                    sync_tooltip_window(hwnd, ctx);
                 }
             }
             return LRESULT(0);
@@ -3282,6 +3585,16 @@ unsafe extern "system" fn stream_wnd_proc(
             }
             let _ = ctx.input.release_all_pressed_keys(forward);
             (ctx.callbacks.on_disconnect)();
+            hide_tooltip_window(ctx);
+            if !ctx.tooltip_hwnd.0.is_null() {
+                let _ = DestroyWindow(ctx.tooltip_hwnd);
+                ctx.tooltip_hwnd = HWND::default();
+            }
+            if !ctx.loading_hwnd.0.is_null() {
+                let _ = DestroyWindow(ctx.loading_hwnd);
+                ctx.loading_hwnd = HWND::default();
+                ctx.loading_visible = false;
+            }
             if !ctx.hud_hwnd.0.is_null() {
                 SetWindowLongPtrW(ctx.hud_hwnd, GWLP_USERDATA, 0);
                 let _ = DestroyWindow(ctx.hud_hwnd);
@@ -3294,6 +3607,10 @@ unsafe extern "system" fn stream_wnd_proc(
         WM_DESTROY => {
             let _ = RemoveClipboardFormatListener(hwnd.0);
             let _ = KillTimer(hwnd, HUD_TIMER_ID);
+            if ctx.loading_timer_active {
+                let _ = KillTimer(hwnd, LOADING_TIMER_ID);
+                ctx.loading_timer_active = false;
+            }
             let (lock, cv) = &*ctx.clipboard_wakeup;
             if let Ok(mut seq) = lock.lock() {
                 *seq = seq.wrapping_add(1);
@@ -3359,8 +3676,14 @@ mod tests {
     }
 
     #[cfg(windows)]
+    static WIN32_WINDOW_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(windows)]
     #[test]
     fn owned_hud_popup_stays_above_stream_window_across_borderless_windowed_and_zorder_changes() {
+        let _serial = WIN32_WINDOW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use std::time::Duration;
         use windows::Win32::Foundation::BOOL;
         use windows::Win32::UI::WindowsAndMessaging::{
@@ -3494,5 +3817,124 @@ mod tests {
             handle.request_close();
             handle.join();
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn connecting_overlay_shows_between_hud_and_stream_then_fades_out_on_first_frame() {
+        let _serial = WIN32_WINDOW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use std::time::Duration;
+        use windows::Win32::Foundation::BOOL;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetClassNameW, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
+        };
+
+        fn class_of(h: HWND) -> String {
+            let mut buf = [0u16; 256];
+            let n = unsafe { GetClassNameW(h, &mut buf) };
+            String::from_utf16_lossy(&buf[..n.max(0) as usize])
+        }
+
+        #[derive(Default)]
+        struct Collect {
+            pid: u32,
+            idx: usize,
+            stream_z: Option<usize>,
+            hud_z: Option<usize>,
+            loading_z: Option<usize>,
+            loading_hwnd: isize,
+        }
+
+        unsafe extern "system" fn enum_cb(h: HWND, lp: LPARAM) -> BOOL {
+            let st = &mut *(lp.0 as *mut Collect);
+            let mut p = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut p));
+            if p == st.pid {
+                let cls = class_of(h);
+                if cls == "PrismDeskNativeStreamWindow" {
+                    st.stream_z = Some(st.idx);
+                } else if cls == "PrismDeskNativeHudPill" {
+                    st.hud_z = Some(st.idx);
+                } else if cls == "PrismDeskNativeLoadingOverlay" {
+                    st.loading_z = Some(st.idx);
+                    st.loading_hwnd = h.0 as isize;
+                }
+            }
+            st.idx += 1;
+            BOOL(1)
+        }
+
+        let cbs = StreamWindowCallbacks {
+            on_resize: Arc::new(|_, _| {}),
+            on_disconnect: Arc::new(|| {}),
+            on_toggle_privacy: Arc::new(|_| {}),
+            on_remote_lock: Arc::new(|| {}),
+            on_remote_shutdown: Arc::new(|| {}),
+            on_remote_sas: Arc::new(|| {}),
+            on_select_display: Arc::new(|_| {}),
+            on_refresh_displays: Arc::new(|| {}),
+            on_add_virtual_display: Arc::new(|| {}),
+            on_remove_virtual_display: Arc::new(|_| {}),
+            on_upload_files: Arc::new(|_| {}),
+            on_download_copied_files: Arc::new(|| {}),
+            log_fn: Arc::new(|_| {}),
+        };
+        let cfg = StreamWindowConfig {
+            title: "Connecting Overlay Test".to_string(),
+            host_name: "TestHost".to_string(),
+            codec_label: "HEVC".to_string(),
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            window_mode: StreamWindowMode::Windowed,
+            capture_sys_keys: false,
+            show_perf_hud: false,
+            absolute_mouse: true,
+            dark_mode: false,
+            target_monitor_hwnd: None,
+        };
+        let handle = spawn_stream_window(cfg, Arc::new(AtomicBool::new(false)), cbs)
+            .expect("spawn_stream_window");
+        handle.update_connection_stage(0.64, "正在初始化硬件视频解码器…");
+        thread::sleep(Duration::from_millis(120));
+
+        let stream_hwnd = HWND(handle.hwnd_raw() as *mut _);
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(stream_hwnd, Some(&mut pid)) };
+        let mut col = Collect {
+            pid,
+            ..Default::default()
+        };
+        unsafe {
+            let _ = EnumWindows(Some(enum_cb), LPARAM(&mut col as *mut Collect as isize));
+        }
+
+        let loading_hwnd = HWND(col.loading_hwnd as *mut _);
+        assert!(!loading_hwnd.0.is_null(), "connecting overlay must exist before first frame");
+        assert!(
+            unsafe { IsWindowVisible(loading_hwnd).as_bool() },
+            "connecting overlay must be visible while connecting"
+        );
+        assert!(
+            col.hud_z.unwrap() < col.loading_z.unwrap()
+                && col.loading_z.unwrap() < col.stream_z.unwrap(),
+            "expected hud ({:?}) < loading ({:?}) < stream ({:?})",
+            col.hud_z,
+            col.loading_z,
+            col.stream_z
+        );
+
+        // Simulate first decoded video frame -> overlay must fade out and destroy itself cleanly
+        handle.mark_frame_presented();
+        thread::sleep(Duration::from_millis(420));
+        assert!(
+            !unsafe { IsWindow(loading_hwnd).as_bool() },
+            "connecting overlay must destroy itself after fade-out completes"
+        );
+
+        handle.request_close();
+        handle.join();
     }
 }

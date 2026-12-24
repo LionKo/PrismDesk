@@ -688,7 +688,10 @@ impl Drop for VirtualDisplayManager {
 }
 
 #[cfg(windows)]
-pub(crate) use windows_impl::{is_exclusive_virtual_output, refresh_exclusive_virtual_display};
+pub(crate) use windows_impl::{
+    is_exclusive_virtual_output, refresh_exclusive_virtual_display,
+    try_wake_display_and_dismiss_screensaver,
+};
 
 #[cfg(windows)]
 mod windows_impl {
@@ -797,7 +800,7 @@ mod windows_impl {
         BOOL(1)
     }
 
-    fn try_wake_display_and_dismiss_screensaver() {
+    pub(crate) fn try_wake_display_and_dismiss_screensaver() {
         unsafe {
             // Single-shot display-idle reset (never persistent, never unlocks workstation).
             let _ = SetThreadExecutionState(ES_DISPLAY_REQUIRED);

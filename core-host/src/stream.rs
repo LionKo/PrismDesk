@@ -4437,29 +4437,90 @@ impl StreamingSessionManager {
                         }
 
                         #[cfg(windows)]
-                        if !has_real_frame && paired_controller && peer_ready
+                        if !has_real_frame
+                            && paired_controller
+                            && peer_ready
                             && vid_telemetry.enet_peer_connected.load(Ordering::Acquire)
-                            && wake.due(Instant::now())
+                            && vid_thread_stop.load(Ordering::Acquire)
                         {
-                            let selected = vid_capture_target.lock().ok()
-                                .and_then(|target| target.0.then(|| target.1.clone()).flatten());
-                            if let (Some(cap), Some(name)) = (&capturer, selected) {
+                            let capture_ready = capturer.as_ref().is_some_and(|cap| {
                                 let output = &cap.active_output().output_name;
-                                if output.eq_ignore_ascii_case(&name)
-                                    && crate::vda::is_exclusive_virtual_output(output)
-                                    && vid_thread_stop.load(Ordering::Acquire)
-                                {
-                                    match crate::lock_screen::wake_locked_default() {
-                                        Ok(true) => vid_thread_logs.info("capture", "Locked Default desktop: sent one relative mouse wake"),
-                                        Ok(false) => vid_thread_logs.info("capture", "Skipped lock wake: no confirmed locked Default desktop"),
-                                        Err(e) => vid_thread_logs.warn("capture", format!("Lock wake failed: {e}")),
+                                vid_capture_target.lock().ok().is_some_and(|target| {
+                                    crate::lock_screen::capture_target_allows_first_frame_wake(
+                                        output,
+                                        target.0,
+                                        target.1.as_deref(),
+                                        crate::vda::is_exclusive_virtual_output,
+                                    )
+                                })
+                            });
+                            if capture_ready {
+                                if let Some(attempt) = wake.due(Instant::now()) {
+                                    let attempt_no = match attempt {
+                                        crate::lock_screen::WakeAttempt::Initial => 1,
+                                        crate::lock_screen::WakeAttempt::Retry => 2,
+                                    };
+                                    match crate::lock_screen::wake_stalled_first_frame(attempt) {
+                                        Ok(crate::lock_screen::WakeOutcome::WokeMouse {
+                                            desktop,
+                                            locked,
+                                            redraw,
+                                        }) => {
+                                            let locked_str = match locked {
+                                                Some(true) => "true",
+                                                Some(false) => "false",
+                                                None => "unknown",
+                                            };
+                                            let action = if redraw {
+                                                "sent 1px relative mouse wake + desktop redraw"
+                                            } else {
+                                                "sent 1px relative mouse wake"
+                                            };
+                                            vid_thread_logs.info(
+                                                "capture",
+                                                format!(
+                                                    "First-frame wake (attempt {attempt_no}, desktop={desktop}, locked={locked_str}): {action}"
+                                                ),
+                                            );
+                                        }
+                                        Ok(crate::lock_screen::WakeOutcome::DismissedScreensaver) => {
+                                            vid_thread_logs.info(
+                                                "capture",
+                                                format!(
+                                                    "First-frame wake (attempt {attempt_no}): dismissed active screensaver desktop"
+                                                ),
+                                            );
+                                        }
+                                        Ok(crate::lock_screen::WakeOutcome::SkippedInactiveSession) => {
+                                            vid_thread_logs.info(
+                                                "capture",
+                                                format!(
+                                                    "Skipped first-frame wake (attempt {attempt_no}): session is not active interactive"
+                                                ),
+                                            );
+                                        }
+                                        Ok(crate::lock_screen::WakeOutcome::SkippedDesktopMismatch {
+                                            thread,
+                                            active,
+                                        }) => {
+                                            vid_thread_logs.info(
+                                                "capture",
+                                                format!(
+                                                    "Skipped first-frame wake (attempt {attempt_no}): desktop mismatch (thread={thread:?}, active={active:?})"
+                                                ),
+                                            );
+                                        }
+                                        Err(e) => vid_thread_logs.warn(
+                                            "capture",
+                                            format!("First-frame wake (attempt {attempt_no}) failed: {e}"),
+                                        ),
                                     }
                                 }
                             }
                         }
                         #[cfg(windows)]
                         if is_new_real_frame && wake.record_frame() {
-                            vid_thread_logs.info("capture", "First real frame received after lock wake check");
+                            vid_thread_logs.info("capture", "First real frame received after display wake");
                         }
 
                         // Handle static desktop / pure-cursor wakeups without spinning CPU or trapping MFT frames

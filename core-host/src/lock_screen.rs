@@ -1,4 +1,4 @@
-//! Bootstrap a static Winlogon desktop when duplication reports only cursor updates.
+//! Bootstrap stalled first frames on locked, display-off, or static desktops.
 use crate::capture::DxgiOutputInfo;
 use crate::input::windows_impl::{input_desktop, thread_desktop_name};
 use std::time::{Duration, Instant};
@@ -10,37 +10,77 @@ use windows::Win32::System::RemoteDesktop::{
     WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK,
 };
 
-// Owned by the video thread, not by a capturer. Reopening DXGI must not repeat the move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WakeAttempt {
+    Initial,
+    Retry,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WakeOutcome {
+    WokeMouse {
+        desktop: &'static str,
+        locked: Option<bool>,
+        redraw: bool,
+    },
+    DismissedScreensaver,
+    SkippedInactiveSession,
+    SkippedDesktopMismatch {
+        thread: Option<String>,
+        active: Option<String>,
+    },
+}
+
+// Owned by the video thread, not by a capturer. Reopening DXGI must not repeat the move
+// once a real frame has been delivered.
 #[derive(Default)]
 pub(crate) enum FirstFrameWake {
     #[default]
     Waiting,
     Armed(Instant),
-    Checked,
+    RetryArmed(Instant),
+    Exhausted,
     Finished,
 }
 
 impl FirstFrameWake {
-    pub fn due(&mut self, now: Instant) -> bool {
-        match self {
-            Self::Waiting => *self = Self::Armed(now + Duration::from_millis(650)),
-            Self::Armed(deadline) if now >= *deadline => {
-                *self = Self::Checked;
-                return true;
+    const INITIAL_DELAY: Duration = Duration::from_millis(350);
+    const RETRY_DELAY: Duration = Duration::from_millis(1_800);
+
+    pub fn due(&mut self, now: Instant) -> Option<WakeAttempt> {
+        match *self {
+            Self::Waiting => {
+                *self = Self::Armed(now + Self::INITIAL_DELAY);
+                None
             }
-            _ => {}
+            Self::Armed(deadline) if now >= deadline => {
+                *self = Self::RetryArmed(now + Self::RETRY_DELAY);
+                Some(WakeAttempt::Initial)
+            }
+            Self::RetryArmed(deadline) if now >= deadline => {
+                *self = Self::Exhausted;
+                Some(WakeAttempt::Retry)
+            }
+            _ => None,
         }
-        false
     }
 
     pub fn record_frame(&mut self) -> bool {
-        let checked = matches!(self, Self::Checked);
+        let woke = matches!(self, Self::RetryArmed(_) | Self::Exhausted);
         *self = Self::Finished;
-        checked
+        woke
     }
 }
 
-fn locked_session() -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionLockState {
+    ActiveLocked,
+    ActiveUnlocked,
+    Inactive,
+    Unknown,
+}
+
+fn query_session_lock_state() -> SessionLockState {
     let mut buffer = windows::core::PWSTR::null();
     let mut size = 0;
     unsafe {
@@ -54,60 +94,217 @@ fn locked_session() -> bool {
         .is_err()
             || buffer.is_null()
         {
-            return false;
+            return SessionLockState::Unknown;
         }
-        let locked = if size as usize >= std::mem::size_of::<WTSINFOEXW>() {
+        let state = if size as usize >= std::mem::size_of::<WTSINFOEXW>() {
             let info = &*buffer.0.cast::<WTSINFOEXW>();
-            info.Level == 1
-                && info.Data.WTSInfoExLevel1.SessionId != 0
-                && info.Data.WTSInfoExLevel1.SessionState == WTSActive
-                && info.Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK as i32
+            if info.Level != 1 {
+                SessionLockState::Unknown
+            } else if info.Data.WTSInfoExLevel1.SessionId == 0
+                || info.Data.WTSInfoExLevel1.SessionState != WTSActive
+            {
+                SessionLockState::Inactive
+            } else if info.Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK as i32 {
+                SessionLockState::ActiveLocked
+            } else {
+                SessionLockState::ActiveUnlocked
+            }
         } else {
-            false
+            SessionLockState::Unknown
         };
         WTSFreeMemory(buffer.0.cast());
-        locked
+        state
     }
 }
 
-fn same_default(thread: Option<&str>, active: Option<&str>) -> bool {
-    [thread, active]
-        .iter()
-        .all(|name| name.is_some_and(|v| v.eq_ignore_ascii_case("Default")))
+fn same_wakeable_desktop(thread: Option<&str>, active: Option<&str>) -> Option<&'static str> {
+    let (Some(t), Some(a)) = (thread, active) else {
+        return None;
+    };
+    if t.eq_ignore_ascii_case("Default") && a.eq_ignore_ascii_case("Default") {
+        Some("Default")
+    } else if t.eq_ignore_ascii_case("Winlogon") && a.eq_ignore_ascii_case("Winlogon") {
+        Some("Winlogon")
+    } else {
+        None
+    }
 }
 
-pub(crate) fn wake_locked_default() -> Result<bool, crate::input::InputError> {
+pub(crate) fn capture_target_allows_first_frame_wake(
+    active_output: &str,
+    use_virtual: bool,
+    target_output: Option<&str>,
+    is_exclusive_virtual: impl FnOnce(&str) -> bool,
+) -> bool {
+    if use_virtual {
+        target_output.is_some_and(|name| active_output.eq_ignore_ascii_case(name))
+            && is_exclusive_virtual(active_output)
+    } else {
+        target_output.map_or(true, |name| active_output.eq_ignore_ascii_case(name))
+    }
+}
+
+pub(crate) fn wake_stalled_first_frame(
+    attempt: WakeAttempt,
+) -> Result<WakeOutcome, crate::input::InputError> {
     use crate::input::{windows_impl::inject_win32, InputEvent};
-    if !same_default(
-        thread_desktop_name().as_deref(),
-        input_desktop(false).ok().as_deref(),
-    ) || !locked_session()
-    {
-        return Ok(false);
+
+    // Reset display-idle timer and dismiss any active Screen-saver desktop window.
+    crate::vda::try_wake_display_and_dismiss_screensaver();
+
+    let session_state = query_session_lock_state();
+    if matches!(session_state, SessionLockState::Inactive) {
+        return Ok(WakeOutcome::SkippedInactiveSession);
     }
-    // Fixed local event only. No queued controller input is forwarded or replayed.
-    inject_win32(InputEvent::MouseMoveRelative { dx: 1, dy: 0 }, None)?;
-    Ok(true)
+
+    let thread = thread_desktop_name();
+    let active = input_desktop(false).ok();
+    let Some(desktop) = same_wakeable_desktop(thread.as_deref(), active.as_deref()) else {
+        if active
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case("Screen-saver"))
+        {
+            return Ok(WakeOutcome::DismissedScreensaver);
+        }
+        return Ok(WakeOutcome::SkippedDesktopMismatch { thread, active });
+    };
+
+    let (dx, redraw) = match attempt {
+        WakeAttempt::Initial => (1, false),
+        WakeAttempt::Retry => {
+            // If the first HID nudge still did not produce a presented frame (e.g. a static
+            // awake desktop where cursor motion only updated the hardware cursor overlay),
+            // request a desktop repaint before nudging 1px back.
+            unsafe {
+                let _ = RedrawWindow(None, None, None, RDW_INVALIDATE | RDW_ALLCHILDREN);
+            }
+            (-1, true)
+        }
+    };
+
+    // Fixed local 1px relative move only: wakes Windows display-off sessions (Reason InputHid)
+    // on both locked and unlocked desktops without clicking, pressing keys, or replaying input.
+    inject_win32(InputEvent::MouseMoveRelative { dx, dy: 0 }, None)?;
+
+    let locked = match session_state {
+        SessionLockState::ActiveLocked => Some(true),
+        SessionLockState::ActiveUnlocked => Some(false),
+        SessionLockState::Unknown | SessionLockState::Inactive => None,
+    };
+    Ok(WakeOutcome::WokeMouse {
+        desktop,
+        locked,
+        redraw,
+    })
 }
 
 #[test]
-fn wake_requires_matching_desktops_and_is_once_per_stream() {
-    assert!(same_default(Some("Default"), Some("default")));
-    assert!(!same_default(None, Some("Default")));
-    assert!(!same_default(Some("Default"), Some("Winlogon")));
-    assert!(!same_default(Some("Winlogon"), Some("Winlogon")));
+fn wake_requires_matching_desktops_and_is_bounded_per_stream() {
+    assert_eq!(
+        same_wakeable_desktop(Some("Default"), Some("default")),
+        Some("Default")
+    );
+    assert_eq!(
+        same_wakeable_desktop(Some("Winlogon"), Some("winlogon")),
+        Some("Winlogon")
+    );
+    assert_eq!(same_wakeable_desktop(None, Some("Default")), None);
+    assert_eq!(
+        same_wakeable_desktop(Some("Default"), Some("Winlogon")),
+        None
+    );
+    assert_eq!(
+        same_wakeable_desktop(Some("Winlogon"), Some("Default")),
+        None
+    );
+    assert_eq!(
+        same_wakeable_desktop(Some("Screen-saver"), Some("Screen-saver")),
+        None
+    );
+
     let now = Instant::now();
     let mut wake = FirstFrameWake::default();
-    assert!(!wake.due(now));
-    assert!(!wake.due(now + Duration::from_millis(649)));
-    assert!(wake.due(now + Duration::from_millis(650)));
-    assert!(!wake.due(now + Duration::from_secs(12)));
+    assert_eq!(wake.due(now), None);
+    assert_eq!(wake.due(now + Duration::from_millis(349)), None);
+    assert_eq!(
+        wake.due(now + Duration::from_millis(350)),
+        Some(WakeAttempt::Initial)
+    );
+    assert_eq!(
+        wake.due(now + Duration::from_millis(2_149)),
+        None
+    );
+    assert_eq!(
+        wake.due(now + Duration::from_millis(2_150)),
+        Some(WakeAttempt::Retry)
+    );
+    assert_eq!(wake.due(now + Duration::from_secs(12)), None);
     assert!(wake.record_frame());
     assert!(!wake.record_frame());
+
+    // Frame arriving after Initial cancels Retry permanently.
+    let mut after_initial = FirstFrameWake::default();
+    assert_eq!(after_initial.due(now), None);
+    assert_eq!(
+        after_initial.due(now + Duration::from_millis(350)),
+        Some(WakeAttempt::Initial)
+    );
+    assert!(after_initial.record_frame());
+    assert_eq!(after_initial.due(now + Duration::from_secs(10)), None);
+
+    // Fast natural first frame prevents any wake attempt.
     let mut fast = FirstFrameWake::default();
-    assert!(!fast.due(now));
+    assert_eq!(fast.due(now), None);
     assert!(!fast.record_frame());
-    assert!(!fast.due(now + Duration::from_secs(4)));
+    assert_eq!(fast.due(now + Duration::from_secs(4)), None);
+}
+
+#[test]
+fn capture_target_gate_preserves_exclusive_virtual_privacy_and_allows_physical_mode() {
+    assert!(capture_target_allows_first_frame_wake(
+        r"\\.\DISPLAY25",
+        true,
+        Some(r"\\.\display25"),
+        |_| true
+    ));
+    // Must never wake if exclusive virtual target is not actually exclusive or mismatched.
+    assert!(!capture_target_allows_first_frame_wake(
+        r"\\.\DISPLAY25",
+        true,
+        Some(r"\\.\DISPLAY25"),
+        |_| false
+    ));
+    assert!(!capture_target_allows_first_frame_wake(
+        r"\\.\DISPLAY1",
+        true,
+        Some(r"\\.\DISPLAY25"),
+        |_| true
+    ));
+    assert!(!capture_target_allows_first_frame_wake(
+        r"\\.\DISPLAY25",
+        true,
+        None,
+        |_| true
+    ));
+    // Physical / non-exclusive capture mode wakes on the active output when target matches or is unspecified.
+    assert!(capture_target_allows_first_frame_wake(
+        r"\\.\DISPLAY1",
+        false,
+        None,
+        |_| false
+    ));
+    assert!(capture_target_allows_first_frame_wake(
+        r"\\.\DISPLAY1",
+        false,
+        Some(r"\\.\display1"),
+        |_| false
+    ));
+    assert!(!capture_target_allows_first_frame_wake(
+        r"\\.\DISPLAY2",
+        false,
+        Some(r"\\.\DISPLAY1"),
+        |_| false
+    ));
 }
 
 fn on_logon_desktop() -> bool {

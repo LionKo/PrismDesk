@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 /// Official SudoMaker Virtual Display Adapter (SudoVDA 0.2.x) device interface GUID:
@@ -287,6 +289,9 @@ pub trait DisplayTopologyBackend: Send + Sync {
     fn extra_virtual_output_names(&self) -> Vec<String> {
         Vec::new()
     }
+    fn reconcile_exclusive_topology(&self) -> Result<ExclusiveTopologyReconcileOutcome, VdaError> {
+        Ok(ExclusiveTopologyReconcileOutcome::Intact)
+    }
 }
 
 /// Real Windows backend using SetupAPI + `QueryDisplayConfig` / `SetDisplayConfig`.
@@ -419,6 +424,17 @@ impl DisplayTopologyBackend for WindowsDisplayBackend {
         #[cfg(not(windows))]
         {
             Vec::new()
+        }
+    }
+
+    fn reconcile_exclusive_topology(&self) -> Result<ExclusiveTopologyReconcileOutcome, VdaError> {
+        #[cfg(windows)]
+        {
+            windows_impl::reconcile_exclusive_virtual_topology()
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(ExclusiveTopologyReconcileOutcome::NotExclusive)
         }
     }
 }
@@ -578,25 +594,39 @@ impl VirtualDisplayManager {
         let effective_exclusive = exclusive && guard.ensure_only_display && guard.headless_mode;
         // Idempotent fast-path: if the primary virtual display is already active at the exact
         // requested mode and exclusivity, keep it (and any user-added extra virtual displays) intact.
+        // In exclusive mode, verify/reconcile Windows display topology rather than blindly
+        // returning early if the OS silently re-enabled physical monitors or shifted the primary.
         if guard.exclusive_active == effective_exclusive
             && guard.active_mode == Some((width, height, refresh_hz))
             && self.backend.active_virtual_output_name().is_some()
         {
-            let sudovda_ok = guard.last_detection.sudovda_detected;
-            return Ok(VirtualDisplayState {
-                sudovda_ok,
-                ensure_only_display: guard.ensure_only_display,
-                headless_mode: guard.headless_mode,
-                privacy_mode_ready: compute_privacy_mode_ready(
-                    guard.ensure_only_display,
-                    guard.headless_mode,
+            let fast_path_ok = if effective_exclusive {
+                matches!(
+                    self.backend.reconcile_exclusive_topology(),
+                    Ok(ExclusiveTopologyReconcileOutcome::Intact
+                        | ExclusiveTopologyReconcileOutcome::Reapplied { .. }
+                        | ExclusiveTopologyReconcileOutcome::Recreated { .. })
+                )
+            } else {
+                true
+            };
+            if fast_path_ok {
+                let sudovda_ok = guard.last_detection.sudovda_detected;
+                return Ok(VirtualDisplayState {
                     sudovda_ok,
-                ),
-                exclusive_active: guard.exclusive_active,
-                active_mode: guard.active_mode,
-                has_restore_snapshot: guard.saved_snapshot.is_some(),
-                device_path: guard.last_detection.sudovda_device_path.clone(),
-            });
+                    ensure_only_display: guard.ensure_only_display,
+                    headless_mode: guard.headless_mode,
+                    privacy_mode_ready: compute_privacy_mode_ready(
+                        guard.ensure_only_display,
+                        guard.headless_mode,
+                        sudovda_ok,
+                    ),
+                    exclusive_active: guard.exclusive_active,
+                    active_mode: guard.active_mode,
+                    has_restore_snapshot: guard.saved_snapshot.is_some(),
+                    device_path: guard.last_detection.sudovda_device_path.clone(),
+                });
+            }
         }
 
         if guard.saved_snapshot.is_none() {
@@ -689,7 +719,8 @@ impl Drop for VirtualDisplayManager {
 
 #[cfg(windows)]
 pub(crate) use windows_impl::{
-    is_exclusive_virtual_output, refresh_exclusive_virtual_display,
+    is_exclusive_virtual_output, probe_exclusive_virtual_topology_intact,
+    reconcile_exclusive_virtual_topology, refresh_exclusive_virtual_display,
     try_wake_display_and_dismiss_screensaver,
 };
 
@@ -1039,6 +1070,8 @@ mod windows_impl {
     struct ActiveSudoVdaSession {
         handle_raw: usize,
         monitors: Vec<ActiveVirtualMonitor>,
+        exclusive: bool,
+        primary_mode: (u32, u32, u32),
         ping_stop: Arc<AtomicBool>,
         ping_thread: Option<JoinHandle<()>>,
     }
@@ -1762,6 +1795,8 @@ mod windows_impl {
                 *guard = Some(ActiveSudoVdaSession {
                     handle_raw: handle.0 as usize,
                     monitors: Vec::new(),
+                    exclusive: false,
+                    primary_mode: (0, 0, 0),
                     ping_stop,
                     ping_thread,
                 });
@@ -1844,6 +1879,246 @@ mod windows_impl {
 
     fn matches_virtual_target(path: &DISPLAYCONFIG_PATH_INFO, mon: &ActiveVirtualMonitor) -> bool {
         matches_add_out_target(path, &mon.target)
+    }
+
+    fn summarize_active_paths(
+        paths: &[DISPLAYCONFIG_PATH_INFO],
+        modes: &[DISPLAYCONFIG_MODE_INFO],
+        monitors: &[ActiveVirtualMonitor],
+        primary_mon: &ActiveVirtualMonitor,
+    ) -> Vec<ActivePathTopologySummary> {
+        paths
+            .iter()
+            .map(|p| {
+                let (pos_x, pos_y) = unsafe {
+                    let s_idx = p.sourceInfo.Anonymous.modeInfoIdx as usize;
+                    modes
+                        .get(s_idx)
+                        .filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+                        .map(|m| {
+                            (
+                                m.Anonymous.sourceMode.position.x,
+                                m.Anonymous.sourceMode.position.y,
+                            )
+                        })
+                        .unwrap_or((0, 0))
+                };
+                ActivePathTopologySummary {
+                    matches_expected_virtual: monitors
+                        .iter()
+                        .any(|m| matches_virtual_target(p, m)),
+                    is_primary_virtual: matches_virtual_target(p, primary_mon),
+                    pos_x,
+                    pos_y,
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) fn probe_exclusive_virtual_topology_intact() -> Option<bool> {
+        let (monitors, primary_mon) = {
+            let slot = ACTIVE_SUDOVDA.lock().ok()?;
+            let session = slot.as_ref()?;
+            if !session.exclusive {
+                return None;
+            }
+            let primary = session.monitors.iter().find(|m| m.slot == 0)?.clone();
+            (session.monitors.clone(), primary)
+        };
+        let Ok((paths, modes)) = query_raw_active_config() else {
+            return Some(false);
+        };
+        let summaries = summarize_active_paths(&paths, &modes, &monitors, &primary_mon);
+        Some(matches!(
+            classify_exclusive_topology(&summaries, monitors.len()),
+            ExclusiveTopologyDrift::Intact
+        ))
+    }
+
+    pub(crate) fn reconcile_exclusive_virtual_topology(
+    ) -> Result<ExclusiveTopologyReconcileOutcome, VdaError> {
+        let (monitors, primary_mon, primary_mode) = {
+            let slot = ACTIVE_SUDOVDA
+                .lock()
+                .map_err(|_| VdaError::TopologyError("ACTIVE_SUDOVDA mutex poisoned".into()))?;
+            let Some(session) = slot.as_ref() else {
+                return Ok(ExclusiveTopologyReconcileOutcome::NotExclusive);
+            };
+            if !session.exclusive {
+                return Ok(ExclusiveTopologyReconcileOutcome::NotExclusive);
+            }
+            let Some(primary) = session.monitors.iter().find(|m| m.slot == 0).cloned() else {
+                return Ok(ExclusiveTopologyReconcileOutcome::NotExclusive);
+            };
+            (session.monitors.clone(), primary, session.primary_mode)
+        };
+
+        let (paths, modes) = query_raw_active_config()?;
+        let prev_active_paths = paths.len();
+        let summaries = summarize_active_paths(&paths, &modes, &monitors, &primary_mon);
+
+        match classify_exclusive_topology(&summaries, monitors.len()) {
+            ExclusiveTopologyDrift::Intact => Ok(ExclusiveTopologyReconcileOutcome::Intact),
+            ExclusiveTopologyDrift::UnexpectedPathsPresent { primary_pos, .. }
+            | ExclusiveTopologyDrift::PrimaryOffOrigin { primary_pos } => {
+                let (w, h, hz) = primary_mode;
+                let mut last_status = WIN32_ERROR_ACCESS_DENIED;
+                let mut last_ctx = DisplayDesktopContext::default();
+
+                for attempt in 0..=EXCLUSIVE_SET_DISPLAY_CONFIG_RETRY_BACKOFFS_MS.len() {
+                    let still_exclusive = ACTIVE_SUDOVDA
+                        .lock()
+                        .ok()
+                        .and_then(|s| s.as_ref().map(|sess| sess.exclusive))
+                        .unwrap_or(false);
+                    if !still_exclusive {
+                        return Ok(ExclusiveTopologyReconcileOutcome::NotExclusive);
+                    }
+
+                    let monitors_attempt = monitors.clone();
+                    let primary_attempt = primary_mon.clone();
+                    let outcome = run_on_active_input_desktop(move |base_ctx| {
+                        let (cur_paths, mut cur_modes) = query_raw_active_config().map_err(|e| {
+                            VdaError::TopologyError(format!(
+                                "Failed to query active display config for exclusive topology reconcile: {e}"
+                            ))
+                        })?;
+                        let active_path_count = cur_paths.len();
+                        let kept_paths: Vec<DISPLAYCONFIG_PATH_INFO> = cur_paths
+                            .into_iter()
+                            .filter(|p| {
+                                monitors_attempt
+                                    .iter()
+                                    .any(|m| matches_virtual_target(p, m))
+                            })
+                            .collect();
+                        let primary_path = kept_paths
+                            .iter()
+                            .find(|p| matches_virtual_target(p, &primary_attempt))
+                            .ok_or_else(|| {
+                                VdaError::TopologyError(
+                                    "Primary virtual display path missing during exclusive topology reconcile"
+                                        .to_string(),
+                                )
+                            })?;
+
+                        let status = unsafe {
+                            let primary_s_idx =
+                                primary_path.sourceInfo.Anonymous.modeInfoIdx as usize;
+                            let (primary_x, primary_y) = cur_modes
+                                .get(primary_s_idx)
+                                .filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+                                .map(|m| {
+                                    (
+                                        m.Anonymous.sourceMode.position.x,
+                                        m.Anonymous.sourceMode.position.y,
+                                    )
+                                })
+                                .unwrap_or((0, 0));
+
+                            let mut shifted_indices = std::collections::HashSet::new();
+                            for kp in &kept_paths {
+                                let s_idx = kp.sourceInfo.Anonymous.modeInfoIdx as usize;
+                                if shifted_indices.insert(s_idx) {
+                                    if let Some(m) = cur_modes.get_mut(s_idx) {
+                                        if m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+                                            m.Anonymous.sourceMode.position.x -= primary_x;
+                                            m.Anonymous.sourceMode.position.y -= primary_y;
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(m) = cur_modes.get_mut(primary_s_idx) {
+                                if m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+                                    m.Anonymous.sourceMode.position.x = 0;
+                                    m.Anonymous.sourceMode.position.y = 0;
+                                    if w > 0 && h > 0 {
+                                        m.Anonymous.sourceMode.width = w;
+                                        m.Anonymous.sourceMode.height = h;
+                                    }
+                                }
+                            }
+
+                            SetDisplayConfig(
+                                Some(&kept_paths),
+                                Some(&cur_modes),
+                                SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
+                            )
+                        };
+
+                        let mut ctx = base_ctx.clone();
+                        ctx.active_path_count = Some(active_path_count);
+                        Ok((status, ctx))
+                    })?;
+
+                    let (status, ctx) = outcome;
+                    if status == 0 {
+                        std::thread::sleep(Duration::from_millis(200));
+                        let primary_output_name =
+                            resolve_added_display_gdi_name(&primary_mon.target)
+                                .unwrap_or_else(|| primary_mon.output_name.clone());
+                        if let Ok(mut slot) = ACTIVE_SUDOVDA.lock() {
+                            if let Some(sess) = slot.as_mut() {
+                                if let Some(m) = sess.monitors.iter_mut().find(|m| m.slot == 0) {
+                                    m.output_name = primary_output_name.clone();
+                                }
+                            }
+                        }
+                        if w > 0 && h > 0 && hz > 0 {
+                            ensure_gdi_display_mode(&primary_output_name, w, h, hz);
+                        }
+                        return Ok(ExclusiveTopologyReconcileOutcome::Reapplied {
+                            primary_output_name,
+                            prev_active_paths,
+                            prev_primary_pos: primary_pos,
+                        });
+                    }
+                    last_status = status;
+                    last_ctx = ctx;
+
+                    if should_retry_set_display_config_status(status) {
+                        if let Some(&delay_ms) =
+                            EXCLUSIVE_SET_DISPLAY_CONFIG_RETRY_BACKOFFS_MS.get(attempt)
+                        {
+                            try_wake_display_and_dismiss_screensaver();
+                            std::thread::sleep(Duration::from_millis(delay_ms));
+                            continue;
+                        }
+                    }
+                    break;
+                }
+
+                Err(format_exclusive_set_display_config_error(
+                    last_status,
+                    Some(&last_ctx),
+                ))
+            }
+            ExclusiveTopologyDrift::PrimaryMissing => {
+                if monitors.len() == 1 {
+                    let still_exclusive = ACTIVE_SUDOVDA
+                        .lock()
+                        .ok()
+                        .and_then(|s| s.as_ref().map(|sess| sess.exclusive))
+                        .unwrap_or(false);
+                    if !still_exclusive {
+                        return Ok(ExclusiveTopologyReconcileOutcome::NotExclusive);
+                    }
+                    let (w, h, hz) = primary_mode;
+                    validate_display_mode(w, h, hz)?;
+                    apply_virtual_only_live(w, h, hz, true)?;
+                    let primary_output_name = active_virtual_output_name_live()
+                        .unwrap_or_else(|| primary_mon.output_name.clone());
+                    Ok(ExclusiveTopologyReconcileOutcome::Recreated {
+                        primary_output_name,
+                    })
+                } else {
+                    Err(VdaError::TopologyError(
+                        "Primary exclusive virtual display missing from active paths while extra virtual displays exist"
+                            .to_string(),
+                    ))
+                }
+            }
+        }
     }
 
     fn apply_exclusive_virtual_blackout_with_retry(
@@ -2086,6 +2361,8 @@ mod windows_impl {
                 *slot = Some(ActiveSudoVdaSession {
                     handle_raw: handle.0 as usize,
                     monitors: vec![mon],
+                    exclusive,
+                    primary_mode: (width, height, refresh_hz),
                     ping_stop,
                     ping_thread,
                 });
@@ -2205,6 +2482,160 @@ const WIN32_ERROR_ACCESS_DENIED: i32 = 5;
 const EXCLUSIVE_SET_DISPLAY_CONFIG_RETRY_BACKOFFS_MS: &[u64] = &[100, 200, 300, 400];
 const RESTORE_SET_DISPLAY_CONFIG_RETRY_BACKOFFS_MS: &[u64] = &[100, 200];
 
+/// Minimal summary of one active Windows display path used for pure exclusive-topology drift checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActivePathTopologySummary {
+    pub matches_expected_virtual: bool,
+    pub is_primary_virtual: bool,
+    pub pos_x: i32,
+    pub pos_y: i32,
+}
+
+/// Pure classification of whether an exclusive virtual display topology has drifted from
+/// its expected state (only our SudoVDA monitors active, with `slot == 0` primary at `(0, 0)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExclusiveTopologyDrift {
+    Intact,
+    PrimaryMissing,
+    UnexpectedPathsPresent {
+        unexpected_count: usize,
+        primary_pos: (i32, i32),
+    },
+    PrimaryOffOrigin {
+        primary_pos: (i32, i32),
+    },
+}
+
+/// Classifies active display paths against our active exclusive SudoVDA session.
+///
+/// Returns `Intact` ONLY when:
+/// - `expected_virtual_count > 0`,
+/// - every active path belongs to our active SudoVDA monitors (`slot == 0` and any user-added `slot > 0`),
+/// - `slot == 0` primary virtual monitor is present in active paths, AND
+/// - `slot == 0` sits at `(0, 0)`.
+pub fn classify_exclusive_topology(
+    paths: &[ActivePathTopologySummary],
+    expected_virtual_count: usize,
+) -> ExclusiveTopologyDrift {
+    if expected_virtual_count == 0 {
+        return ExclusiveTopologyDrift::PrimaryMissing;
+    }
+    let Some(primary) = paths.iter().find(|p| p.is_primary_virtual) else {
+        return ExclusiveTopologyDrift::PrimaryMissing;
+    };
+    let primary_pos = (primary.pos_x, primary.pos_y);
+    let unexpected_count = paths.iter().filter(|p| !p.matches_expected_virtual).count();
+    if unexpected_count > 0 {
+        return ExclusiveTopologyDrift::UnexpectedPathsPresent {
+            unexpected_count,
+            primary_pos,
+        };
+    }
+    if primary_pos != (0, 0) {
+        return ExclusiveTopologyDrift::PrimaryOffOrigin { primary_pos };
+    }
+    ExclusiveTopologyDrift::Intact
+}
+
+/// Result of reconciling an exclusive virtual display session against Windows display topology.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExclusiveTopologyReconcileOutcome {
+    NotExclusive,
+    Intact,
+    Reapplied {
+        primary_output_name: String,
+        prev_active_paths: usize,
+        prev_primary_pos: (i32, i32),
+    },
+    Recreated {
+        primary_output_name: String,
+    },
+}
+
+/// Rate-limits exclusive virtual topology self-healing reapplies (`cooldown = 2s`, max `5`
+/// reapplies per `60s` sliding window, resets cleanly after `30s` of continuous intact state)
+/// so the host can never fight the OS display driver in a tight loop.
+#[derive(Debug, Clone)]
+pub struct ExclusiveTopologyGuard {
+    cooldown: Duration,
+    window: Duration,
+    max_reapplies_in_window: usize,
+    intact_reset_after: Duration,
+    reapply_times: VecDeque<Instant>,
+    last_reapply_at: Option<Instant>,
+    intact_since: Option<Instant>,
+}
+
+impl Default for ExclusiveTopologyGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ExclusiveTopologyGuard {
+    pub const COOLDOWN: Duration = Duration::from_secs(2);
+    pub const WINDOW: Duration = Duration::from_secs(60);
+    pub const MAX_REAPPLIES_IN_WINDOW: usize = 5;
+    pub const INTACT_RESET_AFTER: Duration = Duration::from_secs(30);
+
+    pub fn new() -> Self {
+        Self {
+            cooldown: Self::COOLDOWN,
+            window: Self::WINDOW,
+            max_reapplies_in_window: Self::MAX_REAPPLIES_IN_WINDOW,
+            intact_reset_after: Self::INTACT_RESET_AFTER,
+            reapply_times: VecDeque::new(),
+            last_reapply_at: None,
+            intact_since: None,
+        }
+    }
+
+    fn prune(&mut self, now: Instant) {
+        while let Some(&front) = self.reapply_times.front() {
+            if now.saturating_duration_since(front) >= self.window {
+                self.reapply_times.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn can_reapply(&mut self, now: Instant) -> bool {
+        self.prune(now);
+        if self
+            .last_reapply_at
+            .is_some_and(|t| now.saturating_duration_since(t) < self.cooldown)
+        {
+            return false;
+        }
+        self.reapply_times.len() < self.max_reapplies_in_window
+    }
+
+    pub fn record_reapply(&mut self, now: Instant) {
+        self.prune(now);
+        self.reapply_times.push_back(now);
+        self.last_reapply_at = Some(now);
+        self.intact_since = None;
+    }
+
+    pub fn record_drift(&mut self) {
+        self.intact_since = None;
+    }
+
+    pub fn record_intact(&mut self, now: Instant) {
+        self.prune(now);
+        let since = *self.intact_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= self.intact_reset_after {
+            self.reapply_times.clear();
+            self.last_reapply_at = None;
+        }
+    }
+
+    pub fn reapplies_in_window(&self) -> usize {
+        self.reapply_times.len()
+    }
+}
+
 /// Diagnostic snapshot captured when invoking Win32 display topology APIs (`SetDisplayConfig`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct DisplayDesktopContext {
@@ -2320,6 +2751,8 @@ mod tests {
         apply_calls: AtomicUsize,
         restore_calls: AtomicUsize,
         extend_calls: AtomicUsize,
+        reconcile_calls: AtomicUsize,
+        reconcile_result: Mutex<Result<ExclusiveTopologyReconcileOutcome, String>>,
         extras: Mutex<Vec<String>>,
     }
 
@@ -2332,6 +2765,8 @@ mod tests {
                 apply_calls: AtomicUsize::new(0),
                 restore_calls: AtomicUsize::new(0),
                 extend_calls: AtomicUsize::new(0),
+                reconcile_calls: AtomicUsize::new(0),
+                reconcile_result: Mutex::new(Ok(ExclusiveTopologyReconcileOutcome::Intact)),
                 extras: Mutex::new(Vec::new()),
             }
         }
@@ -2422,6 +2857,16 @@ mod tests {
 
         fn extra_virtual_output_names(&self) -> Vec<String> {
             self.extras.lock().unwrap().clone()
+        }
+
+        fn reconcile_exclusive_topology(
+            &self,
+        ) -> Result<ExclusiveTopologyReconcileOutcome, VdaError> {
+            self.reconcile_calls.fetch_add(1, Ordering::SeqCst);
+            match &*self.reconcile_result.lock().unwrap() {
+                Ok(outcome) => Ok(outcome.clone()),
+                Err(msg) => Err(VdaError::TopologyError(msg.clone())),
+            }
         }
     }
 
@@ -2721,5 +3166,154 @@ mod tests {
         assert!(!path.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exclusive_topology_drift_classification_handles_all_cases() {
+        let p = |matches_expected_virtual, is_primary_virtual, pos_x, pos_y| {
+            ActivePathTopologySummary {
+                matches_expected_virtual,
+                is_primary_virtual,
+                pos_x,
+                pos_y,
+            }
+        };
+
+        // Single exclusive primary at (0, 0) -> Intact
+        assert_eq!(
+            classify_exclusive_topology(&[p(true, true, 0, 0)], 1),
+            ExclusiveTopologyDrift::Intact
+        );
+
+        // Primary at (0, 0) + user-added extra virtual display at (2560, 0) -> Intact
+        assert_eq!(
+            classify_exclusive_topology(&[p(true, true, 0, 0), p(true, false, 2560, 0)], 2),
+            ExclusiveTopologyDrift::Intact
+        );
+
+        // Physical monitors woke up on the side and pushed primary virtual to (4480, 0)
+        assert_eq!(
+            classify_exclusive_topology(
+                &[
+                    p(false, false, 0, 0),
+                    p(false, false, 1920, 0),
+                    p(true, true, 4480, 0),
+                ],
+                1
+            ),
+            ExclusiveTopologyDrift::UnexpectedPathsPresent {
+                unexpected_count: 2,
+                primary_pos: (4480, 0),
+            }
+        );
+
+        // Physical monitor woke up even while virtual remained at (0, 0)
+        assert_eq!(
+            classify_exclusive_topology(&[p(true, true, 0, 0), p(false, false, 2560, 0)], 1),
+            ExclusiveTopologyDrift::UnexpectedPathsPresent {
+                unexpected_count: 1,
+                primary_pos: (0, 0),
+            }
+        );
+
+        // Only our virtual monitors are active, but slot == 0 drifted off (0, 0)
+        assert_eq!(
+            classify_exclusive_topology(&[p(true, true, 2560, 0), p(true, false, 0, 0)], 2),
+            ExclusiveTopologyDrift::PrimaryOffOrigin {
+                primary_pos: (2560, 0),
+            }
+        );
+
+        // Primary virtual deactivated / missing from active paths
+        assert_eq!(
+            classify_exclusive_topology(&[p(false, false, 0, 0)], 1),
+            ExclusiveTopologyDrift::PrimaryMissing
+        );
+        assert_eq!(
+            classify_exclusive_topology(&[], 1),
+            ExclusiveTopologyDrift::PrimaryMissing
+        );
+        assert_eq!(
+            classify_exclusive_topology(&[p(true, true, 0, 0)], 0),
+            ExclusiveTopologyDrift::PrimaryMissing
+        );
+    }
+
+    #[test]
+    fn exclusive_topology_guard_enforces_cooldown_window_and_intact_reset() {
+        let mut guard = ExclusiveTopologyGuard::new();
+        let t0 = Instant::now();
+
+        assert!(guard.can_reapply(t0));
+        guard.record_reapply(t0);
+        // Cooldown of 2s blocks immediate retry
+        assert!(!guard.can_reapply(t0 + Duration::from_secs(1)));
+        assert!(guard.can_reapply(t0 + Duration::from_secs(2)));
+
+        // Exhaust max 5 reapplies in 60s window at t=0, 2, 4, 6, 8
+        for i in 1..5u64 {
+            let t = t0 + Duration::from_secs(i * 2);
+            assert!(guard.can_reapply(t));
+            guard.record_reapply(t);
+        }
+        assert_eq!(guard.reapplies_in_window(), 5);
+        // Even after 2s cooldown, window budget blocks reapply
+        assert!(!guard.can_reapply(t0 + Duration::from_secs(12)));
+
+        // Continuous intact state for 30s resets cleanly; a drift interrupts the streak
+        guard.record_intact(t0 + Duration::from_secs(12));
+        guard.record_intact(t0 + Duration::from_secs(30));
+        guard.record_drift();
+        guard.record_intact(t0 + Duration::from_secs(32));
+        // Only 20s since restart of intact streak -> still blocked (t=52 < t0+60)
+        assert!(!guard.can_reapply(t0 + Duration::from_secs(52)));
+
+        // 30s of continuous intact state from t=32 -> resets at t=62 (Wait: test reset before 60s window expires!)
+        let mut guard2 = ExclusiveTopologyGuard::new();
+        for i in 0..5u64 {
+            guard2.record_reapply(t0 + Duration::from_secs(i * 2));
+        }
+        assert!(!guard2.can_reapply(t0 + Duration::from_secs(12)));
+        guard2.record_intact(t0 + Duration::from_secs(12));
+        guard2.record_intact(t0 + Duration::from_secs(41));
+        assert!(!guard2.can_reapply(t0 + Duration::from_secs(41)));
+        guard2.record_intact(t0 + Duration::from_secs(42));
+        assert_eq!(guard2.reapplies_in_window(), 0);
+        assert!(guard2.can_reapply(t0 + Duration::from_secs(42)));
+
+        // Without intact reset, sliding window frees oldest entry after 60s
+        let mut guard3 = ExclusiveTopologyGuard::new();
+        for i in 0..5u64 {
+            guard3.record_reapply(t0 + Duration::from_secs(i * 2));
+        }
+        assert!(!guard3.can_reapply(t0 + Duration::from_secs(59)));
+        assert!(guard3.can_reapply(t0 + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn ensure_virtual_display_fast_path_reconciles_exclusive_topology() {
+        let backend = Arc::new(MockDisplayBackend::new(true));
+        let mgr = VirtualDisplayManager::new(backend.clone());
+
+        mgr.ensure_virtual_display(2560, 1440, 60, true).unwrap();
+        assert_eq!(backend.apply_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.reconcile_calls.load(Ordering::SeqCst), 0);
+
+        // 1. Exclusive re-ensure reconciles in-place without falling back to full reapply
+        *backend.reconcile_result.lock().unwrap() =
+            Ok(ExclusiveTopologyReconcileOutcome::Reapplied {
+                primary_output_name: r"\\.\DISPLAY99".into(),
+                prev_active_paths: 3,
+                prev_primary_pos: (4480, 0),
+            });
+        mgr.ensure_virtual_display(2560, 1440, 60, true).unwrap();
+        assert_eq!(backend.reconcile_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.apply_calls.load(Ordering::SeqCst), 1);
+
+        // 2. If reconcile fails (e.g. topology broken), fall through to full apply_virtual_only
+        *backend.reconcile_result.lock().unwrap() = Err("simulated reconcile failure".into());
+        mgr.ensure_virtual_display(2560, 1440, 60, true).unwrap();
+        assert_eq!(backend.reconcile_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(backend.apply_calls.load(Ordering::SeqCst), 2);
     }
 }

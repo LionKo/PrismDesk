@@ -1915,6 +1915,68 @@ pub fn start_native_session(req: NativeConnectRequest) -> Result<NativeSessionIn
     }
 }
 
+const INITIAL_DISPLAY_POLL_DELAYS_MS: [u64; 2] = [250, 1_000];
+const PERIODIC_DISPLAY_POLL_INTERVAL_MS: u64 = 5_000;
+const DISPLAY_POLL_SLEEP_SLICE_MS: u64 = 250;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RemoteDisplaysSnapshot {
+    active_output: Option<String>,
+    displays: Vec<crate::gamestream::RemoteDisplayInfo>,
+    can_add_virtual: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DisplayPollDecision {
+    UpdateAndContinue,
+    UnchangedContinue,
+    StopUnsupported,
+}
+
+fn next_display_poll_delay_ms(poll_index: usize) -> u64 {
+    INITIAL_DISPLAY_POLL_DELAYS_MS
+        .get(poll_index)
+        .copied()
+        .unwrap_or(PERIODIC_DISPLAY_POLL_INTERVAL_MS)
+}
+
+fn evaluate_remote_displays_poll(
+    last_snapshot: &mut Option<RemoteDisplaysSnapshot>,
+    result: &Result<crate::gamestream::RemoteDisplaysResponse, GameStreamError>,
+) -> DisplayPollDecision {
+    match result {
+        Ok(resp) => {
+            let next = RemoteDisplaysSnapshot {
+                active_output: resp.active_output.clone(),
+                displays: resp.displays.clone(),
+                can_add_virtual: resp.can_add_virtual,
+            };
+            if last_snapshot.as_ref() == Some(&next) {
+                DisplayPollDecision::UnchangedContinue
+            } else {
+                *last_snapshot = Some(next);
+                DisplayPollDecision::UpdateAndContinue
+            }
+        }
+        Err(err) if err.is_not_found() => DisplayPollDecision::StopUnsupported,
+        Err(_) => DisplayPollDecision::UnchangedContinue,
+    }
+}
+
+fn sleep_interruptible(total_ms: u64, slice_ms: u64, should_stop: impl Fn() -> bool) -> bool {
+    let mut remaining = total_ms;
+    let step = slice_ms.max(1);
+    while remaining > 0 {
+        if should_stop() {
+            return false;
+        }
+        let chunk = remaining.min(step);
+        thread::sleep(Duration::from_millis(chunk));
+        remaining -= chunk;
+    }
+    !should_stop()
+}
+
 /// Spawns lightweight background workers for:
 /// 1. Remote display list query (`/prismdesk/displays`) for HUD multi-monitor switching
 /// 2. Live remote cursor shape long-poll (`/prismdesk/cursor` over persistent keep-alive mTLS)
@@ -1931,7 +1993,7 @@ fn spawn_session_sync_workers(
     pinned_cert: Option<String>,
     recovery_launch: Option<u32>,
 ) {
-    // 1. Initial displays list query
+    // 1. Remote displays list sync (fast initial checks + lightweight periodic 5s sync)
     {
         let win = window.clone();
         let stop = stopping.clone();
@@ -1941,25 +2003,38 @@ fn spawn_session_sync_workers(
         thread::Builder::new()
             .name("prismdesk-displays-query".to_string())
             .spawn(move || {
-                // Query shortly after connect, plus one follow-up if the host was still settling SudoVDA.
-                for delay_ms in [250u64, 1_000u64] {
-                    thread::sleep(Duration::from_millis(delay_ms));
-                    if win.is_closed() || stop.load(Ordering::Acquire) {
+                let mut last_snapshot: Option<RemoteDisplaysSnapshot> = None;
+                let mut poll_index: usize = 0;
+                loop {
+                    let delay_ms = next_display_poll_delay_ms(poll_index);
+                    poll_index = poll_index.saturating_add(1);
+                    if !sleep_interruptible(delay_ms, DISPLAY_POLL_SLEEP_SLICE_MS, || {
+                        win.is_closed() || stop.load(Ordering::Acquire)
+                    }) {
                         return;
                     }
-                    if let Ok(resp) = crate::gamestream::list_remote_displays(
+                    let result = crate::gamestream::list_remote_displays(
                         &ip,
                         https_port,
                         &id,
                         cert.as_deref(),
-                    ) {
-                        let ready = !resp.displays.is_empty() && resp.active_output.is_some();
-                        win.update_remote_displays(
-                            resp.active_output,
-                            resp.displays,
-                            resp.can_add_virtual,
-                        );
-                        if ready {
+                    );
+                    match evaluate_remote_displays_poll(&mut last_snapshot, &result) {
+                        DisplayPollDecision::UpdateAndContinue => {
+                            if let Ok(resp) = result {
+                                win.update_remote_displays(
+                                    resp.active_output,
+                                    resp.displays,
+                                    resp.can_add_virtual,
+                                );
+                            }
+                        }
+                        DisplayPollDecision::UnchangedContinue => {}
+                        DisplayPollDecision::StopUnsupported => {
+                            emit_log(
+                                "debug",
+                                "远端不支持 /prismdesk/displays 显示器同步（旧版主机），停止轮询",
+                            );
                             return;
                         }
                     }
@@ -2434,5 +2509,94 @@ mod rtsp_rewrite_tests {
         assert!(snap.color_range_full);
         assert_eq!(snap.sharpness, 30);
         assert!(snap.hardware_accelerated);
+    }
+
+    #[test]
+    fn remote_displays_poll_detects_snapshot_changes_and_stops_on_404() {
+        use super::{
+            evaluate_remote_displays_poll, next_display_poll_delay_ms, DisplayPollDecision,
+            RemoteDisplaysSnapshot,
+        };
+        use crate::gamestream::{GameStreamError, RemoteDisplayInfo, RemoteDisplaysResponse};
+
+        assert_eq!(next_display_poll_delay_ms(0), 250);
+        assert_eq!(next_display_poll_delay_ms(1), 1_000);
+        assert_eq!(next_display_poll_delay_ms(2), 5_000);
+        assert_eq!(next_display_poll_delay_ms(10), 5_000);
+
+        let virt_display = RemoteDisplayInfo {
+            index: 0,
+            output_name: r"\\.\DISPLAY28".into(),
+            adapter_name: "SudoMaker Virtual Display Adapter".into(),
+            monitor_name: "PrismDesk2K".into(),
+            width: 2560,
+            height: 1440,
+            left: 0,
+            top: 0,
+            is_virtual_display: true,
+            is_primary: true,
+            is_removable_virtual: false,
+        };
+        let phys_display = RemoteDisplayInfo {
+            index: 1,
+            output_name: r"\\.\DISPLAY1".into(),
+            adapter_name: "AMD Radeon RX 6700 XT".into(),
+            monitor_name: "DELL U2414H".into(),
+            width: 1920,
+            height: 1080,
+            left: 2560,
+            top: 0,
+            is_virtual_display: false,
+            is_primary: false,
+            is_removable_virtual: false,
+        };
+
+        let resp1 = RemoteDisplaysResponse {
+            active_output: Some(r"\\.\DISPLAY28".into()),
+            can_add_virtual: true,
+            added_output: None,
+            removed_output: None,
+            displays: vec![virt_display.clone()],
+        };
+        let mut last: Option<RemoteDisplaysSnapshot> = None;
+
+        // First poll updates UI
+        assert_eq!(
+            evaluate_remote_displays_poll(&mut last, &Ok(resp1.clone())),
+            DisplayPollDecision::UpdateAndContinue
+        );
+        // Identical poll skips redundant UI update
+        assert_eq!(
+            evaluate_remote_displays_poll(&mut last, &Ok(resp1.clone())),
+            DisplayPollDecision::UnchangedContinue
+        );
+        // Transient network error preserves last snapshot and continues polling
+        let net_err = Err(GameStreamError::Network("timed out".into()));
+        assert_eq!(
+            evaluate_remote_displays_poll(&mut last, &net_err),
+            DisplayPollDecision::UnchangedContinue
+        );
+        // Adding a display or changing active_output / can_add_virtual triggers UI update
+        let resp2 = RemoteDisplaysResponse {
+            displays: vec![virt_display, phys_display],
+            ..resp1.clone()
+        };
+        assert_eq!(
+            evaluate_remote_displays_poll(&mut last, &Ok(resp2.clone())),
+            DisplayPollDecision::UpdateAndContinue
+        );
+        assert_eq!(
+            evaluate_remote_displays_poll(&mut last, &Ok(resp2)),
+            DisplayPollDecision::UnchangedContinue
+        );
+        // HTTP 404 (legacy host) stops polling immediately
+        let legacy_404 = Err(GameStreamError::Http {
+            status: 404,
+            message: "not found".into(),
+        });
+        assert_eq!(
+            evaluate_remote_displays_poll(&mut last, &legacy_404),
+            DisplayPollDecision::StopUnsupported
+        );
     }
 }

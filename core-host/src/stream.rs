@@ -3663,34 +3663,137 @@ impl StreamingSessionManager {
                             vid_thread_cfg.use_virtual_display,
                             vid_thread_cfg.target_output_name.clone(),
                         ));
+                    #[cfg(windows)]
+                    let mut topology_guard = crate::vda::ExclusiveTopologyGuard::new();
+                    #[cfg(windows)]
+                    let mut last_topology_check = Instant::now();
+                    #[cfg(windows)]
+                    let try_reconcile_exclusive_topology =
+                        |guard: &mut crate::vda::ExclusiveTopologyGuard, reason: &str| -> bool {
+                            let is_virtual =
+                                vid_capture_target.lock().map(|g| g.0).unwrap_or(false);
+                            if !is_virtual {
+                                return false;
+                            }
+                            let now = Instant::now();
+                            if !guard.can_reapply(now) {
+                                match crate::vda::probe_exclusive_virtual_topology_intact() {
+                                    Some(true) => guard.record_intact(now),
+                                    Some(false) => guard.record_drift(),
+                                    None => {}
+                                }
+                                return false;
+                            }
+                            match crate::vda::reconcile_exclusive_virtual_topology() {
+                                Ok(crate::vda::ExclusiveTopologyReconcileOutcome::NotExclusive) => {
+                                    false
+                                }
+                                Ok(crate::vda::ExclusiveTopologyReconcileOutcome::Intact) => {
+                                    guard.record_intact(now);
+                                    false
+                                }
+                                Ok(crate::vda::ExclusiveTopologyReconcileOutcome::Reapplied {
+                                    primary_output_name,
+                                    prev_active_paths,
+                                    prev_primary_pos,
+                                }) => {
+                                    guard.record_reapply(now);
+                                    if let Ok(mut target) = vid_capture_target.lock() {
+                                        if target.0 && !primary_output_name.is_empty() {
+                                            target.1 = Some(primary_output_name.clone());
+                                        }
+                                    }
+                                    vid_thread_logs.warn(
+                                        "vda",
+                                        format!(
+                                            "Exclusive virtual display topology drifted ({reason}: prev_active_paths={prev_active_paths}, prev_primary_pos=({}, {})); reapplied exclusive primary on {primary_output_name}",
+                                            prev_primary_pos.0, prev_primary_pos.1
+                                        ),
+                                    );
+                                    true
+                                }
+                                Ok(crate::vda::ExclusiveTopologyReconcileOutcome::Recreated {
+                                    primary_output_name,
+                                }) => {
+                                    guard.record_reapply(now);
+                                    if let Ok(mut target) = vid_capture_target.lock() {
+                                        if target.0 && !primary_output_name.is_empty() {
+                                            target.1 = Some(primary_output_name.clone());
+                                        }
+                                    }
+                                    vid_thread_logs.warn(
+                                        "vda",
+                                        format!(
+                                            "Exclusive virtual display missing from active paths ({reason}); recreated exclusive primary on {primary_output_name}"
+                                        ),
+                                    );
+                                    true
+                                }
+                                Err(e) => {
+                                    guard.record_reapply(now);
+                                    vid_thread_logs.warn(
+                                        "vda",
+                                        format!(
+                                            "Exclusive virtual display topology reconcile failed ({reason}): {e}"
+                                        ),
+                                    );
+                                    false
+                                }
+                            }
+                        };
+
                     let mut capturer: Option<DxgiDesktopCapturer> = match DxgiDesktopCapturer::open_with_target(
                         init_use_virtual,
                         init_target_output.as_deref(),
                     ) {
                             Ok(cap) => {
                                 let info = cap.active_output();
-                                if let Ok(mut b) = vid_monitor_bounds.lock() {
-                                    *b = Some(info.monitor_bounds());
+                                #[cfg(windows)]
+                                let healed_off_origin = init_use_virtual
+                                    && (info.left != 0 || info.top != 0)
+                                    && try_reconcile_exclusive_topology(
+                                        &mut topology_guard,
+                                        "initial-open-off-origin",
+                                    );
+                                #[cfg(not(windows))]
+                                let healed_off_origin = false;
+                                if healed_off_origin {
+                                    vid_capture_reopen.store(true, Ordering::Release);
+                                    None
+                                } else {
+                                    if let Ok(mut b) = vid_monitor_bounds.lock() {
+                                        *b = Some(info.monitor_bounds());
+                                    }
+                                    if let Ok(mut o) = vid_active_output_name.lock() {
+                                        *o = Some(info.output_name.clone());
+                                    }
+                                    vid_desktop_switched.store(true, Ordering::Release);
+                                    vid_thread_logs.info(
+                                        "capture",
+                                        format!(
+                                            "DXGI Desktop Duplication opened: {} ({}x{} at ({},{}) on {})",
+                                            info.output_name,
+                                            info.width,
+                                            info.height,
+                                            info.left,
+                                            info.top,
+                                            info.adapter_name
+                                        ),
+                                    );
+                                    Some(cap)
                                 }
-                                if let Ok(mut o) = vid_active_output_name.lock() {
-                                    *o = Some(info.output_name.clone());
-                                }
-                                vid_desktop_switched.store(true, Ordering::Release);
-                                vid_thread_logs.info(
-                                    "capture",
-                                    format!(
-                                        "DXGI Desktop Duplication opened: {} ({}x{} at ({},{}) on {})",
-                                        info.output_name,
-                                        info.width,
-                                        info.height,
-                                        info.left,
-                                        info.top,
-                                        info.adapter_name
-                                    ),
-                                );
-                                Some(cap)
                             }
                             Err(e) => {
+                                #[cfg(windows)]
+                                if init_use_virtual
+                                    && matches!(e, crate::capture::CaptureError::NoOutputFound)
+                                    && try_reconcile_exclusive_topology(
+                                        &mut topology_guard,
+                                        "initial-open-no-output",
+                                    )
+                                {
+                                    vid_capture_reopen.store(true, Ordering::Release);
+                                }
                                 vid_thread_logs.error(
                                     "capture",
                                     format!(
@@ -3900,6 +4003,13 @@ impl StreamingSessionManager {
                         } else { false };
                         #[cfg(not(windows))]
                         let desktop_changed = false;
+                        #[cfg(windows)]
+                        if last_topology_check.elapsed() >= Duration::from_secs(2) {
+                            last_topology_check = now;
+                            if try_reconcile_exclusive_topology(&mut topology_guard, "periodic-2s") {
+                                vid_capture_reopen.store(true, Ordering::Release);
+                            }
+                        }
                         if vid_capture_reopen.swap(false, Ordering::AcqRel) || stalled || desktop_changed {
                             #[cfg(windows)]
                             if let Ok(mut name) = vid_telemetry.displayed_desktop.lock() { *name = None; }
@@ -3966,13 +4076,26 @@ impl StreamingSessionManager {
                                 target_output.as_deref(),
                             ) {
                                 Ok(cap) => {
+                                    let info = cap.active_output();
+                                    #[cfg(windows)]
+                                    if use_virtual
+                                        && (info.left != 0 || info.top != 0)
+                                        && try_reconcile_exclusive_topology(
+                                            &mut topology_guard,
+                                            "dxgi-reopen-off-origin",
+                                        )
+                                    {
+                                        last_topology_check = Instant::now();
+                                        drop(cap);
+                                        vid_capture_reopen.store(true, Ordering::Release);
+                                        continue;
+                                    }
                                     cap_retry_backoff_ms = 20;
                                     dxgi_tracker.on_dxgi_reopened(Instant::now());
                                     #[cfg(windows)]
                                     {
                                         gdi_fallback_cap = None;
                                     }
-                                    let info = cap.active_output();
                                     if let Ok(mut b) = vid_monitor_bounds.lock() {
                                         *b = Some(info.monitor_bounds());
                                     }
@@ -4010,6 +4133,21 @@ impl StreamingSessionManager {
                                     capturer = Some(cap);
                                 }
                                 Err(e) => {
+                                    #[cfg(windows)]
+                                    if use_virtual
+                                        && matches!(e, crate::capture::CaptureError::NoOutputFound)
+                                        && try_reconcile_exclusive_topology(
+                                            &mut topology_guard,
+                                            "dxgi-open-no-output",
+                                        )
+                                    {
+                                        last_topology_check = Instant::now();
+                                        dxgi_tracker.reset();
+                                        cap_retry_backoff_ms = 20;
+                                        last_cap_retry = Instant::now() - Duration::from_secs(1);
+                                        vid_capture_reopen.store(true, Ordering::Release);
+                                        continue;
+                                    }
                                     cap_retry_backoff_ms = match cap_retry_backoff_ms {
                                         0..=20 => 50,
                                         21..=50 => 100,
@@ -4253,6 +4391,17 @@ impl StreamingSessionManager {
                                             .record_capture_us(cap_t0.elapsed().as_micros() as u64);
                                         if recovered_from_access_lost {
                                             let info = cap.active_output();
+                                            #[cfg(windows)]
+                                            if (info.left != 0 || info.top != 0)
+                                                && try_reconcile_exclusive_topology(
+                                                    &mut topology_guard,
+                                                    "cpu-access-lost-off-origin",
+                                                )
+                                            {
+                                                last_topology_check = Instant::now();
+                                                drop_capturer = true;
+                                                vid_capture_reopen.store(true, Ordering::Release);
+                                            }
                                             if let Ok(mut b) = vid_monitor_bounds.lock() {
                                                 *b = Some(info.monitor_bounds());
                                             }

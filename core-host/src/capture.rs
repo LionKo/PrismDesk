@@ -149,7 +149,9 @@ pub fn select_capture_output_with_target<'a>(
 ) -> Option<&'a DxgiOutputInfo> {
     if let Some(target) = target_output_name.filter(|s| !s.trim().is_empty()) {
         return outputs.iter().find(|o| {
-            o.attached_to_desktop && o.output_name.eq_ignore_ascii_case(target.trim())
+            o.attached_to_desktop
+                && (!prefer_virtual || o.is_virtual_display)
+                && o.output_name.eq_ignore_ascii_case(target.trim())
         });
     }
     if prefer_virtual {
@@ -2308,6 +2310,40 @@ mod tests {
         detached[1].attached_to_desktop = false;
         assert!(select_capture_output_with_target(&detached, true, Some(target)).is_none());
         assert!(select_capture_output(&detached[1..], false).is_none());
+    }
+
+    #[test]
+    fn target_selection_rejects_physical_monitor_reusing_virtual_gdi_name() {
+        let physical_reusing_name = vec![DxgiOutputInfo {
+            adapter_index: 0,
+            output_index: 0,
+            adapter_name: "AMD Radeon RX 6700 XT".into(),
+            monitor_name: "DELL U2414H".into(),
+            vendor_id: 0x1002,
+            device_id: 0x73DF,
+            output_name: r"\\.\DISPLAY28".into(),
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+            attached_to_desktop: true,
+            is_virtual_display: false,
+        }];
+
+        // When prefer_virtual == true, a physical monitor reusing \\.\DISPLAY28 MUST NOT be captured.
+        assert!(
+            select_capture_output_with_target(&physical_reusing_name, true, Some(r"\\.\DISPLAY28"))
+                .is_none()
+        );
+        // When user explicitly targets a physical monitor (prefer_virtual == false), selection succeeds.
+        let phys = select_capture_output_with_target(
+            &physical_reusing_name,
+            false,
+            Some(r"\\.\DISPLAY28"),
+        )
+        .expect("physical target should still match when prefer_virtual is false");
+        assert!(!phys.is_virtual_display);
+        assert_eq!(phys.output_name, r"\\.\DISPLAY28");
     }
 
     #[test]

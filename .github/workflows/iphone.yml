@@ -31,9 +31,14 @@ jobs:
             target/iphone/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 14
-      - name: Launch in iPhone Simulator
-        run: bash ios/smoke.sh
+      - name: Build simulator app and boot iPhone
+        timeout-minutes: 12
+        run: bash ios/smoke.sh prepare
+      - name: Install and verify embedded sign-in
+        timeout-minutes: 7
+        run: bash ios/smoke.sh launch
       - uses: actions/upload-artifact@v4
+        if: always() && hashFiles('target/iphone/home.png') != ''
         with:
           name: Simulator
           path: target/iphone/home.png

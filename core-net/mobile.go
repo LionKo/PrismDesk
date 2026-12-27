@@ -209,7 +209,13 @@ func (n *phoneNetwork) request(op, arg string) (phoneResult, error) {
 	if op == "pin" && n.tunnel != nil && n.tunnel.peer == arg {
 		for _, p := range result.Peers {
 			if p.IP == arg && p.Owned {
-				result.HostCert = ownerPin(ctx, n.server, p)
+				// Check the current owner again at pairing time, just as the
+				// Windows host does for incoming clients. Fail closed to PIN.
+				who, err := lc.WhoIs(ctx, net.JoinHostPort(p.IP, "47984"))
+				if err == nil && who != nil && who.Node != nil && who.UserProfile != nil &&
+					!who.Node.IsTagged() && !who.Node.IsWireGuardOnly && who.UserProfile.ID == st.Self.UserID {
+					result.HostCert = ownerPin(ctx, n.server, p)
+				}
 				break
 			}
 		}

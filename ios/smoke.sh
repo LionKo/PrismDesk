@@ -20,8 +20,21 @@ fi
 xcrun simctl bootstatus "$id" -b
 xcrun simctl install "$id" "$work/derived/Build/Products/Release-iphonesimulator/PrismDesk.app"
 app=io.github.lionko.prismdesk
-launch=$(xcrun simctl launch "$id" "$app")
+launch=$(xcrun simctl launch "$id" "$app" --check-network)
 echo "$launch"
 sleep 6
 kill -0 "${launch##* }"
 xcrun simctl io "$id" screenshot target/iphone/home.png
+data=$(xcrun simctl get_app_container "$id" "$app" data)
+for i in {1..30}; do
+    kill -0 "${launch##* }"
+    state=$(cat "$data/tmp/network-check" 2>/dev/null || true)
+    if [[ "$state" == ready ]]; then
+        echo "Embedded tsnet returned a validated Tailscale login URL."
+        exit 0
+    fi
+    if [[ "$state" == error ]]; then break; fi
+    sleep 2
+done
+echo "Tailscale login not ready (state=$state)"
+exit 1

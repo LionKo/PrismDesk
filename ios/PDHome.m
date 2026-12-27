@@ -6,6 +6,39 @@
 #import "ServerInfoResponse.h"
 #import <Limelight.h>
 #import <arpa/inet.h>
+#import <SafariServices/SafariServices.h>
+
+extern char *PDNetRequest(const char *, const char *);
+static NSString *const TailKey = @"embeddedNetwork";
+
+static NSDictionary *networkRequest(NSString *op, NSString *arg) {
+    if ([op isEqual:@"start"]) {
+        NSFileManager *fm = NSFileManager.defaultManager;
+        NSURL *base = [fm URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask].firstObject;
+        NSURL *folder = [base URLByAppendingPathComponent:@"Tailnet" isDirectory:YES];
+        if (![fm createDirectoryAtURL:folder withIntermediateDirectories:YES
+                            attributes:@{NSFileProtectionKey:NSFileProtectionCompleteUntilFirstUserAuthentication}
+                                 error:nil] ||
+            ![folder setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil])
+            return @{@"Error":@"无法创建受保护的组网目录"};
+        arg = folder.path;
+    }
+    char *raw = PDNetRequest(op.UTF8String, (arg ?: @"").UTF8String);
+    if (!raw) return @{@"Error":@"组网引擎没有返回数据"};
+    NSData *data = [NSData dataWithBytesNoCopy:raw length:strlen(raw) freeWhenDone:YES];
+    NSDictionary *result = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    return result ?: @{@"Error":@"组网引擎响应无效"};
+}
+
+void PDNetwork(NSString *op, NSString *arg, void (^completion)(NSDictionary *)) {
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ queue = dispatch_queue_create("prismdesk.tsnet", DISPATCH_QUEUE_SERIAL); });
+    dispatch_async(queue, ^{
+        NSDictionary *result = networkRequest(op, arg);
+        if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(result); });
+    });
+}
 
 static NSString *const HostsKey = @"pairedComputers";
 static NSString *const ProfileKey = @"streamProfile";
@@ -22,7 +55,7 @@ static NSString *validAddress(NSString *input) {
     return nil;
 }
 
-@interface PDHome () <PairCallback>
+@interface PDHome () <PairCallback, SFSafariViewControllerDelegate>
 @end
 
 @implementation PDHome {
@@ -34,6 +67,14 @@ static NSString *validAddress(NSString *input) {
     NSString *_status;
     NSString *_pin;
     NSInteger _profile;
+    NSDictionary *_network;
+    NSArray<NSDictionary *> *_peers;
+    BOOL _busy, _loginRequested, _usingTunnel;
+    BOOL _loginStarted;
+    NSDate *_loginDeadline;
+    NSUInteger _attempt;
+    NSTimer *_poll;
+    SFSafariViewController *_browser;
 }
 
 + (UINavigationController *)navigationRoot {
@@ -77,31 +118,148 @@ static NSString *validAddress(NSString *input) {
     header.directionalLayoutMargins = NSDirectionalEdgeInsetsMake(20, 22, 12, 22);
     header.frame = CGRectMake(0, 0, self.view.bounds.size.width, 100);
     self.tableView.tableHeaderView = header;
+    self.refreshControl = [UIRefreshControl new];
+    [self.refreshControl addTarget:self action:@selector(refreshNetwork) forControlEvents:UIControlEventValueChanged];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(becameActive:)
+        name:UIApplicationDidBecomeActiveNotification object:nil];
+#if TARGET_OS_SIMULATOR
+    // Exercise the actual linked Go runtime without opening or logging the sign-in URL.
+    if ([NSProcessInfo.processInfo.arguments containsObject:@"--check-network"]) {
+        [defaults setBool:YES forKey:TailKey];
+    }
+#endif
 }
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     // Let the stream's own edge recognizer handle disconnects.
     self.navigationController.interactivePopGestureRecognizer.enabled = NO;
+    [self refreshNetwork];
 }
 
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 3; }
+- (void)becameActive:(NSNotification *)notification {
+    if (self.navigationController.topViewController == self) [self refreshNetwork];
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    if (!_browser) { [_poll invalidate]; _poll = nil; }
+}
+
+- (void)refreshNetwork {
+    if (![NSUserDefaults.standardUserDefaults boolForKey:TailKey] || _address || _busy) {
+        [self.refreshControl endRefreshing];
+        return;
+    }
+    [self fetchNetwork:@"start"];
+}
+
+- (void)fetchNetwork:(NSString *)op {
+    if (_busy) return;
+    _busy = YES;
+    [_poll invalidate];
+    _poll = nil;
+    PDNetwork(op, nil, ^(NSDictionary *result) {
+        self->_busy = NO;
+        [self.refreshControl endRefreshing];
+        NSString *state = result[@"State"];
+        NSString *error = result[@"Error"];
+#if TARGET_OS_SIMULATOR
+        if ([NSProcessInfo.processInfo.arguments containsObject:@"--check-network"]) {
+            NSString *check = error.length ? @"error" : ([result[@"AuthURL"] length] ? @"ready" : state);
+            [check writeToFile:[NSTemporaryDirectory() stringByAppendingPathComponent:@"network-check"]
+                  atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        }
+#endif
+        if ([op isEqual:@"logout"] && !error.length) {
+            [NSUserDefaults.standardUserDefaults removeObjectForKey:TailKey];
+            self->_loginRequested = NO;
+        }
+        self->_network = result;
+        self->_peers = [result[@"Peers"] isKindOfClass:NSArray.class] ? result[@"Peers"] : @[];
+        [self.tableView reloadData];
+        if (error.length) { self->_loginRequested = NO; return; }
+        BOOL running = [state isEqual:@"Running"];
+        if (running || [state isEqual:@"NeedsMachineAuth"]) {
+            self->_loginRequested = NO;
+            [self->_browser dismissViewControllerAnimated:YES completion:nil];
+            self->_browser = nil;
+        }
+        if (self.navigationController.topViewController != self || self->_address) return;
+        if (self->_loginRequested && !self->_browser) {
+            NSString *url = result[@"AuthURL"];
+            if (self->_loginDeadline.timeIntervalSinceNow < 0) {
+                self->_loginRequested = NO;
+                [self.tableView reloadData];
+                [self tell:@"授权超时" message:@"请检查网络后重新点击登录。"];
+                return;
+            } else if (url.length && !self.presentedViewController && self.view.window) {
+                self->_browser = [[SFSafariViewController alloc] initWithURL:[NSURL URLWithString:url]];
+                self->_browser.delegate = self;
+                [self presentViewController:self->_browser animated:YES completion:nil];
+            } else if (!url.length && !self->_loginStarted && [state isEqual:@"NeedsLogin"]) {
+                self->_loginStarted = YES;
+                [self fetchNetwork:@"login"];
+                return;
+            }
+        }
+        if ([state isEqual:@"Off"] || (!self->_loginRequested && [state isEqual:@"NeedsLogin"] &&
+            ![NSProcessInfo.processInfo.arguments containsObject:@"--check-network"])) return;
+        __weak typeof(self) weakSelf = self;
+        self->_poll = [NSTimer scheduledTimerWithTimeInterval:running ? 12 : 2 repeats:NO
+            block:^(NSTimer *timer) { [weakSelf refreshNetwork]; }];
+    });
+}
+
+- (void)safariViewControllerDidFinish:(SFSafariViewController *)controller {
+    _browser = nil;
+    _loginRequested = NO;
+    [self refreshNetwork];
+}
+
+- (void)manageNetwork {
+    if (_busy) return;
+    if (![_network[@"State"] isEqual:@"Running"] && ![_network[@"State"] isEqual:@"NeedsMachineAuth"]) {
+        [NSUserDefaults.standardUserDefaults setBool:YES forKey:TailKey];
+        _loginRequested = YES;
+        _loginStarted = NO;
+        _loginDeadline = [NSDate dateWithTimeIntervalSinceNow:45];
+        [self fetchNetwork:@"start"];
+        [self.tableView reloadData];
+        return;
+    }
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"内置 Tailscale"
+        message:_network[@"Account"] preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"刷新设备" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [self refreshNetwork];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"退出账号" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+        [self fetchNetwork:@"logout"];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 4; }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return section == 0 ? (_address ? 1 : _hosts.count + 1) : (section == 1 ? 2 : 1);
+    if (section == 1) return 1 + _peers.count;
+    return section == 0 ? (_address ? 1 : _hosts.count + 1) : (section == 2 ? 2 : 1);
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    return @[@"我的电脑", @"连接偏好", @"帮助"][section];
+    return @[@"我的电脑", @"远程组网", @"连接偏好", @"帮助"][section];
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 0) {
         if (_address) return @"轻点上方卡片取消连接";
         return _hosts.count ? @"轻点电脑即可连接，向左滑动可移除记录。" :
-            @"首次连接时，让 iPhone 和电脑连到同一路由器，并在电脑上打开 PrismDesk。";
+            @"在家可输入电脑的局域网地址。外出时，登录下方的 Tailscale 即可选择设备。";
     }
-    if (section == 1) return @"三指轻点打开键盘，从屏幕左边缘向右滑动可断开连接。";
+    if (section == 1 && [_network[@"State"] isEqual:@"Running"])
+        return @"轻点运行 PrismDesk 的电脑即可连接。下拉刷新设备列表。";
+    if (section == 2) return @"三指轻点打开键盘，从屏幕左边缘向右滑动可断开连接。";
     return nil;
 }
 
@@ -131,12 +289,33 @@ static NSString *validAddress(NSString *input) {
         row.textProperties.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
         row.secondaryText = @"输入局域网或 Tailscale 地址";
     } else if (index.section == 1 && index.row == 0) {
+        NSString *state = _network[@"State"];
+        BOOL online = [state isEqual:@"Running"];
+        symbol = online ? @"checkmark.circle.fill" : @"network";
+        row.text = online ? @"Tailscale 已连接" : @"登录 Tailscale";
+        row.secondaryText = online ? _network[@"Account"] : @"仅供 PrismDesk 使用，无需另装 VPN";
+        if ([_network[@"Error"] length]) row.secondaryText = _network[@"Error"];
+        else if ([state isEqual:@"NeedsMachineAuth"]) {
+            row.text = @"等待管理员批准";
+            row.secondaryText = @"请在组网后台批准 prismdesk-iphone";
+        } else if (!online && (_busy || _loginRequested || [state isEqual:@"Starting"])) {
+            row.secondaryText = @"正在连接 Tailscale…";
+        }
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    } else if (index.section == 1) {
+        NSDictionary *peer = _peers[index.row - 1];
+        symbol = [peer[@"Online"] boolValue] ? @"desktopcomputer" : @"moon.zzz";
+        row.text = peer[@"Name"];
+        NSString *route = [peer[@"Route"] length] ? peer[@"Route"] : ([peer[@"Online"] boolValue] ? @"在线" : @"离线");
+        row.secondaryText = [NSString stringWithFormat:@"%@ · %@ · %@", peer[@"IP"], peer[@"OS"], route];
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    } else if (index.section == 2 && index.row == 0) {
         symbol = @"speedometer";
         row.text = @"画质";
         row.secondaryText = @[@"省流量 · 720p 30 帧 · 5 Mbps", @"均衡 · 1080p 60 帧 · 15 Mbps",
                               @"高清 · 1440p 60 帧 · 30 Mbps"][_profile];
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-    } else if (index.section == 1) {
+    } else if (index.section == 2) {
         symbol = @"hand.tap";
         row.text = @"触控板模式";
         row.secondaryText = @"关闭时，手指点哪里，鼠标就点哪里。";
@@ -188,7 +367,10 @@ static NSString *validAddress(NSString *input) {
     if (index.section == 0) {
         if (index.row == _hosts.count) [self addComputer];
         else [self connect:_hosts[index.row][@"address"]];
-    } else if (index.section == 1 && index.row == 0) {
+    } else if (index.section == 1) {
+        if (!index.row) [self manageNetwork];
+        else [self connect:_peers[index.row - 1][@"IP"]];
+    } else if (index.section == 2 && index.row == 0) {
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"画质" message:nil preferredStyle:UIAlertControllerStyleAlert];
         NSArray *choices = @[@"省流量 · 720p", @"均衡 · 1080p", @"高清 · 1440p"];
         for (NSInteger i = 0; i < choices.count; i++) {
@@ -200,8 +382,8 @@ static NSString *validAddress(NSString *input) {
         }
         [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
         [self presentViewController:alert animated:YES completion:nil];
-    } else if (index.section == 2) {
-        [self tell:@"PrismDesk 0.1.0" message:@"在电脑上用 ipconfig 查看 IPv4 地址。外网连接需先接入同一 Tailscale 网络。\n\n基于 Moonlight iOS 开源组件开发 · GPL v3\n源代码及许可见 github.com/LionKo/PrismDesk 的 ios/prismdesk 分支。"];
+    } else if (index.section == 3) {
+        [self tell:@"PrismDesk 0.2.0" message:@"外网连接时，请在手机和电脑上登录同一 Tailscale 网络。组网仅对本应用生效。\n\n基于 Moonlight iOS 和 Tailscale tsnet 开源组件开发。\n源代码及许可见 github.com/LionKo/PrismDesk 的 ios/prismdesk 分支。"];
     }
 }
 
@@ -230,6 +412,9 @@ static NSString *validAddress(NSString *input) {
 }
 
 - (void)reset {
+    ++_attempt;
+    if (_usingTunnel) PDNetwork(@"close", nil, nil);
+    _usingTunnel = NO;
     [_pair cancel];
     [_request cancel];
     _request = nil;
@@ -238,15 +423,35 @@ static NSString *validAddress(NSString *input) {
     _pin = nil;
     _status = nil;
     [self.tableView reloadData];
+    [self refreshNetwork];
 }
 
 - (void)connect:(NSString *)ip {
     if (_address || !validAddress(ip)) return;
+    struct in_addr addr;
+    if (inet_pton(AF_INET, ip.UTF8String, &addr) != 1) return;
+    BOOL tail = (ntohl(addr.s_addr) >> 22) == 0x191;
+    if (tail && ![NSUserDefaults.standardUserDefaults boolForKey:TailKey]) {
+        [self tell:@"请先登录 Tailscale" message:@"在首页的「远程组网」中登录电脑所属的网络，再选择电脑。"];
+        return;
+    }
+    _loginRequested = NO;
     _address = ip;
-    _status = @"正在检查电脑…";
+    _status = tail ? @"正在建立 Tailscale 连接…" : @"正在检查电脑…";
     [self.tableView reloadData];
+    if (!tail) { [self probe:ip]; return; }
+    _usingTunnel = YES;
+    NSUInteger attempt = ++_attempt;
+    PDNetwork(@"open", ip, ^(NSDictionary *result) {
+        if (self->_attempt != attempt) return;
+        if ([result[@"Error"] length]) { [self pairFailed:result[@"Error"]]; return; }
+        [self probe:ip];
+    });
+}
+
+- (void)probe:(NSString *)ip {
     TemporaryHost *host = [TemporaryHost new];
-    host.activeAddress = [Utils addressAndPortToAddressPortString:ip port:47989];
+    host.activeAddress = [Utils addressAndPortToAddressPortString:(_usingTunnel ? @"127.0.0.1" : ip) port:47989];
     host.httpsPort = 47984;
     host.isNvidiaServerSoftware = NO;
     for (NSDictionary *item in _hosts) {
@@ -268,16 +473,51 @@ static NSString *validAddress(NSString *input) {
                 [self pairFailed:host.serverCert ?
                     @"无法验证这台电脑。请检查网络和地址。若已重装主机，核实后再移除记录并重新配对。" :
                     @"没有找到 PrismDesk。请检查地址、电脑上的服务和 iPhone 的本地网络权限。"];
+            } else if (self->_usingTunnel && host.httpsPort != 47984) {
+                [self pairFailed:@"这台电脑使用非标准串流端口，无法通过内置组网连接。"];
             } else if (host.serverCert && host.pairState == PairStatePaired) {
                 [self openDesktop:host];
             } else if (host.serverCert) {
                 [self pairFailed:@"电脑已解除配对。请向左滑动移除记录，再重新添加。"];
+            } else if (self->_usingTunnel) {
+                [self tryOwnerPair:host http:http client:cert];
             } else {
-                self->_pair = [[PairManager alloc] initWithManager:http host:host clientCert:cert callback:self];
-                [self->_queue addOperation:self->_pair];
+                [self pinPair:host http:http client:cert];
             }
         });
     }];
+}
+
+- (void)pinPair:(TemporaryHost *)host http:(HttpManager *)http client:(NSData *)cert {
+    _pair = [[PairManager alloc] initWithManager:http host:host clientCert:cert callback:self];
+    [_queue addOperation:_pair];
+}
+
+// Only the authenticated tsnet peer may supply an initial pin. Existing pins
+// never enter this path, including when TLS verification fails on reconnect.
+- (void)tryOwnerPair:(TemporaryHost *)host http:(HttpManager *)http client:(NSData *)cert {
+    PDNetwork(@"pin", _address, ^(NSDictionary *result) {
+        if (self->_request != http) return;
+        NSString *encoded = result[@"HostCert"];
+        NSData *pin = [encoded isKindOfClass:NSString.class] ?
+            [[NSData alloc] initWithBase64EncodedString:encoded options:0] : nil;
+        if (!pin.length) { [self pinPair:host http:http client:cert]; return; }
+        [self->_queue addOperationWithBlock:^{
+            NSString *query = [NSString stringWithFormat:@"uniqueid=%@&clientname=PrismDesk-iPhone", http.uniqueId];
+            NSData *data = [http executeRawRequestWithPath:@"/prismdesk/autopair" query:query useHttps:YES
+                postBody:nil contentType:nil timeoutMs:8000 pinnedCert:pin error:NULL];
+            HttpResponse *reply = [HttpResponse new];
+            if (data.length) [reply populateWithData:data];
+            NSData *pem = [Utils hexToBytes:[reply getStringTag:@"plaincert"]];
+            BOOL matched = reply.isStatusOk && [[reply getStringTag:@"paired"] isEqual:@"1"] &&
+                pem.length && [[CryptoManager pemToDer:pem] isEqualToData:pin];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (self->_request != http) return;
+                if (matched) [self pairSuccessful:pin forHost:host];
+                else [self pinPair:host http:http client:cert];
+            });
+        }];
+    });
 }
 
 - (void)startPairing:(NSString *)PIN {
@@ -328,6 +568,10 @@ static NSString *validAddress(NSString *input) {
     config.useFramePacing = YES;
     PDStream *stream = [PDStream new];
     stream.streamConfig = config;
+    if (_usingTunnel) {
+        stream.tailAddress = _address;
+        _usingTunnel = NO; // The stream now owns the relay until it leaves the stack.
+    }
     [self reset];
     [self.navigationController pushViewController:stream animated:YES];
 }

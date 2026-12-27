@@ -13,4 +13,6 @@ export GOOS=ios GOARCH=arm64 CGO_ENABLED=1
 export CC="$(xcrun --sdk "$sdk" -f clang)" CGO_CFLAGS="$flags" CGO_LDFLAGS="$flags"
 go build -mod=readonly -tags ts_omit_logtail -trimpath -buildmode=c-archive \
     -o "$work/sdk/pd-$sdk.a" relay.go mobile.go mobile_export.go
-cp "$(go env GOMODCACHE)/tailscale.com@$(go list -m -f '{{.Version}}' tailscale.com)/LICENSE" "$work/Tailscale-LICENSE.txt"
+if [[ "$sdk" == iphoneos ]]; then
+    cp "$(go env GOMODCACHE)/tailscale.com@$(go list -m -f '{{.Version}}' tailscale.com)/LICENSE" "$work/Tailscale-LICENSE.txt"
+fi

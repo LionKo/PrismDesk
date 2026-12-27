@@ -47,6 +47,10 @@
 - (void)willMoveToParentViewController:(UIViewController *)parent {
     if (!parent) [_privacy cancel];
     [super willMoveToParentViewController:parent];
+    if (!parent && self.tailAddress) {
+        PDNetwork(@"close", nil, nil);
+        self.tailAddress = nil;
+    }
 }
 
 - (void)blackout:(BOOL)enabled {

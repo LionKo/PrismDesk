@@ -354,6 +354,11 @@ func ServeUDPRelay(
 			sess.touch()
 
 			mu.Lock()
+			if ctx.Err() != nil {
+				mu.Unlock()
+				sess.close()
+				return nil
+			}
 			if existing := sessions[key]; existing != nil {
 				_ = up.Close()
 				sess = existing

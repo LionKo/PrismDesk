@@ -62,6 +62,15 @@ def configure():
     http = APP / "Network/HttpManager.m"
     change(http, '@"%d", config.riKeyId', '@"%u", (unsigned int)config.riKeyId')
     change(http, 'Log(LOG_D, @"Making raw request: %@", url);', '')
+    # The manual clipboard action only accepts text, never binary DIB or rich bundles.
+    change(http, '    _requestData = response.expectedContentLength > 0', '''    if ([dataTask.originalRequest.URL.path isEqual:@"/prismdesk/clipboard"] &&
+        [dataTask.originalRequest.HTTPMethod isEqual:@"GET"] &&
+        ![[(NSHTTPURLResponse *)response valueForHTTPHeaderField:@"X-Clipboard-Kind"] isEqual:@"text"]) {
+        _requestError = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCannotDecodeContentData userInfo:nil];
+        completionHandler(NSURLSessionResponseCancel);
+        return;
+    }
+    _requestData = response.expectedContentLength > 0''')
     stream = APP / "ViewControllers/StreamFrameViewController.m"
     change(APP / "Stream/Connection.m", "if ([Utils isActiveNetworkVPN])",
            'if ([rawAddress isEqualToString:@"127.0.0.1"] || [Utils isActiveNetworkVPN])')
@@ -69,6 +78,15 @@ def configure():
     change(stream, "Starting %@...", "正在连接%@…")
     change(stream, "blocking Moonlight", "blocking PrismDesk", 2)
     change(stream, "[[self revealViewController] setPrimaryViewController:self];", "")
+    change(stream, "- (void)updateStatsOverlay {",
+           "- (NSString *)pdStats { return [_streamMan getStatsOverlayText]; }\n\n- (void)updateStatsOverlay {")
+    manager = APP / "Stream/StreamManager.m"
+    change(manager, "stats.networkDroppedFrames / interval,",
+           "stats.totalFrames > 0 ? 100.0 * stats.networkDroppedFrames / stats.totalFrames : 0.0,")
+    change(manager, "stats.totalFrames / interval,", "interval > 0 ? stats.totalFrames / interval : 0.0,")
+    change(manager, "Video stream: %dx%d %.2f FPS (Codec: %@)", "画面  %d×%d  %.2f FPS  (%@)")
+    change(manager, "Frames dropped by your network connection:", "网络丢帧")
+    change(manager, "Average network latency:", "平均网络延迟")
     # Xcode 26 runners have no foldable device API. Retain the upstream fallbacks.
     for source in ("Input/OnScreenControls.m", "Input/StreamView.m", "ViewControllers/SWRevealViewController.m"):
         guard_new_sdk(APP / source, "    if (@available(iOS 27.1, *))", "\n    }", 270100)

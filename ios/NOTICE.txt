@@ -12,3 +12,7 @@ https://github.com/moonlight-stream/moonlight-mobile-deps/releases/tag/v4
 PrismDesk changes include a new home screen, computer management,
 stream profiles and privacy controls, and adaptations for PrismDesk hosts.
 This is an independent project and is not an official Moonlight release.
+
+PrismDesk embeds tsnet from Tailscale v1.106.4 (BSD-3-Clause).
+Copyright Tailscale Inc & AUTHORS. See Tailscale-LICENSE.txt.
+https://github.com/tailscale/tailscale/tree/v1.106.4/tsnet

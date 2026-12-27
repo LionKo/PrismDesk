@@ -7,6 +7,7 @@
 #import <Limelight.h>
 #import <arpa/inet.h>
 #import <SafariServices/SafariServices.h>
+#import <VideoToolbox/VideoToolbox.h>
 
 extern char *PDNetRequest(const char *, const char *);
 static NSString *const TailKey = @"embeddedNetwork";
@@ -560,6 +561,8 @@ static NSString *validAddress(NSString *input) {
     config.appName = @"桌面";
     config.serverCodecModeSupport = host.serverCodecModeSupport;
     config.supportedVideoFormats = VIDEO_FORMAT_H264;
+    if ((host.serverCodecModeSupport & 0x0100) && VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC))
+        config.supportedVideoFormats |= VIDEO_FORMAT_H265;
     config.audioConfiguration = AUDIO_CONFIGURATION_STEREO;
     config.width = (int[]){1280, 1920, 2560}[_profile];
     config.height = (int[]){720, 1080, 1440}[_profile];

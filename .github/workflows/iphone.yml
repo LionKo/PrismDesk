@@ -8,7 +8,9 @@ permissions:
   contents: read
 jobs:
   iphone:
-    runs-on: macos-26
+    runs-on: macos-15
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
@@ -17,7 +19,8 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: core-net/go.mod
-          cache-dependency-path: core-net/go.sum
+          # Avoid uploading Go caches for macOS, iOS and Simulator after tests.
+          cache: false
       - name: Test embedded networking
         working-directory: core-net
         run: go test -mod=readonly -tags ts_omit_logtail -v relay.go mobile.go mobile_test.go
@@ -35,7 +38,7 @@ jobs:
         timeout-minutes: 12
         run: bash ios/smoke.sh prepare
       - name: Install and verify embedded sign-in
-        timeout-minutes: 7
+        timeout-minutes: 10
         run: bash ios/smoke.sh launch
       - uses: actions/upload-artifact@v4
         if: always() && hashFiles('target/iphone/home.png') != ''

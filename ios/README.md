@@ -39,7 +39,7 @@ iPhone 是控制端，Windows 电脑需要运行 PrismDesk 和 PrismDeskService�
 
 ## 构建和验证
 
-使用 Apple Silicon Mac、Xcode 26.6 或 27.1 和 [core-net/go.mod](../core-net/go.mod) 指定的 Go 工具链。在仓库根目录运行 `bash ios/build.sh`，然后运行 `bash ios/smoke.sh`。GitHub Actions 在 ios/prismdesk 分支执行相同步骤，产物位于 `target/iphone`。打包不使用 Apple 账号、签名证书或描述文件。模拟器测试安装 App、启动内置组网、验证登录链接并保存首页截图。不会登录个人账号。仍需真机验证账号授权、配对、画面、声音、触控和断开后的显示器恢复。
+使用 Apple Silicon Mac、Xcode 26.3、26.6 或 27.1 和 [core-net/go.mod](../core-net/go.mod) 指定的 Go 工具链。在仓库根目录运行 `bash ios/build.sh`，然后运行 `bash ios/smoke.sh`。GitHub Actions 在 ios/prismdesk 分支执行相同步骤，产物位于 `target/iphone`。打包不使用 Apple 账号、签名证书或描述文件。模拟器测试安装 App、启动内置组网、验证登录链接并保存首页截图。不会登录个人账号。仍需真机验证账号授权、配对、画面、声音、触控和断开后的显示器恢复。
 
 [network.sh](network.sh) 将 [Go 网络引擎](../core-net/mobile.go) 编译成静态库，与 Windows 版共用 [TCP 和 UDP 转发器](../core-net/relay.go)。仅在连接期间监听本机回环地址的六个端口。在 core-net 目录执行 `go test -mod=readonly -tags ts_omit_logtail relay.go mobile.go mobile_test.go` 可独立验证设备筛选、授权地址和端口转发。
 

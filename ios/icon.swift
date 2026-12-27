@@ -1,18 +1,22 @@
-import AppKit
+import Foundation
+import CoreGraphics
+import ImageIO
 
-// Reuse the desktop logo, composited on opaque navy for iOS.
-let input = NSImage(contentsOfFile: CommandLine.arguments[1])!
+let input = URL(fileURLWithPath: CommandLine.arguments[1])
 let assets = URL(fileURLWithPath: CommandLine.arguments[2])
-let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 1024, pixelsHigh: 1024,
-    bitsPerSample: 8, samplesPerPixel: 3, hasAlpha: false, isPlanar: false,
-    colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
-NSGraphicsContext.saveGraphicsState()
-NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
-NSColor(srgbRed: 0.065, green: 0.09, blue: 0.27, alpha: 1).setFill()
-let bounds = NSRect(x: 0, y: 0, width: 1024, height: 1024)
-bounds.fill()
-input.draw(in: bounds)
-NSGraphicsContext.restoreGraphicsState()
-let png = bitmap.representation(using: .png, properties: [:])!
-try png.write(to: assets.appendingPathComponent("AppIcon.appiconset/Prism.png"))
-try png.write(to: assets.appendingPathComponent("Prism.imageset/Prism.png"))
+let source = CGImageSourceCreateWithURL(input as CFURL, nil)!
+let logo = CGImageSourceCreateImageAtIndex(source, 0, nil)!
+let canvas = CGContext(data: nil, width: 1024, height: 1024, bitsPerComponent: 8,
+                       bytesPerRow: 4096, space: CGColorSpaceCreateDeviceRGB(),
+                       bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+let bounds = CGRect(x: 0, y: 0, width: 1024, height: 1024)
+canvas.setFillColor(red: 0.065, green: 0.09, blue: 0.27, alpha: 1)
+canvas.fill(bounds)
+canvas.interpolationQuality = .high
+canvas.draw(logo, in: bounds)
+for folder in ["AppIcon.appiconset", "Prism.imageset"] {
+    let url = assets.appendingPathComponent(folder).appendingPathComponent("Prism.png")
+    let file = CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil)!
+    CGImageDestinationAddImage(file, canvas.makeImage()!, nil)
+    precondition(CGImageDestinationFinalize(file))
+}

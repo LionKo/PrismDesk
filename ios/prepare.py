@@ -19,6 +19,14 @@ def change(path, old, new, count=1):
     path.write_text(text.replace(old, new), encoding="utf-8")
 
 
+def guard_new_sdk(path, start_marker, closing, version):
+    text = path.read_text(encoding="utf-8")
+    start = text.index(start_marker)
+    end = text.index(closing, start) + len(closing)
+    change(path, text[start:end],
+           f"#if __IPHONE_OS_VERSION_MAX_ALLOWED >= {version}\n{text[start:end]}\n#endif")
+
+
 def configure():
     actual = subprocess.check_output(["git", "-C", SDK, "rev-parse", "HEAD"], text=True).strip()
     if actual != (HERE / "upstream.txt").read_text().strip():
@@ -54,6 +62,11 @@ def configure():
     change(stream, "Starting %@...", "正在连接%@…")
     change(stream, "blocking Moonlight", "blocking PrismDesk", 2)
     change(stream, "[[self revealViewController] setPrimaryViewController:self];", "")
+    # Xcode 26 runners have no foldable device API. Retain the upstream fallbacks.
+    for source in ("Input/OnScreenControls.m", "Input/StreamView.m", "ViewControllers/SWRevealViewController.m"):
+        guard_new_sdk(APP / source, "    if (@available(iOS 27.1, *))", "\n    }", 270100)
+    guard_new_sdk(stream, "- (UIVerticalBarBehavior)preferredVerticalBarBehavior", "\n}", 270100)
+    guard_new_sdk(APP / "Stream/VideoDecoderRenderer.m", "    if (@available(iOS 27.0,", "\n    }", 270000)
     path = APP / "Limelight-Info.plist"
     info = plistlib.loads(path.read_bytes())
     for key in ("UIMainStoryboardFile", "UIMainStoryboardFile~ipad", "NSBonjourServices", "LSSupportsGameMode",

@@ -32,6 +32,10 @@ def configure():
     if actual != (HERE / "upstream.txt").read_text().strip():
         raise ValueError("Unexpected upstream commit")
     project = SDK / "Moonlight.xcodeproj/project.pbxproj"
+    # The runner's default Xcode.app may be a different version from DEVELOPER_DIR.
+    # Loading headers from both toolchains defines SwiftBridging twice.
+    change(project, "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/include,",
+           '"$(TOOLCHAIN_DIR)/usr/include",', 2)
     for old, new in [("MainFrameViewController", "PDHome"), ("SettingsViewController", "PDStream")]:
         change(project, f"path = {old}.m;", f"path = {new}.m;")
         shutil.copyfile(HERE / f"{new}.m", APP / f"ViewControllers/{new}.m")

@@ -169,6 +169,13 @@ func ServeTCPRelayWithTransform(
 				return
 			}
 			defer dst.Close()
+			// A cancelled tunnel must also release established connections,
+			// including HTTP keep-alives still held by a mobile URL session.
+			stopClose := context.AfterFunc(ctx, func() {
+				_ = clientConn.Close()
+				_ = dst.Close()
+			})
+			defer stopClose()
 
 			if tc, ok := clientConn.(*net.TCPConn); ok {
 				_ = tc.SetNoDelay(true)

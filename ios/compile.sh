@@ -7,6 +7,7 @@ case "$sdk" in
     iphonesimulator) platform='iOS Simulator' ;;
     *) exit 2 ;;
 esac
+bash ios/network.sh "$work" "$sdk"
 xcodebuild -quiet -project "$work/sdk/Moonlight.xcodeproj" -scheme Moonlight \
     -configuration Release -sdk "$sdk" -destination "generic/platform=$platform" \
     -derivedDataPath "$work/derived" ARCHS=arm64 IPHONEOS_DEPLOYMENT_TARGET=17.0 \

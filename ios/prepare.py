@@ -39,7 +39,12 @@ def configure():
     for name, uid in [("iPad", "FB290E7919B37D81004C83CF"), ("iPhone", "FB290E7B19B38036004C83CF")]:
         change(project, f"{uid} /* {name}.storyboard in Resources */,", "")
     change(project, 'PRODUCT_NAME = "$(TARGET_NAME)";', 'PRODUCT_NAME = PrismDesk;', 4)
-    change(project, 'MARKETING_VERSION = 9.0.2;', 'MARKETING_VERSION = 0.1.0;', 4)
+    change(project, 'MARKETING_VERSION = 9.0.2;', 'MARKETING_VERSION = 0.2.0;', 4)
+    change(project, 'INFOPLIST_FILE = "Limelight/Limelight-Info.plist";',
+           'INFOPLIST_FILE = "Limelight/Limelight-Info.plist";\n'
+           'OTHER_LDFLAGS = ("$(inherited)", "$(PROJECT_DIR)/pd-$(PLATFORM_NAME).a", '
+           '"-framework", "Security", "-framework", "SystemConfiguration", "-framework", '
+           '"Network", "-framework", "SafariServices", "-lresolv");', 2)
     change(project, 'com.moonlight-stream.Moonlight', BUNDLE, 4)
     change(APP / "Crypto/KeychainManager.m", "com.moonlight-stream.Moonlight", BUNDLE, 3)
     delegate = APP / "AppDelegate.m"
@@ -58,6 +63,8 @@ def configure():
     change(http, '@"%d", config.riKeyId', '@"%u", (unsigned int)config.riKeyId')
     change(http, 'Log(LOG_D, @"Making raw request: %@", url);', '')
     stream = APP / "ViewControllers/StreamFrameViewController.m"
+    change(APP / "Stream/Connection.m", "if ([Utils isActiveNetworkVPN])",
+           'if ([rawAddress isEqualToString:@"127.0.0.1"] || [Utils isActiveNetworkVPN])')
     change(stream, "Tip: Swipe from the left edge to disconnect from your PC", "三指轻点打开键盘，左侧边缘右滑断开")
     change(stream, "Starting %@...", "正在连接%@…")
     change(stream, "blocking Moonlight", "blocking PrismDesk", 2)

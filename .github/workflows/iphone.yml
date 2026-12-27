@@ -2,7 +2,7 @@ name: PrismDesk iPhone
 on:
   push:
     branches: [ios/prismdesk]
-    paths: ['ios/**', '.github/workflows/iphone.yml', 'src-tauri/icons/icon.png']
+    paths: ['ios/**', 'core-net/mobile*.go', 'core-net/relay.go', 'core-net/go.*', '.github/workflows/iphone.yml', 'src-tauri/icons/icon.png']
   workflow_dispatch:
 permissions:
   contents: read
@@ -14,6 +14,13 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: core-net/go.mod
+          cache-dependency-path: core-net/go.sum
+      - name: Test embedded networking
+        working-directory: core-net
+        run: go test -mod=readonly -tags ts_omit_logtail -v relay.go mobile.go mobile_test.go
       - name: Build and validate unsigned iPhone package
         run: bash ios/build.sh
       - uses: actions/upload-artifact@v4

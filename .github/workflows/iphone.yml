@@ -1,0 +1,36 @@
+name: PrismDesk iPhone
+on:
+  push:
+    branches: [ios/prismdesk]
+    paths: ['ios/**', '.github/workflows/iphone.yml', 'src-tauri/icons/icon.png']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: iphone-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  iphone:
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build and validate unsigned iPhone package
+        run: bash ios/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PrismDesk-iPhone
+          path: |
+            target/iphone/PrismDesk.ipa
+            target/iphone/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+      - name: Launch in iPhone Simulator
+        run: bash ios/smoke.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Simulator
+          path: target/iphone/home.png
+          retention-days: 7

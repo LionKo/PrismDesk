@@ -1,0 +1,14 @@
+PrismDesk for iPhone, GPL-3.0. Source and build instructions:
+https://github.com/LionKo/PrismDesk/tree/ios/prismdesk/ios
+
+Based in part on Moonlight iOS by the Moonlight Game Streaming Project
+and contributors (GPL-3.0), including the iOS streaming, pairing, input,
+audio/video rendering, keychain and Xcode build infrastructure.
+https://github.com/moonlight-stream/moonlight-ios/tree/865c41a55f0a81314c37edb1ebb4f553cbdf59ad
+Includes moonlight-common-c and dependencies from moonlight-mobile-deps v4.
+https://github.com/moonlight-stream/moonlight-common-c
+https://github.com/moonlight-stream/moonlight-mobile-deps/releases/tag/v4
+
+PrismDesk changes include a new home screen, computer management,
+stream profiles and privacy controls, and adaptations for PrismDesk hosts.
+This is an independent project and is not an official Moonlight release.

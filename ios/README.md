@@ -1,6 +1,6 @@
 # PrismDesk for iPhone
 
-iPhone 是控制端，Windows 电脑需要运行 PrismDesk 和 PrismDeskService。第一版支持 iOS 16 及以上，提供手动添加电脑、四位 PIN 配对、保存多台电脑、H.264 串流、立体声、两种触控方式和电脑屏幕防窥。手机端无需另装 Moonlight。
+iPhone 是控制端，Windows 电脑需要运行 PrismDesk 和 PrismDeskService。第一版支持 iOS 17 及以上，提供手动添加电脑、四位 PIN 配对、保存多台电脑、H.264 串流、立体声、两种触控方式和电脑屏幕防窥。手机端无需另装 Moonlight。
 
 ## 用 Windows 安装到自己的 iPhone
 

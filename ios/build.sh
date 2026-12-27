@@ -25,8 +25,8 @@ plutil -lint "$app/Info.plist"
 test "$(plutil -extract CFBundleDisplayName raw "$app/Info.plist")" = PrismDesk
 test "$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")" = io.github.lionko.prismdesk
 test -s "$app/Assets.car"
-xcrun lipo -verify_arch arm64 "$app/PrismDesk"
-xcrun vtool -show-build "$app/PrismDesk" | grep -E 'platform IOS$'
+xcrun lipo "$app/PrismDesk" -verify_arch arm64
+xcrun vtool -show-build "$app/PrismDesk" | grep -Ei 'platform[[:space:]]+ios[[:space:]]*$'
 cd "$work"
 zip -qr PrismDesk.ipa Payload
 unzip -tq PrismDesk.ipa
